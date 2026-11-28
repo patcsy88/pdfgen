@@ -36,7 +36,8 @@ extern "C" {
 #define PDFGEN_ERR_CORE (-4)  /* the PDF engine rejected the input; see pdfgen_last_error() */
 #define PDFGEN_ERR_PANIC (-5) /* internal panic, caught at the boundary */
 
-/* Font codes for pdfgen_doc_add_text(): the four built-in PDF base fonts (WinAnsi encoding). */
+/* Font codes for pdfgen_doc_add_text(): the four built-in PDF base fonts (WinAnsi encoding). Codes 4 and
+ * above come from pdfgen_doc_add_font() and are valid for that document only. */
 #define PDFGEN_FONT_HELVETICA 0
 #define PDFGEN_FONT_HELVETICA_BOLD 1
 #define PDFGEN_FONT_COURIER 2
@@ -58,12 +59,28 @@ PdfgenDoc *pdfgen_doc_new(void);
 /* Frees a document. doc may be NULL. */
 void pdfgen_doc_free(PdfgenDoc *doc);
 
-/* Adds wrapped text. font is a PDFGEN_FONT_* code; size is in points and must be finite and > 0.
+/* Adds wrapped text. font is a PDFGEN_FONT_* code or a code from pdfgen_doc_add_font() for this same
+ * document; size is in points and must be finite and > 0.
  * A size below 1, or above (842 - 2 * 50) / 1.2 = 618.33 (one line as tall as the page's text area), is
  * accepted here but makes pdfgen_doc_render() fail with PDFGEN_ERR_CORE.
  * Errors: NULL doc or text (PDFGEN_ERR_NULL), invalid UTF-8 (PDFGEN_ERR_UTF8), bad font or size
  * (PDFGEN_ERR_ARG). */
 int32_t pdfgen_doc_add_text(PdfgenDoc *doc, const char *text, int32_t font, float size);
+
+/* Adds a TrueType font (a single font with glyf outlines; not CFF/OpenType, a collection or a variable
+ * font). The bytes are copied during the call and must not change while it runs. On success *out_font is a
+ * font code, 4 or more, to pass to pdfgen_doc_add_text() on this document; codes are unique in the process,
+ * so a code from another document is rejected there with PDFGEN_ERR_ARG. On failure *out_font is -1,
+ * including when doc is NULL. Only the glyphs the document uses are
+ * embedded, and a font no text uses is not written. A character the font has no glyph for is drawn as the
+ * font's glyph 0. There is no text shaping (no kerning, ligatures, bidirectional text or complex scripts).
+ * Limits: a font file of at most 16 MiB, at most 64 fonts per document, font files of one document at most
+ * 256 MiB together. The caller is responsible for the font's licence; a font whose OS/2 fsType forbids
+ * embedding, subsetting or outlines is rejected.
+ * Errors: NULL doc or out_font, or NULL data with len > 0 (PDFGEN_ERR_NULL); a file that is not a usable
+ * font, or a limit passed (PDFGEN_ERR_CORE, message in pdfgen_last_error()). data may be NULL only if len
+ * is 0, which is not a font and gives PDFGEN_ERR_CORE. */
+int32_t pdfgen_doc_add_font(PdfgenDoc *doc, const uint8_t *data, size_t len, int32_t *out_font);
 
 /* Starts a new page. */
 int32_t pdfgen_doc_add_page_break(PdfgenDoc *doc);
@@ -104,9 +121,10 @@ int32_t pdfgen_doc_add_table(PdfgenDoc *doc, const PdfgenTable *t);
  * table font size is below 1 or above 1000, a column width is at most 8 or above 32767, the column
  * widths add up to more than 32717, a table has more than 256 columns, a table row (together with the
  * header) is taller than a page, or
- * the layout needs more than 10000 pages or 256 MiB of uncompressed page content and image data, or an
- * image would render with a zero-sized side. The document is not
- * consumed: it can be changed and rendered again. */
+ * the layout needs more than 10000 pages or 256 MiB of uncompressed page content, image data and font
+ * data, or an
+ * image would render with a zero-sized side, or a used font's glyph data is malformed in a way only
+ * subsetting can see. The document is not consumed: it can be changed and rendered again. */
 int32_t pdfgen_doc_render(const PdfgenDoc *doc, uint8_t **out_data, size_t *out_len);
 
 /* Frees a buffer from pdfgen_doc_render(). data and len must be exactly what that call returned; free

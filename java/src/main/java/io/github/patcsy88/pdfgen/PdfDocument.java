@@ -30,13 +30,56 @@ public final class PdfDocument extends NativeHandle {
         if (font == null) {
             throw new NullPointerException("font must not be null");
         }
+        return addText(text, font.code, size);
+    }
+
+    /**
+     * Adds text in a font from {@link #addFont(byte[])}. The font must belong to this document, otherwise
+     * {@link IllegalArgumentException} is thrown before anything is added. A character the font has no glyph for is
+     * drawn as the font's glyph 0; there is no text shaping (no kerning, ligatures, bidirectional text or complex
+     * scripts).
+     */
+    public PdfDocument addText(String text, CustomFont font, float size) {
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        if (font.owner() != this) {
+            throw new IllegalArgumentException("font belongs to a different PdfDocument");
+        }
+        return addText(text, font.code(), size);
+    }
+
+    private PdfDocument addText(String text, int fontCode, float size) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment utf8 = utf8(arena, text, "text");
             try (Hold h = hold()) {
-                PdfException.check(Native.get().docAddText(h.handle, utf8, font.code, size));
+                PdfException.check(Native.get().docAddText(h.handle, utf8, fontCode, size));
             }
         }
         return this;
+    }
+
+    /**
+     * Adds a TrueType font (a single font with glyf outlines; not CFF/OpenType, a collection or a variable font) and
+     * returns a handle for {@link #addText(String, CustomFont, float)}. The handle is valid for this document only.
+     * The bytes are copied. Only the glyphs the document uses are embedded; a font no text uses is not written.
+     * There is no text shaping. At most 16 MiB per font file and 64 fonts per document. The caller is responsible for
+     * the font's licence; a font whose OS/2 fsType forbids embedding, subsetting or outlines is rejected.
+     *
+     * @throws PdfException if the bytes are not a usable font or a limit is passed
+     */
+    public CustomFont addFont(byte[] ttf) {
+        if (ttf == null) {
+            throw new NullPointerException("ttf must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment data = arena.allocateFrom(ValueLayout.JAVA_BYTE, ttf);
+            MemorySegment out = arena.allocate(ValueLayout.JAVA_INT);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddFont(h.handle, data, ttf.length, out));
+            }
+            return new CustomFont(this, out.get(ValueLayout.JAVA_INT, 0));
+        }
     }
 
     /** Adds 12 pt Helvetica text. */

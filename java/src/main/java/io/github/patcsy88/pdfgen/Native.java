@@ -53,6 +53,7 @@ final class Native {
     private final MethodHandle docNew;
     private final MethodHandle docFree;
     private final MethodHandle docAddText;
+    private final MethodHandle docAddFont;
     private final MethodHandle docAddPageBreak;
     private final MethodHandle docAddImageRaw;
     private final MethodHandle docAddImageJpeg;
@@ -77,6 +78,8 @@ final class Native {
         docFree = handle("pdfgen_doc_free", FunctionDescriptor.ofVoid(ADDRESS));
         docAddText = handle("pdfgen_doc_add_text",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_FLOAT));
+        docAddFont = handle("pdfgen_doc_add_font",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
         docAddPageBreak = handle("pdfgen_doc_add_page_break", FunctionDescriptor.of(JAVA_INT, ADDRESS));
         docAddImageRaw = handle("pdfgen_doc_add_image_raw", FunctionDescriptor.of(
                 JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_LONG, JAVA_FLOAT));
@@ -134,6 +137,14 @@ final class Native {
     MemorySegment docNew() {
         try {
             return (MemorySegment) docNew.invokeExact();
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddFont(MemorySegment doc, MemorySegment data, long len, MemorySegment outFont) {
+        try {
+            return (int) docAddFont.invokeExact(doc, data, len, outFont);
         } catch (Throwable t) {
             throw rethrow(t);
         }

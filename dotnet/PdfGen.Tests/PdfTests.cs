@@ -252,4 +252,84 @@ public class PdfTests
         await Task.WhenAll(workers);
         await gc;
     }
+
+    // Custom-font PDFs (Type0) stay out of test-output/: the Arlington check cannot validate them yet.
+    private static byte[] FixtureFont()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+        {
+            var path = Path.Combine(dir.FullName, "ffi", "tests", "fixtures", "pdfgen-test.ttf");
+            if (File.Exists(path)) return File.ReadAllBytes(path);
+        }
+        throw new FileNotFoundException("ffi/tests/fixtures/pdfgen-test.ttf not found above " + AppContext.BaseDirectory);
+    }
+
+    private static void CheckValidTemp(byte[] pdf)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "pdfgen-font-" + Guid.NewGuid().ToString("N") + ".pdf");
+        try
+        {
+            File.WriteAllBytes(path, pdf);
+            var (exit, output) = Qpdf("--check", path);
+            Assert.True(exit == 0, $"qpdf --check exited {exit}:\n{output}");
+            Assert.DoesNotContain("WARNING", output);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void CustomFontTextRendersAsType0()
+    {
+        using var doc = new PdfDocument();
+        var font = doc.AddFont(FixtureFont());
+        doc.AddText("ABC \u0416\u4E2D\U0001F600", font, 14f);
+        var pdf = doc.Render();
+        Assert.Contains("/Type0", Encoding.Latin1.GetString(pdf));
+        CheckValidTemp(pdf);
+    }
+
+    [Fact]
+    public void TwoCustomFontsAndBuiltInsShareADocument()
+    {
+        using var doc = new PdfDocument();
+        var bytes = FixtureFont();
+        var a = doc.AddFont(bytes);
+        var b = doc.AddFont(bytes);
+        Assert.NotSame(a, b);
+        doc.AddText("A", a).AddText("B", b).AddText("built-in", PdfFont.Courier).AddText("plain");
+        CheckValidTemp(doc.Render());
+    }
+
+    [Fact]
+    public void CustomFontFromAnotherDocumentIsRejected()
+    {
+        using var one = new PdfDocument();
+        using var two = new PdfDocument();
+        var font = one.AddFont(FixtureFont());
+        var ex = Assert.Throws<ArgumentException>(() => two.AddText("A", font));
+        Assert.Equal("font", ex.ParamName);
+        one.AddText("A", font);
+        Assert.Contains("/Type0", Encoding.Latin1.GetString(one.Render()));
+    }
+
+    [Fact]
+    public void BadFontBytesGiveTheLibraryError()
+    {
+        using var doc = new PdfDocument();
+        var ex = Assert.Throws<PdfException>(() => doc.AddFont(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }));
+        Assert.Contains("bad font", ex.Message);
+        ex = Assert.Throws<PdfException>(() => doc.AddFont(Array.Empty<byte>()));
+        Assert.Contains("bad font", ex.Message);
+        Assert.Throws<ArgumentNullException>(() => doc.AddFont(null!));
+    }
+
+    [Fact]
+    public void CustomFontAfterDisposeThrows()
+    {
+        var doc = new PdfDocument();
+        var font = doc.AddFont(FixtureFont());
+        doc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => doc.AddText("A", font));
+        Assert.Throws<ObjectDisposedException>(() => doc.AddFont(FixtureFont()));
+    }
 }

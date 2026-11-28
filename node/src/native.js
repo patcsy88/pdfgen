@@ -45,6 +45,9 @@ export const n = {
   pdfgen_doc_new: lib.func('void *pdfgen_doc_new(void)'),
   pdfgen_doc_free: lib.func('void pdfgen_doc_free(void *doc)'),
   pdfgen_doc_add_text: lib.func('int pdfgen_doc_add_text(void *doc, const char *text, int font, float size)'),
+  pdfgen_doc_add_font: lib.func(
+    'int pdfgen_doc_add_font(void *doc, const uint8_t *data, size_t len, _Out_ int *out_font)',
+  ),
   pdfgen_doc_add_page_break: lib.func('int pdfgen_doc_add_page_break(void *doc)'),
   pdfgen_doc_add_image_raw: lib.func(
     'int pdfgen_doc_add_image_raw(void *doc, uint32_t width, uint32_t height, uint32_t channels, const uint8_t *data, size_t len, float width_pt)',

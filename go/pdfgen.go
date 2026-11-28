@@ -22,6 +22,7 @@ const char* pdfgen_version(void);
 PdfgenDoc* pdfgen_doc_new(void);
 void pdfgen_doc_free(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_text(PdfgenDoc* doc, char* text, int32_t font, float size);
+int32_t pdfgen_doc_add_font(PdfgenDoc* doc, uint8_t* data, size_t len, int32_t* out_font);
 int32_t pdfgen_doc_add_page_break(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_image_raw(PdfgenDoc* doc, uint32_t width, uint32_t height, uint32_t channels,
 	uint8_t* data, size_t len, float width_pt);
@@ -254,6 +255,10 @@ func (d *Document) use(f func(*C.PdfgenDoc) error) error {
 
 // AddText adds a wrapped paragraph. Text must be valid UTF-8 without NUL characters.
 func (d *Document) AddText(text string, font Font, size float32) error {
+	return d.addText(text, int32(font), size)
+}
+
+func (d *Document) addText(text string, font int32, size float32) error {
 	return d.use(func(h *C.PdfgenDoc) error {
 		c, err := cString(text, "text")
 		if err != nil {
@@ -262,6 +267,45 @@ func (d *Document) AddText(text string, font Font, size float32) error {
 		defer C.free(unsafe.Pointer(c))
 		return call(func() C.int32_t { return C.pdfgen_doc_add_text(h, c, C.int32_t(font), C.float(size)) })
 	})
+}
+
+// CustomFont is a TrueType font added to one Document with Document.AddFont. It is valid for that
+// document only (and for copies of the Document value, which share its native handle); using it with
+// another Document is an error. Pass it to Document.AddTextWithFont.
+type CustomFont struct {
+	s    *owned
+	code int32
+}
+
+// AddFont adds a TrueType font (a single font with glyf outlines; not CFF/OpenType, a collection or a
+// variable font) and returns a handle for Document.AddTextWithFont. The bytes are copied. Only the glyphs
+// the document uses are embedded. There is no text shaping (no kerning, ligatures, bidirectional text or
+// complex scripts). The caller is responsible for the font's licence; a font whose OS/2 fsType forbids
+// embedding, subsetting or outlines is rejected, as is anything that is not a usable font (a *Error with
+// code -4 and the reason in Message).
+func (d *Document) AddFont(ttf []byte) (*CustomFont, error) {
+	var code C.int32_t
+	err := d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_font(h, bytesPtr(ttf), C.size_t(len(ttf)), &code)
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &CustomFont{s: d.s, code: int32(code)}, nil
+}
+
+// AddTextWithFont is AddText with a font from Document.AddFont. A font from another Document is
+// rejected before any native call.
+func (d *Document) AddTextWithFont(text string, font *CustomFont, size float32) error {
+	if font == nil {
+		return errors.New("pdfgen: font must not be nil")
+	}
+	if d == nil || font.s != d.s {
+		return errors.New("pdfgen: font belongs to a different document")
+	}
+	return d.addText(text, font.code, size)
 }
 
 // AddPageBreak starts a new page.

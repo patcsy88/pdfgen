@@ -12,7 +12,7 @@ from collections.abc import Iterable
 
 from . import _native as _n
 
-__all__ = ["Font", "PdfDocument", "PdfError", "PdfTable", "native_version"]
+__all__ = ["CustomFont", "Font", "PdfDocument", "PdfError", "PdfTable", "native_version"]
 
 _ERR_ARG = -3
 _ERR_CORE = -4
@@ -156,6 +156,37 @@ class PdfTable(_Handle):
         return self
 
 
+_FONT_TOKEN = object()
+
+
+class CustomFont:
+    """A TrueType font added to one document with `PdfDocument.add_font`.
+
+    Valid only for `document`; `add_text` on any other document raises ValueError. It keeps its document
+    reachable but does not own it: once the document is closed, using the font raises ValueError("... closed").
+    Only `PdfDocument.add_font` creates one; `document` and `code` are read-only properties.
+    """
+
+    __slots__ = ("_document", "_code")
+
+    def __init__(self, token: object, document: PdfDocument, code: int) -> None:
+        if token is not _FONT_TOKEN:
+            raise TypeError("a CustomFont is made by PdfDocument.add_font")
+        self._document = document
+        self._code = code
+
+    @property
+    def document(self) -> PdfDocument:
+        return self._document
+
+    @property
+    def code(self) -> int:
+        return self._code
+
+    def __repr__(self) -> str:
+        return f"CustomFont(code={self._code})"
+
+
 class PdfDocument(_Handle):
     """A document being built. Not thread-safe; use one instance per thread."""
 
@@ -168,13 +199,36 @@ class PdfDocument(_Handle):
             raise PdfError(_ERR_CORE, "pdfgen_doc_new returned null")
         super().__init__(handle)
 
-    def add_text(self, text: str, font: int = Font.HELVETICA, size: float = 12.0) -> PdfDocument:
-        code = int(font)
+    def add_text(self, text: str, font: int | CustomFont = Font.HELVETICA, size: float = 12.0) -> PdfDocument:
+        """Adds wrapped text in a built-in `Font` (or its int code) or a `CustomFont` from `add_font`.
+
+        A `CustomFont` made by another document raises ValueError: font codes are per document.
+        """
+        if isinstance(font, CustomFont):
+            if font.document is not self:
+                raise ValueError("font belongs to a different document")
+            code = font.code
+        else:
+            code = int(font)
         if not -(2**31) <= code < 2**31:
             raise ValueError("font code does not fit in a C int")
         with self._use() as h:
             _check(_n.doc_add_text(h, _utf8(text, "text"), code, size))
         return self
+
+    def add_font(self, font: bytes | bytearray | memoryview) -> CustomFont:
+        """Adds a TrueType font (a single font with glyf outlines, not CFF/OpenType, a collection or a
+        variable font) and returns a handle to pass as `font` to `add_text` on this document only.
+
+        The bytes are copied. Only the glyphs the document uses are embedded. There is no text shaping
+        (no kerning, ligatures, bidirectional text or complex scripts). The font's licence is the caller's
+        responsibility; a font whose OS/2 fsType forbids embedding or subsetting is rejected with PdfError.
+        """
+        data = _buffer(font, "font")
+        out = C.c_int32(-1)
+        with self._use() as h:
+            _check(_n.doc_add_font(h, data, len(data), C.byref(out)))
+        return CustomFont(_FONT_TOKEN, self, out.value)
 
     def add_page_break(self) -> PdfDocument:
         with self._use() as h:

@@ -65,6 +65,7 @@ version = _declare("pdfgen_version", C.c_char_p)
 doc_new = _declare("pdfgen_doc_new", _p)
 doc_free = _declare("pdfgen_doc_free", None, _p)
 doc_add_text = _declare("pdfgen_doc_add_text", C.c_int, _p, C.c_char_p, C.c_int, C.c_float)
+doc_add_font = _declare("pdfgen_doc_add_font", C.c_int, _p, _p, C.c_size_t, C.POINTER(C.c_int32))
 doc_add_page_break = _declare("pdfgen_doc_add_page_break", C.c_int, _p)
 doc_add_image_raw = _declare(
     "pdfgen_doc_add_image_raw", C.c_int, _p, C.c_uint32, C.c_uint32, C.c_uint32, _p, C.c_size_t, C.c_float

@@ -11,6 +11,23 @@ public enum PdfFont
     CourierBold = 3,
 }
 
+/// <summary>
+/// A TrueType font added with <see cref="PdfDocument.AddFont"/>. It is valid for that document only; using it
+/// with another document throws <see cref="ArgumentException"/>, and using it after its document is disposed
+/// throws <see cref="ObjectDisposedException"/>.
+/// </summary>
+public sealed class PdfCustomFont
+{
+    internal PdfDocument Owner { get; }
+    internal int Code { get; }
+
+    internal PdfCustomFont(PdfDocument owner, int code)
+    {
+        Owner = owner;
+        Code = code;
+    }
+}
+
 /// <summary>Raised when the native library reports an error.</summary>
 public sealed class PdfException : Exception
 {
@@ -144,6 +161,48 @@ public sealed class PdfDocument : IDisposable
             var h = Handle;
             var p = Marshal.StringToCoTaskMemUTF8(text);
             try { Interop.Check(Native.pdfgen_doc_add_text(h, p, (int)font, size)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a font to embed from the bytes of a TrueType file (a single font with glyf outlines; not CFF/OpenType,
+    /// a collection or a variable font). The bytes are copied. The returned handle is valid for this document
+    /// only; pass it to <see cref="AddText(string, PdfCustomFont, float)"/>. Only the glyphs the document uses are
+    /// embedded. There is no text shaping (no kerning, ligatures, bidirectional text or complex scripts). The
+    /// caller is responsible for the font's licence; a font whose OS/2 fsType forbids embedding, subsetting or
+    /// outlines is rejected, as is a file that is not a usable font (<see cref="PdfException"/>).
+    /// </summary>
+    public PdfCustomFont AddFont(byte[] fontData)
+    {
+        ArgumentNullException.ThrowIfNull(fontData);
+        int code;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_add_font(Handle, fontData, (UIntPtr)fontData.Length, out code));
+            GC.KeepAlive(this);
+        }
+        return new PdfCustomFont(this, code);
+    }
+
+    /// <summary>
+    /// Adds wrapped text in a font from <see cref="AddFont"/>. Throws <see cref="ArgumentException"/> if the font
+    /// belongs to another document.
+    /// </summary>
+    public PdfDocument AddText(string text, PdfCustomFont font, float size = 12f)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentNullException.ThrowIfNull(font);
+        Interop.NoNul(text, nameof(text));
+        if (!ReferenceEquals(font.Owner, this))
+            throw new ArgumentException("font belongs to another document", nameof(font));
+        lock (_gate)
+        {
+            var h = Handle;
+            var p = Marshal.StringToCoTaskMemUTF8(text);
+            try { Interop.Check(Native.pdfgen_doc_add_text(h, p, font.Code, size)); }
             finally { Marshal.FreeCoTaskMem(p); }
             GC.KeepAlive(this);
         }

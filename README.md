@@ -27,14 +27,17 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   explicit page breaks, on A4 pages with 50 pt margins. The output is PDF 2.0 and byte-identical for
   identical input.
 - **Fonts:** Helvetica, Helvetica-Bold, Courier and Courier-Bold in WinAnsi (ASCII and Latin-1; any other
-  character is written as `?`). Nothing is embedded; widths come from Adobe's AFM files.
+  character is written as `?`; nothing is embedded; widths come from Adobe's AFM files), or a TrueType font
+  you add: subset to the glyphs used, embedded, any Unicode character the font has is written and copyable.
+  No text shaping (no kerning, ligatures, bidirectional text or complex scripts).
 - **One C ABI, five wrappers:** .NET, Node.js, Python, Java and Go call the same `libpdfgen_ffi`. Python and
   Go use only their standard library; the Node wrapper's one dependency is koffi.
 - **Errors instead of broken PDFs:** out-of-range sizes, widths, tables and images are rejected with an error
   and never written (limits in the table below).
 - **Validated output:** every test PDF goes through `qpdf --check`, the Arlington model and content-stream
-  checks, and seeded random-input tests. CI runs Rust, .NET, Node.js (24 and 26), Python (3.10 and 3.13), Java and Go
-  (1.24 and stable) on pushes to `main` and on pull requests.
+  checks, and seeded random-input tests; PDFs with an added font are checked with `qpdf --check` only,
+  because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
+  Python (3.10 and 3.13), Java and Go (1.24 and stable) on pushes to `main` and on pull requests.
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
   `go get github.com/patcsy88/pdfgen/go@v0.2.1`.
 
@@ -200,11 +203,59 @@ unchanged (CMYK is rejected).
 
 ### Text and fonts
 
-Fonts are the four standard faces `Helvetica`, `Helvetica-Bold`, `Courier` and
-`Courier-Bold`. None is embedded; the viewer supplies them. Text is encoded as
-WinAnsi, so ASCII and Latin-1 work and every other character is written as `?`.
-Widths come from Adobe's AFM files and are also written into each font's
-`/Widths` array, so layout and the PDF agree.
+The four standard faces `Helvetica`, `Helvetica-Bold`, `Courier` and `Courier-Bold` are not embedded; the
+viewer supplies them. Their text is encoded as WinAnsi, so ASCII and Latin-1 work and every other character is
+written as `?`. Widths come from Adobe's AFM files and are also written into each font's `/Widths` array, so
+layout and the PDF agree.
+
+### Added TrueType fonts
+
+`Document::add_font(bytes)` takes a single TrueType font with `glyf` outlines and returns a `FontId` for
+`add_text`. CFF/OpenType (`.otf`), collections (`.ttc`), WOFF and variable fonts are rejected with
+`Error::BadFont`. Only the glyphs the document uses are embedded (a Type0/CIDFontType2 font with Identity-H
+encoding and a `ToUnicode` map), and a font no text uses is not written. A character the font has no glyph for
+is drawn as the font's glyph 0. Widths come from the font's `hmtx`.
+
+- **Limits:** a font file of at most 16 MiB, at most 64 fonts per document, 256 MiB for all font files of a
+  document, and the embedded data counts toward the 256 MiB content cap.
+- **Licence:** the font's licence is your responsibility. A font whose `OS/2` `fsType` has the restricted
+  (0x0002), no-subsetting (0x0100) or bitmap-only (0x0200) bit set is rejected.
+- **No shaping:** no kerning, ligatures, bidirectional text or complex scripts (Arabic, Indic, Thai).
+- **Tables** still use Helvetica and Helvetica-Bold.
+- **Handles are per document.** A `FontId` works in the document that added it and in its clones; the wrappers
+  reject a handle from another document before any native call.
+
+```rust
+let font = doc.add_font(std::fs::read("MyFont.ttf")?)?;
+doc.add_text("Привет 中", font, 14.0).add_text("built-in", Font::Helvetica, 12.0);
+```
+
+The wrappers add the same call through `pdfgen_doc_add_font` in the C ABI:
+
+```csharp
+var font = doc.AddFont(File.ReadAllBytes("MyFont.ttf"));      // .NET
+doc.AddText("Привет 中", font, 14f);
+```
+
+```js
+const font = doc.addFont(readFileSync('MyFont.ttf'));          // Node.js
+doc.addText('Привет 中', font, 14);
+```
+
+```python
+font = doc.add_font(open("MyFont.ttf", "rb").read())            # Python
+doc.add_text("Привет 中", font, 14)
+```
+
+```java
+CustomFont font = doc.addFont(Files.readAllBytes(Path.of("MyFont.ttf")));   // Java
+doc.addText("Привет 中", font, 14f);
+```
+
+```go
+font, err := doc.AddFont(ttf)                                  // Go
+err = doc.AddTextWithFont("Привет 中", font, 12)
+```
 
 ## Use from .NET
 

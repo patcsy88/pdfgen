@@ -8,11 +8,12 @@
 //! - Strings are NUL-terminated UTF-8.
 //! - Panics never cross the boundary; they become `PDFGEN_ERR_PANIC`.
 
-use pdfgen_core::{Block, Document, Font, Image, Table};
+use pdfgen_core::{Block, Document, Font, FontId, FontRef, Image, Table, MAX_FONT_BYTES};
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 pub const PDFGEN_OK: i32 = 0;
 pub const PDFGEN_ERR_NULL: i32 = -1;
@@ -64,10 +65,21 @@ unsafe fn bytes<'a>(p: *const u8, len: usize) -> Result<&'a [u8], i32> {
     Ok(if len == 0 { &[] } else { std::slice::from_raw_parts(p, len) })
 }
 
-fn font_from(code: i32) -> Result<Font, i32> {
-    Font::ALL
-        .get(usize::try_from(code).map_err(|_| fail(PDFGEN_ERR_ARG, "font code out of range"))?)
-        .copied()
+/// Source of the codes `pdfgen_doc_add_font` hands out. Process-wide, not per document, so a code from one
+/// document is never valid in another: a wrapper (or a C caller) that mixes them up gets `PDFGEN_ERR_ARG`
+/// and not another document's font.
+static NEXT_FONT_CODE: AtomicI32 = AtomicI32::new(Font::ALL.len() as i32);
+
+/// Built-in faces are codes 0 to 3; any other code must be one `pdfgen_doc_add_font` returned for this
+/// document.
+fn font_from(doc: &PdfgenDoc, code: i32) -> Result<FontRef, i32> {
+    if let Some(font) = usize::try_from(code).ok().and_then(|c| Font::ALL.get(c)) {
+        return Ok(FontRef::Standard(*font));
+    }
+    doc.1
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|&(_, id)| FontRef::Custom(id))
         .ok_or_else(|| fail(PDFGEN_ERR_ARG, "font code out of range"))
 }
 
@@ -81,7 +93,7 @@ macro_rules! tri {
 }
 
 /// Opaque document handle.
-pub struct PdfgenDoc(Document);
+pub struct PdfgenDoc(Document, Vec<(i32, FontId)>);
 
 /// Opaque table builder handle.
 pub struct PdfgenTable(Table);
@@ -101,7 +113,7 @@ pub extern "C" fn pdfgen_version() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn pdfgen_doc_new() -> *mut PdfgenDoc {
-    Box::into_raw(Box::new(PdfgenDoc(Document::new())))
+    Box::into_raw(Box::new(PdfgenDoc(Document::new(), Vec::new())))
 }
 
 /// # Safety
@@ -113,7 +125,8 @@ pub unsafe extern "C" fn pdfgen_doc_free(doc: *mut PdfgenDoc) {
     }
 }
 
-/// `font`: 0 Helvetica, 1 Helvetica-Bold, 2 Courier, 3 Courier-Bold.
+/// `font`: 0 Helvetica, 1 Helvetica-Bold, 2 Courier, 3 Courier-Bold, or a code from `pdfgen_doc_add_font`
+/// for this same document.
 ///
 /// # Safety
 /// `doc` valid handle; `text` valid NUL-terminated string.
@@ -122,12 +135,45 @@ pub unsafe extern "C" fn pdfgen_doc_add_text(doc: *mut PdfgenDoc, text: *const c
     guard(|| {
         let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
         let text = tri!(cstr(text));
-        let font = tri!(font_from(font));
+        let font = tri!(font_from(doc, font));
         if !(size.is_finite() && size > 0.0) {
             return fail(PDFGEN_ERR_ARG, "font size must be positive and finite");
         }
         doc.0.add_text(text, font, size);
         PDFGEN_OK
+    })
+}
+
+/// Adds a TrueType font (copied). On success `*out_font` is a font code for `pdfgen_doc_add_text`, 4 or more
+/// and valid for this document only; on failure it is -1.
+///
+/// # Safety
+/// `doc` valid handle; `data` points to `len` readable bytes (NULL only if `len` is 0) that stay unchanged
+/// during the call; `out_font` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_add_font(doc: *mut PdfgenDoc, data: *const u8, len: usize, out_font: *mut i32) -> i32 {
+    guard(|| {
+        if out_font.is_null() {
+            return fail(PDFGEN_ERR_NULL, "null output pointer");
+        }
+        *out_font = -1;
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let data = tri!(bytes(data, len));
+        // Checked before the copy: core enforces the same limit, but only after `to_vec`.
+        if data.len() > MAX_FONT_BYTES {
+            return fail(PDFGEN_ERR_CORE, &format!("bad font: font file is {} bytes, over the {MAX_FONT_BYTES} byte limit", data.len()));
+        }
+        match doc.0.add_font(data.to_vec()) {
+            Ok(id) => {
+                let Ok(code) = NEXT_FONT_CODE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1)) else {
+                    return fail(PDFGEN_ERR_CORE, "font codes exhausted");
+                };
+                doc.1.push((code, id));
+                *out_font = code;
+                PDFGEN_OK
+            }
+            Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+        }
     })
 }
 

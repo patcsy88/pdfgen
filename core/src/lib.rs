@@ -1,15 +1,23 @@
-//! Minimal PDF report generation: wrapped text, standard fonts, tables,
-//! images (raw RGB/gray and JPEG) and explicit page breaks.
+//! Minimal PDF report generation: wrapped text, fonts, tables, images (raw RGB/gray and JPEG) and explicit
+//! page breaks.
 //!
-//! Fonts are the PDF base-14 faces Helvetica, Helvetica-Bold, Courier and
-//! Courier-Bold with WinAnsi encoding (ASCII and Latin-1; other characters
-//! render as `?`). No font files are embedded. Widths and descriptor metrics
-//! come from the Adobe core-14 AFM files vendored in `core/afm/`.
+//! Text uses the PDF base-14 faces Helvetica, Helvetica-Bold, Courier and Courier-Bold with WinAnsi encoding
+//! (ASCII and Latin-1; other characters render as `?`), or a TrueType font added with `Document::add_font`.
+//! The base-14 faces are not embedded; their widths and descriptor metrics come from the Adobe core-14 AFM
+//! files vendored in `core/afm/`. An added font is subset to the glyphs used and embedded, and any character
+//! it has a glyph for is written as that glyph and mapped back to Unicode for copying and searching.
+//! There is no text shaping: no kerning, ligatures, bidirectional text or complex-script support.
 
 mod fontdata;
+mod truetype;
+
+/// Largest font file `Document::add_font` accepts.
+pub use truetype::MAX_FONT_BYTES;
 
 use fontdata::Metrics;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE_W: f32 = 595.0;
 const PAGE_H: f32 = 842.0;
@@ -34,9 +42,13 @@ const MIN_FONT_SIZE: f32 = 1.0;
 const MAX_PAGES: usize = 10_000;
 /// Most uncompressed page-content bytes `render` lays out before failing with [`Error::TooLarge`].
 const MAX_CONTENT_BYTES: usize = 256 << 20;
+/// Most fonts one document holds; `Document::add_font` fails with [`Error::BadFont`] beyond it.
+const MAX_FONTS: usize = 64;
+/// Resource number of the first added font on a page (`/F5`); `/F1` to `/F4` are the built-in faces.
+const CUSTOM_FONT_FIRST: usize = 5;
 // The xref writes every offset in the 10 digits the format fixes, so a file may not reach 10^10 bytes. The
-// output is the deflated page content plus the image data, both counted against `MAX_CONTENT_BYTES` (deflate
-// grows incompressible input by well under 1%), plus font tables and per-object overhead of a few MiB.
+// output is the deflated page content plus the image data and the font files text used, all counted against
+// `MAX_CONTENT_BYTES` (deflate grows incompressible input by well under 1%), plus per-object overhead of a few MiB.
 const _: () = assert!(MAX_CONTENT_BYTES as u64 * 2 < 10_000_000_000);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,9 +64,15 @@ pub enum Error {
     /// A font size, column width or image width is NaN, infinite, not positive, or above its limit, or a
     /// column width leaves no room inside its cell padding.
     BadDimension(String),
-    /// The document would exceed `MAX_PAGES` (10 000) pages or `MAX_CONTENT_BYTES` (256 MiB) bytes of
-    /// uncompressed page content and image data.
+    /// The document would exceed `MAX_PAGES` (10 000) pages, or `MAX_CONTENT_BYTES` (256 MiB) bytes of
+    /// uncompressed page content, image data and font data (the files of the added fonts text uses, and
+    /// the subsets written from them).
     TooLarge(String),
+    /// An added font is not a usable TrueType font (wrong format, a required or duplicate table, an
+    /// out-of-range offset, an `OS/2` licence that forbids embedding or subsetting), or exceeds a font limit.
+    /// `render` returns it too for a `FontId` this document does not hold and for a used font whose glyph
+    /// data turns out to be malformed when subsetting.
+    BadFont(String),
 }
 
 impl fmt::Display for Error {
@@ -66,6 +84,7 @@ impl fmt::Display for Error {
             Error::RowTooTall => write!(f, "table row taller than a page (together with the header)"),
             Error::BadDimension(m) => write!(f, "bad dimension: {m}"),
             Error::TooLarge(m) => write!(f, "document too large: {m}"),
+            Error::BadFont(m) => write!(f, "bad font: {m}"),
         }
     }
 }
@@ -284,15 +303,64 @@ pub struct Table {
 #[derive(Debug, Clone)]
 pub enum Block {
     Text { text: String, font: Font, size: f32 },
+    /// Text in a font added with [`Document::add_font`].
+    FontText { text: String, font: FontId, size: f32 },
     Table(Table),
     /// `width` in points; height follows the aspect ratio.
     Image { image: Image, width: f32 },
     PageBreak,
 }
 
+/// Handle to a font added with [`Document::add_font`]. It is valid for the document that added the font and
+/// for clones that still hold that font. Any other document rejects it at `render` with [`Error::BadFont`],
+/// including a clone that has since added a different font at the same position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontId {
+    uid: u64,
+    index: u32,
+}
+
+/// A built-in face or an added font, for [`Document::add_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontRef {
+    Standard(Font),
+    Custom(FontId),
+}
+
+impl From<Font> for FontRef {
+    fn from(f: Font) -> FontRef {
+        FontRef::Standard(f)
+    }
+}
+
+impl From<FontId> for FontRef {
+    fn from(f: FontId) -> FontRef {
+        FontRef::Custom(f)
+    }
+}
+
+/// A validated TrueType font file kept for embedding.
+#[derive(Clone)]
+struct CustomFont {
+    /// Unique to this font across all documents; clones share it, so a `FontId` stays valid in a clone.
+    uid: u64,
+    data: Vec<u8>,
+    info: truetype::FontInfo,
+}
+
+impl fmt::Debug for CustomFont {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CustomFont({} bytes, {})", self.data.len(), self.info.ps_name)
+    }
+}
+
+/// Source of `CustomFont::uid`.
+static NEXT_FONT_UID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone, Default)]
 pub struct Document {
     blocks: Vec<Block>,
+    fonts: Vec<CustomFont>,
 }
 
 impl Document {
@@ -305,8 +373,34 @@ impl Document {
         self
     }
 
-    pub fn add_text(&mut self, text: &str, font: Font, size: f32) -> &mut Self {
-        self.add(Block::Text { text: text.to_string(), font, size })
+    /// Adds text in a built-in [`Font`] or in a [`FontId`] returned by [`Document::add_font`].
+    pub fn add_text(&mut self, text: &str, font: impl Into<FontRef>, size: f32) -> &mut Self {
+        match font.into() {
+            FontRef::Standard(font) => self.add(Block::Text { text: text.to_string(), font, size }),
+            FontRef::Custom(font) => self.add(Block::FontText { text: text.to_string(), font, size }),
+        }
+    }
+
+    /// Adds a TrueType font (a single `glyf`-outline font; not CFF, a collection or a variable font) and
+    /// returns a handle for [`Document::add_text`]. Only the glyphs the document uses are embedded, and a font
+    /// that no text uses is not written. Characters the font has no glyph for are drawn as its glyph 0.
+    ///
+    /// Fails with [`Error::BadFont`] if the file is not a usable font, forbids embedding (`OS/2` fsType
+    /// "restricted licence"), is larger than 16 MiB, if the document already holds 64 fonts, or if all its
+    /// font files together would pass 256 MiB. The caller is responsible for the font's licence.
+    pub fn add_font(&mut self, ttf: Vec<u8>) -> Result<FontId, Error> {
+        if self.fonts.len() >= MAX_FONTS {
+            return Err(Error::BadFont(format!("a document holds at most {MAX_FONTS} fonts")));
+        }
+        let held: usize = self.fonts.iter().map(|f| f.data.len()).sum();
+        if held.saturating_add(ttf.len()) > MAX_CONTENT_BYTES {
+            return Err(Error::BadFont(format!("font files together exceed {MAX_CONTENT_BYTES} bytes")));
+        }
+        let info = truetype::parse(&ttf)?;
+        let index = self.fonts.len() as u32;
+        let uid = NEXT_FONT_UID.fetch_add(1, Ordering::Relaxed);
+        self.fonts.push(CustomFont { uid, data: ttf, info });
+        Ok(FontId { uid, index })
     }
 
     pub fn add_table(&mut self, table: Table) -> &mut Self {
@@ -319,6 +413,14 @@ impl Document {
 
     pub fn add_page_break(&mut self) -> &mut Self {
         self.add(Block::PageBreak)
+    }
+
+    /// Index into `self.fonts` for `id`, or [`Error::BadFont`] if this document does not hold that font.
+    fn font_index(&self, id: FontId) -> Result<usize, Error> {
+        match self.fonts.get(id.index as usize) {
+            Some(f) if f.uid == id.uid => Ok(id.index as usize),
+            _ => Err(Error::BadFont("font id does not belong to this document".into())),
+        }
     }
 
     /// Lay out all blocks and serialise a PDF 2.0 file.
@@ -336,26 +438,39 @@ impl Document {
     /// underflows to zero.
     ///
     /// Fails with [`Error::TooLarge`] if the layout needs more than 10 000 pages or more than 256 MiB of
-    /// uncompressed page content and image data; layout stops as soon as a limit is passed.
+    /// uncompressed page content, image data and font files used; layout stops as soon as a limit is passed.
+    ///
+    /// Fails with [`Error::BadFont`] if a text block uses a [`FontId`] from another document, or if a used
+    /// font's glyph data is malformed in a way only subsetting can see.
     pub fn render(&self) -> Result<Vec<u8>, Error> {
         for b in &self.blocks {
             match b {
                 Block::Text { size, .. } => check_dim("text size", *size, MIN_FONT_SIZE, MAX_TEXT_SIZE)?,
+                Block::FontText { font, size, .. } => {
+                    self.font_index(*font)?;
+                    check_dim("text size", *size, MIN_FONT_SIZE, MAX_TEXT_SIZE)?
+                }
                 Block::Table(t) => check_table_dims(t)?,
                 Block::Image { width, .. } => check_dim("image width", *width, 0.0, f32::MAX)?,
                 Block::PageBreak => {}
             }
         }
-        let mut lay = Layout::new();
+        let fonts = self
+            .fonts
+            .iter()
+            .map(|f| Ok(FontRt { data: &f.data, info: &f.info, glyphs: truetype::Glyphs::new(&f.data)?, referenced: false, gids: BTreeSet::new(), unicode: BTreeMap::new() }))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut lay = Layout::new(fonts);
         for b in &self.blocks {
             match b {
-                Block::Text { text, font, size } => lay.text(text, *font, *size)?,
+                Block::Text { text, font, size } => lay.text(text, Face::Std(*font), *size)?,
+                Block::FontText { text, font, size } => lay.text(text, Face::Custom(self.font_index(*font)?), *size)?,
                 Block::Table(t) => lay.table(t)?,
                 Block::Image { image, width } => lay.image(image, *width)?,
                 Block::PageBreak => lay.new_page()?,
             }
         }
-        Ok(lay.finish())
+        lay.finish()
     }
 }
 
@@ -403,7 +518,7 @@ fn layout_row(row: &[String], is_header: bool, t: &Table) -> (Vec<Vec<String>>, 
     let mut cells = Vec::with_capacity(t.column_widths.len());
     let mut lines = 1;
     for (i, w) in t.column_widths.iter().enumerate() {
-        let cell = wrap(row.get(i).map(String::as_str).unwrap_or(""), font, size, w - 2.0 * CELL_PAD, max_lines);
+        let cell = wrap(row.get(i).map(String::as_str).unwrap_or(""), size, w - 2.0 * CELL_PAD, max_lines, |c| font.char_width(c));
         let n = cell.len();
         lines = lines.max(n);
         cells.push(cell);
@@ -419,6 +534,26 @@ struct PageBuf {
     images: Vec<usize>,
 }
 
+/// A face for one block of text: a built-in font or the index of an added font.
+#[derive(Clone, Copy)]
+enum Face {
+    Std(Font),
+    Custom(usize),
+}
+
+/// An added font during one `render`: glyph lookup plus what the pages used of it.
+struct FontRt<'a> {
+    data: &'a [u8],
+    info: &'a truetype::FontInfo,
+    glyphs: truetype::Glyphs<'a>,
+    /// Some text block used this font, so it is written to the file.
+    referenced: bool,
+    /// Glyph ids written to a page; the font is subset to these.
+    gids: BTreeSet<u16>,
+    /// The character first written for each glyph id (not glyph 0), for the `ToUnicode` map.
+    unicode: BTreeMap<u16, char>,
+}
+
 struct Layout<'a> {
     pages: Vec<PageBuf>,
     /// Content bytes of every page but the last.
@@ -427,16 +562,21 @@ struct Layout<'a> {
     images: Vec<&'a Image>,
     /// Bytes of image data handed to `finish`; counted against `MAX_CONTENT_BYTES` with the page content.
     image_bytes: usize,
+    fonts: Vec<FontRt<'a>>,
+    /// Bytes of the font files text has used; counted against `MAX_CONTENT_BYTES` with the page content.
+    font_bytes: usize,
 }
 
 impl<'a> Layout<'a> {
-    fn new() -> Self {
+    fn new(fonts: Vec<FontRt<'a>>) -> Self {
         Layout {
             pages: vec![PageBuf { content: Vec::new(), images: Vec::new() }],
             done_bytes: 0,
             y: PAGE_H - MARGIN,
             images: Vec::new(),
             image_bytes: 0,
+            fonts,
+            font_bytes: 0,
         }
     }
 
@@ -454,11 +594,11 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
-    /// Fails once the page content and image data written so far pass `MAX_CONTENT_BYTES`.
+    /// Fails once the page content, image data and font files used so far pass `MAX_CONTENT_BYTES`.
     fn check_size(&self) -> Result<(), Error> {
-        let total = self.done_bytes + self.pages.last().map_or(0, |p| p.content.len()) + self.image_bytes;
+        let total = self.done_bytes + self.pages.last().map_or(0, |p| p.content.len()) + self.image_bytes + self.font_bytes;
         if total > MAX_CONTENT_BYTES {
-            return Err(Error::TooLarge(format!("page content and image data exceed {MAX_CONTENT_BYTES} bytes")));
+            return Err(Error::TooLarge(format!("page content, image data and fonts exceed {MAX_CONTENT_BYTES} bytes")));
         }
         Ok(())
     }
@@ -486,19 +626,63 @@ impl<'a> Layout<'a> {
         c.extend_from_slice(b") Tj ET\n");
     }
 
-    fn text(&mut self, text: &str, font: Font, size: f32) -> Result<(), Error> {
+    /// Writes `s` in added font `i` as two-byte glyph ids (Identity-H) and records the glyphs it uses.
+    fn put_custom(&mut self, x: f32, y: f32, i: usize, size: f32, s: &str) {
+        let f = &mut self.fonts[i];
+        let mut hex = String::with_capacity(s.len() * 4 + 2);
+        hex.push('<');
+        for ch in s.chars() {
+            let (gid, _) = f.glyphs.glyph(ch);
+            f.gids.insert(gid);
+            if gid != 0 {
+                f.unicode.entry(gid).or_insert(ch);
+            }
+            for shift in [12u32, 8, 4, 0] {
+                hex.push(char::from(b"0123456789ABCDEF"[usize::from((gid >> shift) & 0xF)]));
+            }
+        }
+        hex.push('>');
+        let c = &mut self.cur().content;
+        c.extend_from_slice(format!("BT /F{} {} Tf {:.2} {:.2} Td {} Tj ET\n", CUSTOM_FONT_FIRST + i, size, x, y, hex).as_bytes());
+    }
+
+    /// Marks added font `i` as used, so it is written to the file and its size counted.
+    fn use_font(&mut self, i: usize) {
+        let f = &mut self.fonts[i];
+        if !f.referenced {
+            f.referenced = true;
+            self.font_bytes += f.data.len();
+        }
+    }
+
+    fn text(&mut self, text: &str, face: Face, size: f32) -> Result<(), Error> {
         let lh = size * LEADING;
         // More lines than the remaining pages can hold make `new_page` fail with `TooLarge`, so wrapping
         // further would only allocate lines that are never placed.
         let per_page = ((PAGE_H - 2.0 * MARGIN) / lh) as usize + 1;
         let max_lines = (MAX_PAGES - self.pages.len() + 1) * per_page + 1;
-        for line in wrap(text, font, size, PAGE_W - 2.0 * MARGIN, max_lines) {
+        let max_w = PAGE_W - 2.0 * MARGIN;
+        let lines = match face {
+            Face::Std(font) => wrap(text, size, max_w, max_lines, |c| font.char_width(c)),
+            Face::Custom(i) => {
+                self.use_font(i);
+                self.check_size()?;
+                let g = &mut self.fonts[i].glyphs;
+                // A zero advance still counts as 1/1000 em, so a font whose every advance is 0 cannot put a whole
+                // paragraph on one line.
+                wrap(text, size, max_w, max_lines, |c| g.glyph(c).1.max(1))
+            }
+        };
+        for line in lines {
             if self.y - lh < MARGIN && !self.at_top() {
                 self.new_page()?;
             }
             self.y -= lh;
             let y = self.y + size * 0.2;
-            self.put_text(MARGIN, y, font, size, &line);
+            match face {
+                Face::Std(font) => self.put_text(MARGIN, y, font, size, &line),
+                Face::Custom(i) => self.put_custom(MARGIN, y, i, size, &line),
+            }
             self.check_size()?;
         }
         self.y -= size * 0.4; // paragraph gap
@@ -611,11 +795,13 @@ impl<'a> Layout<'a> {
         self.check_size()
     }
 
-    fn finish(self) -> Vec<u8> {
-        // Object ids: 1 catalog, 2 pages, 3..=6 fonts, 7..=10 font descriptors,
-        // then images, then (content, page) pairs.
+    fn finish(self) -> Result<Vec<u8>, Error> {
+        // Object ids: 1 catalog, 2 pages, 3..=6 fonts, 7..=10 font descriptors, then images, then five
+        // objects per added font that text used (Type0, CIDFont, descriptor, FontFile2, ToUnicode), then
+        // (content, page) pairs.
         let first_image = 11usize;
-        let first_page = first_image + self.images.len();
+        let first_font = first_image + self.images.len();
+        let first_page = first_font + 5 * self.fonts.iter().filter(|f| f.referenced).count();
         let mut w = Writer::new();
 
         w.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
@@ -664,7 +850,48 @@ impl<'a> Layout<'a> {
             );
             w.stream(first_image + i, dict, data);
         }
-        let fonts: String = Font::ALL.iter().map(|f| format!("/F{} {} 0 R ", f.index() + 1, 3 + f.index())).collect();
+        let mut fonts: String = Font::ALL.iter().map(|f| format!("/F{} {} 0 R ", f.index() + 1, 3 + f.index())).collect();
+        // Subsets are charged against the cap too: hinting tables and glyph data are copied from the file, and a
+        // font may be built so that several directory entries claim the same bytes.
+        let mut subset_bytes = 0usize;
+        for (n, (i, f)) in self.fonts.iter().enumerate().filter(|(_, f)| f.referenced).enumerate() {
+            let (type0, cid_font, desc, file, to_uni) = (first_font + 5 * n, first_font + 5 * n + 1, first_font + 5 * n + 2, first_font + 5 * n + 3, first_font + 5 * n + 4);
+            let subset = truetype::subset(f.data, &f.gids)?;
+            subset_bytes = subset_bytes.saturating_add(subset.len());
+            if subset_bytes > MAX_CONTENT_BYTES {
+                return Err(Error::TooLarge(format!("embedded font data exceeds {MAX_CONTENT_BYTES} bytes")));
+            }
+            let name = format!("{}+{}", truetype::subset_tag(f.data, &f.gids), f.info.ps_name);
+            let mut gids = f.gids.clone();
+            gids.insert(0);
+            let widths: String = gids.iter().map(|&g| format!("{g} [{}] ", f.glyphs.advance(g))).collect();
+            w.obj(
+                type0,
+                format!("<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{cid_font} 0 R] /ToUnicode {to_uni} 0 R >>").into_bytes(),
+            );
+            w.obj(
+                cid_font,
+                format!(
+                    "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {desc} 0 R /CIDToGIDMap /Identity /DW 1000 /W [{widths}] >>"
+                )
+                .into_bytes(),
+            );
+            let m = f.info;
+            w.obj(
+                desc,
+                format!(
+                    "<< /Type /FontDescriptor /FontName /{name} /Flags {} /FontBBox [{} {} {} {}] /ItalicAngle {} /Ascent {} /Descent {} /CapHeight {} /StemV {} /FontFile2 {file} 0 R >>",
+                    m.flags, m.bbox[0], m.bbox[1], m.bbox[2], m.bbox[3], m.italic_angle, m.ascent, m.descent, m.cap_height, m.stem_v
+                )
+                .into_bytes(),
+            );
+            let data = deflate(&subset);
+            w.stream(file, format!("<< /Filter /FlateDecode /Length {} /Length1 {} >>", data.len(), subset.len()), data);
+            let cmap = deflate(&truetype::to_unicode_cmap(&f.unicode));
+            w.stream(to_uni, format!("<< /Filter /FlateDecode /Length {} >>", cmap.len()), cmap);
+            fonts.push_str(&format!("/F{} {} 0 R ", CUSTOM_FONT_FIRST + i, type0));
+        }
+        // `fonts` above lists the built-in faces and every added font used.
         for (i, p) in self.pages.iter().enumerate() {
             let cid = first_page + 2 * i;
             let data = deflate(&p.content);
@@ -679,7 +906,7 @@ impl<'a> Layout<'a> {
                 .into_bytes(),
             );
         }
-        w.finish()
+        Ok(w.finish())
     }
 }
 
@@ -692,15 +919,15 @@ fn deflate(data: &[u8]) -> Vec<u8> {
 /// allocation is bounded by the caller's limit and not by the input size.
 ///
 /// Widths are tracked as running sums of per-character advances, so the cost is linear in `text`.
-fn wrap(text: &str, font: Font, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+fn wrap(text: &str, size: f32, max_w: f32, max_lines: usize, mut width_of: impl FnMut(char) -> u32) -> Vec<String> {
     let fits = |units: u64| units as f32 * size / 1000.0 <= max_w;
-    let space = font.char_width(' ') as u64;
+    let space = width_of(' ') as u64;
     let mut out = Vec::new();
     for para in text.split('\n') {
         let mut line = String::new();
         let mut line_units = 0u64;
         for word in para.split(|c: char| c.is_whitespace() && c != '\u{a0}').filter(|w| !w.is_empty()) {
-            let word_units: u64 = word.chars().map(|c| font.char_width(c) as u64).sum();
+            let word_units: u64 = word.chars().map(|c| width_of(c) as u64).sum();
             let cand_units = if line.is_empty() { word_units } else { line_units + space + word_units };
             if fits(cand_units) {
                 if !line.is_empty() {
@@ -719,7 +946,7 @@ fn wrap(text: &str, font: Font, size: f32, max_w: f32, max_lines: usize) -> Vec<
             let mut cur = String::new();
             let mut cur_units = 0u64;
             for ch in word.chars() {
-                let cw = font.char_width(ch) as u64;
+                let cw = width_of(ch) as u64;
                 if !cur.is_empty() && !fits(cur_units + cw) {
                     out.push(std::mem::take(&mut cur));
                     if out.len() >= max_lines {

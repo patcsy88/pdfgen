@@ -147,6 +147,93 @@ describe('fonts', () => {
   });
 });
 
+// Custom-font PDFs are Type0, which the Arlington check over test-output/ cannot validate yet, so they go to
+// the OS temp dir (with a .pdf extension, which qpdf under AppArmor requires) and are deleted afterwards.
+const fixtureFont = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'ffi', 'tests', 'fixtures', 'pdfgen-test.ttf');
+
+function loadFixtureFont() {
+  try {
+    return readFileSync(fixtureFont);
+  } catch (e) {
+    throw new Error(`font fixture missing at ${fixtureFont}`, { cause: e });
+  }
+}
+
+/** Requires `qpdf --check` to pass on the PDF, written to a temp dir that is removed; returns the qdf text. */
+function checkedTemp(name, pdf) {
+  const dir = mkdtempSync(join(tmpdir(), 'pdfgen-font-'));
+  try {
+    const path = join(dir, `${name}.pdf`);
+    writeFileSync(path, pdf);
+    const r = qpdf('--check', path);
+    assert.equal(r.status, 0, `qpdf --check exited ${r.status} for ${name}:\n${r.output}`);
+    return qdf(path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('custom fonts', () => {
+  it('draws text in an added TrueType font as Type0', () => {
+    const ttf = loadFixtureFont();
+    const pdf = render((d) => {
+      const f = d.addFont(ttf);
+      assert.ok(f.code >= 4);
+      d.addText('ABCD W i \u00c4 \u0416 \u4e2d \u{1f600}', f, 14).addText('built-in still works', Font.Helvetica, 12);
+    });
+    const text = checkedTemp('custom', pdf);
+    assert.match(text, /\/Type0/);
+    assert.ok(text.includes('/BaseFont /Helvetica'));
+  });
+
+  it('gives two fonts distinct usable handles', () => {
+    const ttf = loadFixtureFont();
+    const pdf = render((d) => {
+      const a = d.addFont(ttf);
+      const b = d.addFont(ttf);
+      assert.notEqual(a.code, b.code);
+      d.addText('AB', a, 12).addText('CD', b, 12);
+    });
+    checkedTemp('two', pdf);
+  });
+
+  it('rejects a handle from another document before any native call, and works with other documents alive', () => {
+    const ttf = loadFixtureFont();
+    const d1 = new PdfDocument();
+    const d2 = new PdfDocument();
+    try {
+      const f1 = d1.addFont(ttf);
+      assert.throws(() => d2.addText('A', f1, 12), (e) => e instanceof TypeError && /different/.test(e.message));
+      d1.addText('A', f1, 12);
+      checkedTemp('others', d1.render());
+    } finally {
+      d1.dispose();
+      d2.dispose();
+    }
+  });
+
+  it('reports bad font bytes and empty bytes with the library error', () => {
+    const doc = new PdfDocument();
+    try {
+      for (const bytes of [Buffer.from('junkjunk'), new Uint8Array(0)]) {
+        assert.throws(() => doc.addFont(bytes), (e) => e instanceof PdfError && e.code === -4 && /bad font/.test(e.message));
+      }
+      assert.throws(() => doc.addFont('x'), TypeError);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const ttf = loadFixtureFont();
+    const doc = new PdfDocument();
+    const f = doc.addFont(ttf);
+    doc.dispose();
+    assert.throws(() => doc.addFont(ttf), /disposed/);
+    assert.throws(() => doc.addText('A', f, 12), /disposed/);
+  });
+});
+
 describe('tables', () => {
   const sample = () =>
     new PdfTable([120, 80, 80], 10).setHeader('Item', 'Qty', 'Price').addRow('Widget', '4', '3.50').addRow('Gadget', '12', '19.99');

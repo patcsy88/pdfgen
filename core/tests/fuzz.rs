@@ -244,6 +244,7 @@ fn random_documents_render_to_valid_pdfs_or_documented_errors() {
                     Error::BadImageData(_) => "BadImageData",
                     Error::BadJpeg(_) => "BadJpeg",
                     Error::TooLarge(_) => "TooLarge",
+                    Error::BadFont(_) => "BadFont",
                 }).or_default() += 1;
             }
             Ok(Ok(bytes)) => {

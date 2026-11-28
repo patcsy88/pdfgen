@@ -83,7 +83,7 @@ public class TextFontTest {
         try (PdfDocument doc = new PdfDocument()) {
             expectThrows(IllegalArgumentException.class, () -> doc.addText("before\0after"));
             expectThrows(NullPointerException.class, () -> doc.addText(null));
-            expectThrows(NullPointerException.class, () -> doc.addText("x", null, 12f));
+            expectThrows(NullPointerException.class, () -> doc.addText("x", (Font) null, 12f));
         }
     }
 }

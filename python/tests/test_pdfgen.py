@@ -16,7 +16,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from pdfgen import Font, PdfDocument, PdfError, PdfTable, native_version
+from pdfgen import CustomFont, Font, PdfDocument, PdfError, PdfTable, native_version
 from pdfgen import _native
 
 OUT = Path(__file__).resolve().parents[1] / "test-output"
@@ -149,6 +149,105 @@ class FontTests(unittest.TestCase):
                 doc.add_text("before\0after")
             with self.assertRaises(TypeError):
                 doc.add_text(b"bytes")
+
+
+FIXTURE_FONT = Path(__file__).resolve().parents[2] / "ffi" / "tests" / "fixtures" / "pdfgen-test.ttf"
+
+
+def font_bytes() -> bytes:
+    return FIXTURE_FONT.read_bytes()  # raises FileNotFoundError if the fixture is missing
+
+
+def check_outside_test_output(pdf: bytes) -> str:
+    """`qpdf --check`s the PDF in the OS temp dir (test-output/ is Arlington-validated, which cannot yet
+    handle Type0 fonts), deletes it, and returns its decompressed text."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "custom_font.pdf"
+        path.write_bytes(pdf)
+        status, output = qpdf("--check", str(path))
+        assert status == 0, f"qpdf --check exited {status}:\n{output}"
+        return qdf(path)
+
+
+class CustomFontTests(unittest.TestCase):
+    def test_text_in_a_custom_font_renders_a_valid_type0_pdf(self):
+        with PdfDocument() as doc:
+            font = doc.add_font(font_bytes())
+            self.assertIsInstance(font, CustomFont)
+            self.assertGreaterEqual(font.code, 4)
+            doc.add_text("ABCD W i \u00c4 \u0416 \u4e2d \U0001f600", font, 14)
+            text = check_outside_test_output(doc.render())
+        self.assertIn("/Type0", text)
+
+    def test_two_fonts_have_distinct_handles_and_both_render(self):
+        with PdfDocument() as doc:
+            a = doc.add_font(font_bytes())
+            b = doc.add_font(bytearray(font_bytes()))
+            self.assertNotEqual(a.code, b.code)
+            doc.add_text("ABC", a).add_text("DEW", b)
+            text = check_outside_test_output(doc.render())
+        self.assertGreaterEqual(text.count("/Type0"), 2)
+
+    def test_builtin_text_still_works_beside_a_custom_font(self):
+        with PdfDocument() as doc:
+            font = doc.add_font(font_bytes())
+            doc.add_text("built-in").add_text("AB", font).add_text("bold", Font.HELVETICA_BOLD)
+            text = check_outside_test_output(doc.render())
+        self.assertIn("/BaseFont /Helvetica", text)
+        self.assertIn("/Type0", text)
+
+    def test_a_handle_from_another_document_is_rejected_before_the_native_call(self):
+        with PdfDocument() as one, PdfDocument() as two:
+            font = one.add_font(font_bytes())
+            with self.assertRaisesRegex(ValueError, "different document"):
+                two.add_text("A", font)
+            # The other document is untouched and its own handle still works.
+            two.add_font(font_bytes())
+            one.add_text("A", font)
+
+    def test_a_handle_works_after_other_documents_exist(self):
+        with PdfDocument() as doc:
+            font = doc.add_font(font_bytes())
+            with PdfDocument() as other:
+                other.add_text("x")
+            doc.add_text("ABC", font)
+            check_outside_test_output(doc.render())
+
+    def test_invalid_and_empty_font_bytes_give_the_library_error(self):
+        with PdfDocument() as doc:
+            for data in (b"\x01" * 8, b""):
+                with self.subTest(data=data), self.assertRaisesRegex(PdfError, "bad font") as cm:
+                    doc.add_font(data)
+                self.assertEqual(cm.exception.code, -4)
+
+    def test_rejects_non_bytes_font_data(self):
+        with PdfDocument() as doc, self.assertRaises(TypeError):
+            doc.add_font("font.ttf")
+
+    def test_use_after_close_behaves_like_other_calls(self):
+        doc = PdfDocument()
+        font = doc.add_font(font_bytes())
+        doc.close()
+        with self.assertRaisesRegex(ValueError, "closed"):
+            doc.add_text("A", font)
+        with self.assertRaisesRegex(ValueError, "closed"):
+            doc.add_font(font_bytes())
+
+    def test_a_font_handle_cannot_be_forged_or_retargeted(self):
+        with PdfDocument() as one, PdfDocument() as two:
+            font = one.add_font(font_bytes())
+            two.add_font(font_bytes())
+            with self.assertRaises(TypeError):
+                CustomFont(object(), two, 4)
+            with self.assertRaises(AttributeError):
+                font.document = two
+            with self.assertRaises(AttributeError):
+                font.code = 4
+            self.assertIs(font.document, one)
+            # A bare integer taken from another document is rejected by the library, not mapped to this
+            # document's own first font.
+            with self.assertRaisesRegex(PdfError, "font code out of range"):
+                two.add_text("A", font.code)
 
 
 class TableTests(unittest.TestCase):

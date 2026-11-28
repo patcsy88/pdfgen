@@ -194,3 +194,88 @@ fn version_string() {
     let v = unsafe { CStr::from_ptr(pdfgen_version()) }.to_str().unwrap();
     assert_eq!(v, env!("CARGO_PKG_VERSION"));
 }
+
+const FIXTURE_FONT: &[u8] = include_bytes!("fixtures/pdfgen-test.ttf");
+
+#[test]
+fn added_fonts_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let other = pdfgen_doc_new();
+        let mut code = 7;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_OK, "{}", last_error());
+        assert!(code >= 4, "an added font's code is 4 or more, got {code}");
+        let mut second = 0;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut second), PDFGEN_OK);
+        assert!(second >= 4 && second != code, "the second font gets its own code, got {second} and {code}");
+
+        // Text in the added font, including characters outside Latin-1.
+        let text = cs("ABC \u{416}\u{4E2D}\u{1F600}");
+        assert_eq!(pdfgen_doc_add_text(doc, text.as_ptr(), code, 14.0), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_add_text(doc, text.as_ptr(), 0, 14.0), PDFGEN_OK);
+
+        // A code is per document: `other` holds no font, so the code is out of range there.
+        assert_eq!(pdfgen_doc_add_text(other, text.as_ptr(), code, 14.0), PDFGEN_ERR_ARG);
+        assert!(last_error().contains("font code out of range"), "{}", last_error());
+        assert_eq!(pdfgen_doc_add_text(doc, text.as_ptr(), code.max(second) + 1_000_000, 14.0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_text(doc, text.as_ptr(), -1, 14.0), PDFGEN_ERR_ARG);
+
+        let bytes = render(doc);
+        let p = qpdf_check("ffi_added_font.pdf", &bytes);
+        assert_eq!(npages(&p), 1);
+        assert!(bytes.windows(7).any(|w| w == b"/Type0 "), "the used font is embedded");
+        pdfgen_doc_free(doc);
+        pdfgen_doc_free(other);
+    }
+}
+
+#[test]
+fn add_font_errors_are_codes_and_leave_out_font_at_minus_one() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let mut code = 7;
+        let junk = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(pdfgen_doc_add_font(doc, junk.as_ptr(), junk.len(), &mut code), PDFGEN_ERR_CORE);
+        assert_eq!(code, -1);
+        assert!(last_error().contains("bad font"), "{}", last_error());
+        assert_eq!(pdfgen_doc_add_font(doc, ptr::null(), 0, &mut code), PDFGEN_ERR_CORE, "an empty file is not a font");
+        assert_eq!(pdfgen_doc_add_font(doc, ptr::null(), 5, &mut code), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), ptr::null_mut()), PDFGEN_ERR_NULL);
+        code = 7;
+        assert_eq!(pdfgen_doc_add_font(ptr::null_mut(), FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_ERR_NULL);
+        assert_eq!(code, -1, "a NULL doc still leaves -1 in out_font");
+
+        // A failed add does not use up a slot: the next good font works.
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_OK);
+        assert!(code >= 4);
+
+        // The 64-font limit comes back as a core error.
+        for _ in 1..64 {
+            assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_OK);
+        }
+        assert!(code >= 4, "the 64th font still gets a code");
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_ERR_CORE);
+        assert_eq!(code, -1);
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn a_font_code_from_another_document_is_rejected_even_if_that_document_has_fonts() {
+    unsafe {
+        let a = pdfgen_doc_new();
+        let b = pdfgen_doc_new();
+        let (mut ca, mut cb) = (-1, -1);
+        assert_eq!(pdfgen_doc_add_font(a, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut ca), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_font(b, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut cb), PDFGEN_OK);
+        assert_ne!(ca, cb, "codes are unique across documents, so each one names a single font");
+        let t = cs("AB");
+        // Each document accepts its own code and rejects the other's, not silently using its own first font.
+        assert_eq!(pdfgen_doc_add_text(a, t.as_ptr(), ca, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(b, t.as_ptr(), cb, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(a, t.as_ptr(), cb, 12.0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_text(b, t.as_ptr(), ca, 12.0), PDFGEN_ERR_ARG);
+        pdfgen_doc_free(a);
+        pdfgen_doc_free(b);
+    }
+}

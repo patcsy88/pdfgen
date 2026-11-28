@@ -98,6 +98,33 @@ export class PdfTable {
   }
 }
 
+const fontToken = Symbol('CustomFont');
+
+/**
+ * A TrueType font added to one document with `PdfDocument.addFont`. It is valid for that document only;
+ * `addText` on any other document rejects it. Not constructible directly.
+ */
+export class CustomFont {
+  #document;
+  #code;
+
+  constructor(token, document, code) {
+    if (token !== fontToken) throw new TypeError('CustomFont is created by PdfDocument.addFont');
+    this.#document = document;
+    this.#code = code;
+  }
+
+  /** The document that owns this font. */
+  get document() {
+    return this.#document;
+  }
+
+  /** The font code of the C ABI (4 or more). */
+  get code() {
+    return this.#code;
+  }
+}
+
 /** A document being built. Call `dispose()` when done. */
 export class PdfDocument {
   #handle;
@@ -119,9 +146,35 @@ export class PdfDocument {
     return this.#handle;
   }
 
+  /**
+   * Adds wrapped text. `font` is a `Font` value or a `CustomFont` returned by `addFont` on this same document;
+   * a `CustomFont` from another document throws a TypeError.
+   */
   addText(text, font = Font.Helvetica, size = 12) {
-    check(n.pdfgen_doc_add_text(this.#h, requireString(text, 'text'), font, size));
+    const h = this.#h;
+    requireString(text, 'text');
+    if (font instanceof CustomFont) {
+      if (font.document !== this) throw new TypeError('font belongs to a different PdfDocument');
+      font = font.code;
+    }
+    check(n.pdfgen_doc_add_text(h, text, font, size));
     return this;
+  }
+
+  /**
+   * Adds a TrueType font (a single font with glyf outlines; not CFF/OpenType, a collection or a variable font)
+   * from `fontBytes` (copied) and returns a handle to pass to `addText`. The handle is valid for this document
+   * only. Only the glyphs the document uses are embedded. There is no text shaping (no kerning, ligatures,
+   * bidirectional text or complex scripts). The caller is responsible for the font's licence; a font whose
+   * OS/2 fsType forbids embedding, subsetting or outlines is rejected with a `PdfError`.
+   * @param {Uint8Array} fontBytes
+   * @returns {CustomFont}
+   */
+  addFont(fontBytes) {
+    if (!(fontBytes instanceof Uint8Array)) throw new TypeError('fontBytes must be a Buffer or Uint8Array');
+    const out = [0];
+    check(n.pdfgen_doc_add_font(this.#h, fontBytes, typedArrayLength.call(fontBytes), out));
+    return new CustomFont(fontToken, this, out[0]);
   }
 
   addPageBreak() {
