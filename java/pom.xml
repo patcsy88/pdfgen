@@ -6,7 +6,7 @@
 
   <groupId>io.github.patcsy88</groupId>
   <artifactId>pdfgen</artifactId>
-  <version>0.4.0</version>
+  <version>0.5.0</version>
   <packaging>jar</packaging>
 
   <name>pdfgen</name>

@@ -1,6 +1,6 @@
 # Design note: document metadata
 
-Status: implemented (unreleased; written against v0.4.0 (`core/src/lib.rs`, `ffi/src/lib.rs`), shipping in the next release, planned as 0.5.0). The seven open questions are answered under "Decisions". Where the implementation chose something the first draft left open, the section says so.
+Status: implemented in v0.5.0 (written against v0.4.0: `core/src/lib.rs`, `ffi/src/lib.rs`). The seven open questions are answered under "Decisions". Where the implementation chose something the first draft left open, the section says so.
 Roadmap item: P1, "Metadata and document properties" (see `ROADMAP.md`). It also unblocks PDF/A (P2).
 
 ## Problem

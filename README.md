@@ -39,11 +39,12 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
   Python (3.10 and 3.13), Java and Go (1.24 and stable) on pushes to `main` and on pull requests.
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.4.0`.
+  `go get github.com/patcsy88/pdfgen/go@v0.5.0`.
 
 ### Release history
 
-The latest release is [v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) (2026-11-29). Earlier ones are
+The latest release is [v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) (2026-11-29). Earlier ones are
+[v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) (2026-11-29),
 [v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) (2026-11-29),
 [v0.2.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.2) (2026-11-28),
 [v0.2.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.1) (2026-11-28),
@@ -57,7 +58,10 @@ argument of `addText` is now ambiguous. v0.4.0 adds per-document resource limits
 a minor release because the public Rust API gained `Limits`, `Document::set_limits` and `Error::BadLimit` (a
 `match` on `Error` that lists every variant must add an arm). At the default limits behavior is unchanged,
 except that a rendered page's content never passes the content cap, where v0.3.0 could pass it by one line.
-`git log v0.4.0..HEAD` lists anything pushed to `main` since.
+v0.5.0 adds document metadata (see [Metadata](#metadata)); it is a minor release because the public Rust API gained
+`Metadata`, `Timestamp`, `Document::set_metadata` and `Error::BadMetadata` (a `match` on `Error` that lists every
+variant must add an arm). A document that sets no metadata renders byte for byte as in v0.4.0.
+`git log v0.5.0..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
 |---|---|---|---|---|
@@ -310,9 +314,9 @@ The JPEG pixel cap (100 Mpx) is not configurable.
 
 ### Metadata
 
-Unreleased: v0.4.0 has no metadata API. On `main` a document can carry a title, author, subject, keywords,
-creator, producer, language, creation date and modification date, in the Rust core, the C ABI and all five
-wrappers. It ships with the next release (design: `docs/design/metadata.md`).
+Since v0.5.0 a document can carry a title, author, subject, keywords, creator, producer, language, creation date and
+modification date, in the Rust core, the C ABI and all five wrappers; v0.4.0 has no metadata API (design:
+`docs/design/metadata.md`).
 
 `render` writes only what was set:
 

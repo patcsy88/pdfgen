@@ -1,6 +1,6 @@
 # Roadmap
 
-Status is as of v0.4.0 plus document metadata, which is unreleased. It comes from the README and the public API in `core/src/lib.rs`. Order is by priority and dependency, not by date.
+Status is as of v0.5.0 (document metadata). It comes from the README and the public API in `core/src/lib.rs`. Order is by priority and dependency, not by date.
 
 | Priority | Capability | Strategic value | Status | Main gap |
 |---|---|---|---|---|
@@ -11,7 +11,7 @@ Status is as of v0.4.0 plus document metadata, which is unreleased. It comes fro
 | P1 | Headers, footers and page numbering | Business documents | Not started | No API. "Page N of M" needs a pass that knows the total page count. |
 | P1 | Hyperlinks and PDF bookmarks | Professional documents | Not started | No API. Needs link annotations and an outline tree. |
 | P1 | SVG support | Richer graphics | Not started | There are no vector drawing primitives yet. SVG should be built on those. |
-| P1 | Metadata and document properties | Enterprise requirements | Done, unreleased | Title, author, subject, keywords, creator, producer, language, creation date and modification date, in the Rust core, the C ABI (`pdfgen_doc_set_metadata`) and all five wrappers (design: `docs/design/metadata.md`). Text and dates go to an XMP stream; the Info dictionary holds only `/CreationDate` and `/ModDate`; the language is also the catalog `/Lang`. A document that sets nothing renders as before, and no value comes from the clock. Open: no getter in the C ABI or the wrappers (Rust has `Document::metadata()`), no PDF/A identification in the XMP, and no custom keys or XMP schemas. |
+| P1 | Metadata and document properties | Enterprise requirements | Done in v0.5.0 | Title, author, subject, keywords, creator, producer, language, creation date and modification date, in the Rust core, the C ABI (`pdfgen_doc_set_metadata`) and all five wrappers (design: `docs/design/metadata.md`). Text and dates go to an XMP stream; the Info dictionary holds only `/CreationDate` and `/ModDate`; the language is also the catalog `/Lang`. A document that sets nothing renders as before, and no value comes from the clock. Open: no getter in the C ABI or the wrappers (Rust has `Document::metadata()`), no PDF/A identification in the XMP, and no custom keys or XMP schemas. |
 | P2 | PDF/A support | Archiving | Not started | Added fonts are embedded, but the four built-in faces never are, so a PDF/A document would need an added font for every text block, or the built-ins embedded. The XMP stream exists now (metadata), but it carries no PDF/A identification, and the Info dictionary would have to go. It also needs a colour profile. |
 | P2 | PDF/UA accessibility | Accessibility compliance | Not started | Needs a tagged structure tree. The document language exists now (catalog `/Lang`, from metadata). Added fonts write a `ToUnicode` map; the built-in faces write none and rely on their WinAnsi encoding. |
 | P2 | Annotations and interactive forms | Advanced documents | Not started | Reuses the link-annotation work from hyperlinks. Forms add AcroForm and appearance streams. |
