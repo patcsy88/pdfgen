@@ -4,6 +4,7 @@
 qpdf is not a PDF 2.0 conformance validator; see README.md for what the checks cover.
 """
 
+import datetime
 import copy
 import ctypes
 import os
@@ -19,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 import pdfgen
-from pdfgen import CustomFont, Font, Limit, PdfDocument, PdfError, PdfTable, native_version
+from pdfgen import CustomFont, Font, Limit, MetadataField, PdfDocument, PdfError, PdfTable, native_version
 from pdfgen import _native
 
 OUT = Path(__file__).resolve().parents[1] / "test-output"
@@ -613,6 +614,145 @@ class LimitTests(unittest.TestCase):
             doc.set_limit(Limit.PAGES, 1)
         with self.assertRaisesRegex(ValueError, "closed"):
             doc.get_limit(Limit.PAGES)
+
+
+class MetadataTests(unittest.TestCase):
+    @staticmethod
+    def pdf(doc: PdfDocument, name: str) -> bytes:
+        doc.add_text("hello")
+        pdf = doc.render()
+        checked(name, pdf)
+        return pdf
+
+    def test_ids_match_the_c_abi(self):
+        self.assertEqual([int(f) for f in MetadataField], list(range(9)))
+        self.assertIs(pdfgen.MetadataField, MetadataField)
+        self.assertIn("MetadataField", pdfgen.__all__)
+
+    def test_every_field_is_written(self):
+        with PdfDocument() as doc:
+            for field, text in (
+                (MetadataField.TITLE, "A title"),
+                (MetadataField.AUTHOR, "An author"),
+                (MetadataField.SUBJECT, "A subject"),
+                (MetadataField.KEYWORDS, "a, b"),
+                (MetadataField.CREATOR, "a creator"),
+                (MetadataField.PRODUCER, "a producer"),
+                (MetadataField.LANGUAGE, "en-GB"),
+            ):
+                self.assertIs(doc.set_metadata(field, text), doc)
+            doc.set_metadata(MetadataField.CREATED, "2026-11-29T14:45:26+08:00")
+            doc.set_metadata(int(MetadataField.MODIFIED), "2026-11-30T01:02:03Z")
+            pdf = self.pdf(doc, "metadata_all.pdf")
+        for needle in (
+            b"<dc:title>", b"A title", b"An author", b"A subject", b"a, b", b"a creator", b"a producer",
+            b"en-GB", b"/CreationDate (D:20261129144526+08'00)", b"/ModDate (D:20261130010203Z)", b"/Lang",
+            b"/Metadata", b"<?xpacket",
+        ):
+            self.assertIn(needle, pdf)
+
+    def test_clearing_with_none_and_empty_removes_everything(self):
+        with PdfDocument() as doc:
+            doc.set_metadata(MetadataField.TITLE, "T").set_metadata(MetadataField.LANGUAGE, "en")
+            doc.set_created(datetime.datetime(2020, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc))
+            doc.set_metadata(MetadataField.TITLE, None)
+            doc.set_metadata(MetadataField.LANGUAGE, "")
+            doc.set_created(None)
+            pdf = self.pdf(doc, "metadata_cleared.pdf")
+        for needle in (b"/Metadata", b"<?xpacket", b"/Info", b"/Lang", b"CreationDate"):
+            self.assertNotIn(needle, pdf)
+
+    def test_rejected_values_keep_the_old_one(self):
+        with PdfDocument() as doc:
+            doc.set_metadata(MetadataField.TITLE, "Old title")
+            doc.set_metadata(MetadataField.LANGUAGE, "en")
+            for field, value in (
+                (MetadataField.TITLE, "bad\x01control"),
+                (MetadataField.LANGUAGE, "en_GB"),
+                (MetadataField.CREATED, "yesterday"),
+                (MetadataField.MODIFIED, "2026-11-29T14:45:26.5Z"),
+                (99, "x"),
+            ):
+                with self.subTest(field=field, value=value), self.assertRaises(PdfError) as cm:
+                    doc.set_metadata(field, value)
+                self.assertEqual(cm.exception.code, -3)
+                self.assertTrue(str(cm.exception))
+            pdf = self.pdf(doc, "metadata_rejected.pdf")
+        self.assertIn(b"Old title", pdf)
+        self.assertIn(b"(en)", pdf)
+        self.assertNotIn(b"CreationDate", pdf)
+
+    def test_typed_dates(self):
+        tz = datetime.timezone
+        with PdfDocument() as doc:
+            east = tz(datetime.timedelta(hours=8))
+            self.assertIs(doc.set_created(datetime.datetime(2026, 11, 29, 14, 45, 26, 987654, tzinfo=east)), doc)
+            self.assertIs(doc.set_modified(datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=tz.utc)), doc)
+            pdf = self.pdf(doc, "metadata_dates.pdf")
+        self.assertIn(b"/CreationDate (D:20261129144526+08'00)", pdf)
+        self.assertIn(b"/ModDate (D:20260102030405Z)", pdf)
+        self.assertIn(b"2026-11-29T14:45:26+08:00", pdf)
+        self.assertIn(b"2026-01-02T03:04:05Z", pdf)
+        with PdfDocument() as doc:
+            west = tz(-datetime.timedelta(hours=3, minutes=30))
+            doc.set_modified(datetime.datetime(2026, 5, 6, 7, 8, 9, tzinfo=west))
+            pdf = self.pdf(doc, "metadata_negative_offset.pdf")
+        self.assertIn(b"/ModDate (D:20260506070809-03'30)", pdf)
+        self.assertIn(b"2026-05-06T07:08:09-03:30", pdf)
+
+    def test_date_argument_checks(self):
+        utc = datetime.timezone.utc
+        with PdfDocument() as doc:
+            for setter in (doc.set_created, doc.set_modified):
+                with self.assertRaisesRegex(ValueError, "timezone-aware"):
+                    setter(datetime.datetime(2026, 1, 1))
+                odd = datetime.timezone(datetime.timedelta(seconds=30))
+                with self.assertRaises(ValueError):
+                    setter(datetime.datetime(2026, 1, 1, tzinfo=odd))
+                with self.assertRaises(TypeError):
+                    setter("2026-01-01T00:00:00Z")
+            with self.assertRaises(TypeError):
+                doc.set_metadata(MetadataField.TITLE, 5)
+            with self.assertRaises(ValueError):
+                doc.set_metadata(MetadataField.TITLE, "a\0b")
+            with self.assertRaises(ValueError):
+                doc.set_metadata(2**31, "x")
+            with self.assertRaises(ValueError):
+                doc.set_metadata(True, "x")
+            doc.set_created(datetime.datetime(1, 1, 1, tzinfo=utc))
+            year1 = self.pdf(doc, "metadata_year1.pdf")
+            self.assertIn(b"D:00010101000000Z", year1)
+            self.assertIn(b"0001-01-01T00:00:00Z", year1)
+            doc.set_created(None)
+            pdf = self.pdf(doc, "metadata_arg_checks.pdf")
+        self.assertNotIn(b"/Metadata", pdf)
+
+    def test_text_limit_is_64_kib(self):
+        with PdfDocument() as doc:
+            doc.set_metadata(MetadataField.SUBJECT, "a" * 65536)
+            with self.assertRaises(PdfError) as cm:
+                doc.set_metadata(MetadataField.SUBJECT, "a" * 65537)
+            self.assertEqual(cm.exception.code, -3)
+
+    def test_non_latin_and_xml_special_characters_round_trip(self):
+        title = "Tïtle 日本語 😀 & <b> \"q\" 'a'"
+        with PdfDocument() as doc:
+            doc.set_metadata(MetadataField.TITLE, title)
+            pdf = self.pdf(doc, "metadata_unicode.pdf")
+        self.assertIn("Tïtle 日本語 😀".encode("utf-8"), pdf)
+        self.assertIn(b"&amp; &lt;b&gt;", pdf)
+        self.assertNotIn(b"& <b>", pdf)
+
+    def test_closed_document_raises(self):
+        doc = PdfDocument()
+        doc.close()
+        for call in (
+            lambda: doc.set_metadata(MetadataField.TITLE, "x"),
+            lambda: doc.set_created(datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)),
+            lambda: doc.set_modified(None),
+        ):
+            with self.assertRaisesRegex(ValueError, "closed"):
+                call()
 
 
 class LibraryPathTests(unittest.TestCase):

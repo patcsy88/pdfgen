@@ -246,6 +246,7 @@ fn random_documents_render_to_valid_pdfs_or_documented_errors() {
                     Error::TooLarge(_) => "TooLarge",
                     Error::BadFont(_) => "BadFont",
                     Error::BadLimit(_) => "BadLimit",
+                    Error::BadMetadata(_) => "BadMetadata",
                 }).or_default() += 1;
             }
             Ok(Ok(bytes)) => {

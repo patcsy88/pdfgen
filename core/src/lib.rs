@@ -145,6 +145,11 @@ pub enum Error {
     /// A value passed to `Document::set_limits` is below its floor or above its ceiling, or the fonts the
     /// document already holds do not fit the new limits.
     BadLimit(String),
+    /// A value passed to `Document::set_metadata` is not valid: an empty text field, a text field over
+    /// `MAX_METADATA_FIELD_BYTES` (64 KiB) or with a Unicode control character (C0, DEL and C1) other than TAB,
+    /// LF and CR or with U+FFFE or U+FFFF, a language that is not a BCP 47 shape, or an impossible [`Timestamp`]
+    /// or date string.
+    BadMetadata(String),
 }
 
 impl fmt::Display for Error {
@@ -158,11 +163,320 @@ impl fmt::Display for Error {
             Error::TooLarge(m) => write!(f, "document too large: {m}"),
             Error::BadFont(m) => write!(f, "bad font: {m}"),
             Error::BadLimit(m) => write!(f, "bad limit: {m}"),
+            Error::BadMetadata(m) => write!(f, "bad metadata: {m}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// Most UTF-8 bytes of one text field of [`Metadata`].
+pub const MAX_METADATA_FIELD_BYTES: usize = 64 << 10;
+
+/// A calendar date and time with a UTC offset, for [`Metadata::created`] and [`Metadata::modified`].
+/// There is no sub-second precision. Build one with [`Timestamp::new`] or [`Timestamp::parse`]; both
+/// check that the date exists.
+///
+/// ```
+/// # use pdfgen_core::Timestamp;
+/// let t = Timestamp::parse("2026-11-29T14:45:26+08:00").unwrap();
+/// assert_eq!(t, Timestamp::new(2026, 11, 29, 14, 45, 26, 480).unwrap());
+/// assert!(Timestamp::parse("2026-02-29T00:00:00Z").is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timestamp {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    offset_minutes: i16,
+}
+
+impl Timestamp {
+    /// `year` is 1 to 9999, `month` 1 to 12, `day` a day that exists in that month (leap years included),
+    /// `hour` 0 to 23, `minute` and `second` 0 to 59, `offset_minutes` the offset from UTC, -1439 to 1439.
+    ///
+    /// Fails with [`Error::BadMetadata`] otherwise.
+    pub fn new(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8, offset_minutes: i16) -> Result<Timestamp, Error> {
+        let bad = |m: String| Err(Error::BadMetadata(m));
+        if !(1..=9999).contains(&year) {
+            return bad(format!("year must be 1 to 9999, got {year}"));
+        }
+        if !(1..=12).contains(&month) {
+            return bad(format!("month must be 1 to 12, got {month}"));
+        }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if day < 1 || day > days {
+            return bad(format!("day must be 1 to {days} in {year}-{month:02}, got {day}"));
+        }
+        if hour > 23 || minute > 59 || second > 59 {
+            return bad(format!("time {hour}:{minute}:{second} does not exist"));
+        }
+        if !(-1439..=1439).contains(&offset_minutes) {
+            return bad(format!("offset must be -1439 to 1439 minutes, got {offset_minutes}"));
+        }
+        Ok(Timestamp { year, month, day, hour, minute, second, offset_minutes })
+    }
+
+    /// Parses `YYYY-MM-DDTHH:MM:SS` followed by `Z`, `+HH:MM` or `-HH:MM`. No fractions and no other forms.
+    ///
+    /// Fails with [`Error::BadMetadata`] if `s` has another shape or names a date or offset [`Timestamp::new`]
+    /// rejects.
+    pub fn parse(s: &str) -> Result<Timestamp, Error> {
+        let b = s.as_bytes();
+        let shape = |ok: bool| if ok { Ok(()) } else { Err(Error::BadMetadata(format!("{s:?} is not YYYY-MM-DDTHH:MM:SS followed by Z or +HH:MM or -HH:MM"))) };
+        shape(b.len() == 20 || b.len() == 25)?;
+        let digits = |from: usize, n: usize| -> Option<u32> {
+            b[from..from + n].iter().try_fold(0u32, |a, &c| c.is_ascii_digit().then(|| a * 10 + (c - b'0') as u32))
+        };
+        let sep = |i: usize, c: u8| b[i] == c;
+        shape(sep(4, b'-') && sep(7, b'-') && sep(10, b'T') && sep(13, b':') && sep(16, b':'))?;
+        let (y, mo, d, h, mi, se) = (digits(0, 4), digits(5, 2), digits(8, 2), digits(11, 2), digits(14, 2), digits(17, 2));
+        let offset = if b.len() == 20 {
+            shape(b[19] == b'Z')?;
+            Some(0i32)
+        } else {
+            shape((b[19] == b'+' || b[19] == b'-') && sep(22, b':'))?;
+            match (digits(20, 2), digits(23, 2)) {
+                (Some(oh), Some(om)) if om < 60 => {
+                    let m = (oh * 60 + om) as i32;
+                    Some(if b[19] == b'-' { -m } else { m })
+                }
+                _ => None,
+            }
+        };
+        match (y, mo, d, h, mi, se, offset) {
+            (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se), Some(o)) => {
+                Timestamp::new(y as u16, mo as u8, d as u8, h as u8, mi as u8, se as u8, o as i16)
+            }
+            _ => shape(false).map(|_| unreachable!()),
+        }
+    }
+
+    /// `(sign, hours, minutes)` of the offset.
+    fn offset_parts(&self) -> (char, i16, i16) {
+        let o = self.offset_minutes;
+        (if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60)
+    }
+
+    /// `2026-11-29T14:45:26+08:00`, or `...Z` for a zero offset (XMP).
+    fn to_xmp(&self) -> String {
+        let mut s = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second);
+        if self.offset_minutes == 0 {
+            s.push('Z');
+        } else {
+            let (sign, h, m) = self.offset_parts();
+            s.push_str(&format!("{sign}{h:02}:{m:02}"));
+        }
+        s
+    }
+
+    /// `D:20261129144526+08'00`, or `D:...Z` for a zero offset (PDF date string).
+    fn to_pdf(&self) -> String {
+        let mut s = format!("D:{:04}{:02}{:02}{:02}{:02}{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second);
+        if self.offset_minutes == 0 {
+            s.push('Z');
+        } else {
+            let (sign, h, m) = self.offset_parts();
+            s.push_str(&format!("{sign}{h:02}'{m:02}"));
+        }
+        s
+    }
+}
+
+/// Document properties of one [`Document`], set with [`Document::set_metadata`]. Every field is optional and
+/// none has a default: a document that sets nothing renders exactly as before, and no value comes from the
+/// clock or the environment.
+///
+/// Text fields are not empty, at most [`MAX_METADATA_FIELD_BYTES`] bytes of UTF-8, and hold no Unicode control
+/// character (C0, DEL and C1) other than TAB, LF and CR and no U+FFFE or U+FFFF. `language` is a BCP 47 shape
+/// (`[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*`, at most 35 characters), not checked against the registry.
+///
+/// `render` writes the fields to an XMP metadata stream; `created` and `modified` also go to the `/Info`
+/// dictionary, and `language` to the catalog's `/Lang`.
+///
+/// `Metadata` is `non_exhaustive`: build one from `Metadata::default()` and assign the fields.
+///
+/// ```
+/// # use pdfgen_core::{Document, Metadata, Timestamp};
+/// let mut meta = Metadata::default();
+/// meta.title = Some("Quarterly report".into());
+/// meta.language = Some("en-GB".into());
+/// meta.created = Some(Timestamp::parse("2026-11-29T14:45:26+08:00").unwrap());
+/// let mut doc = Document::new();
+/// doc.set_metadata(meta).unwrap();
+/// assert_eq!(doc.metadata().title.as_deref(), Some("Quarterly report"));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Metadata {
+    /// The document title (`dc:title`).
+    pub title: Option<String>,
+    /// The author (`dc:creator`).
+    pub author: Option<String>,
+    /// The subject or description (`dc:description`).
+    pub subject: Option<String>,
+    /// Keywords as one string (`pdf:Keywords`).
+    pub keywords: Option<String>,
+    /// The tool that made the source content (`xmp:CreatorTool`).
+    pub creator: Option<String>,
+    /// The library that wrote the PDF (`pdf:Producer`).
+    pub producer: Option<String>,
+    /// The document language as a BCP 47 tag (`dc:language`, catalog `/Lang`).
+    pub language: Option<String>,
+    /// When the document was created (`/CreationDate`, `xmp:CreateDate`).
+    pub created: Option<Timestamp>,
+    /// When the document was last modified (`/ModDate`, `xmp:ModifyDate`, `xmp:MetadataDate`).
+    pub modified: Option<Timestamp>,
+}
+
+impl Metadata {
+    fn is_empty(&self) -> bool {
+        *self == Metadata::default()
+    }
+
+    /// Checks every field. [`Timestamp`] values are valid by construction.
+    fn check(&self) -> Result<(), Error> {
+        let texts = [("title", &self.title), ("author", &self.author), ("subject", &self.subject), ("keywords", &self.keywords), ("creator", &self.creator), ("producer", &self.producer)];
+        for (name, v) in texts {
+            if let Some(s) = v {
+                check_meta_text(name, s)?;
+            }
+        }
+        if let Some(l) = &self.language {
+            check_language(l)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_meta_text(name: &str, s: &str) -> Result<(), Error> {
+    let bad = |m: String| Err(Error::BadMetadata(format!("{name} {m}")));
+    if s.is_empty() {
+        return bad("is empty".into());
+    }
+    if s.len() > MAX_METADATA_FIELD_BYTES {
+        return bad(format!("is {} bytes, more than {MAX_METADATA_FIELD_BYTES}", s.len()));
+    }
+    if let Some(c) = s.chars().find(|&c| (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{fffe}' || c == '\u{ffff}') {
+        return bad(format!("holds the character U+{:04X}", c as u32));
+    }
+    Ok(())
+}
+
+fn check_language(l: &str) -> Result<(), Error> {
+    let ok = l.len() <= 35 && {
+        let mut parts = l.split('-');
+        let first = parts.next().unwrap_or("");
+        (2..=8).contains(&first.len())
+            && first.bytes().all(|c| c.is_ascii_alphabetic())
+            && parts.all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_alphanumeric()))
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::BadMetadata(format!("language {l:?} is not a BCP 47 tag shape such as en or en-GB")))
+    }
+}
+
+fn xml_escape(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// A PDF text string: a literal string with escapes if `s` is printable ASCII, else UTF-16BE with a BOM in a
+/// hex string.
+fn pdf_text_string(s: &str) -> String {
+    if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        let mut out = String::from("(");
+        for c in s.chars() {
+            if matches!(c, '(' | ')' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push(')');
+        out
+    } else {
+        let mut out = String::from("<FEFF");
+        for u in s.encode_utf16() {
+            out.push_str(&format!("{u:04X}"));
+        }
+        out.push('>');
+        out
+    }
+}
+
+impl Metadata {
+    /// The XMP packet for `self`, which must not be empty.
+    fn xmp(&self) -> String {
+        let mut x = String::from(concat!(
+            "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n",
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n",
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n",
+            "<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\n",
+        ));
+        let mut prop = |name: &str, wrap: Option<(&str, &str)>, v: &str| {
+            x.push_str(&format!("<{name}>"));
+            if let Some((container, li)) = wrap {
+                x.push_str(&format!("<rdf:{container}><rdf:li{li}>"));
+            }
+            xml_escape(v, &mut x);
+            if let Some((container, _)) = wrap {
+                x.push_str(&format!("</rdf:li></rdf:{container}>"));
+            }
+            x.push_str(&format!("</{name}>\n"));
+        };
+        const DEFAULT: &str = " xml:lang=\"x-default\"";
+        if let Some(v) = &self.title {
+            prop("dc:title", Some(("Alt", DEFAULT)), v);
+        }
+        if let Some(v) = &self.author {
+            prop("dc:creator", Some(("Seq", "")), v);
+        }
+        if let Some(v) = &self.subject {
+            prop("dc:description", Some(("Alt", DEFAULT)), v);
+        }
+        if let Some(v) = &self.keywords {
+            prop("pdf:Keywords", None, v);
+        }
+        if let Some(v) = &self.creator {
+            prop("xmp:CreatorTool", None, v);
+        }
+        if let Some(v) = &self.producer {
+            prop("pdf:Producer", None, v);
+        }
+        if let Some(v) = &self.language {
+            prop("dc:language", Some(("Bag", "")), v);
+        }
+        if let Some(t) = &self.created {
+            prop("xmp:CreateDate", None, &t.to_xmp());
+        }
+        if let Some(t) = &self.modified {
+            prop("xmp:ModifyDate", None, &t.to_xmp());
+            prop("xmp:MetadataDate", None, &t.to_xmp());
+        }
+        x.push_str("</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"r\"?>");
+        x
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Font {
@@ -435,6 +749,7 @@ pub struct Document {
     blocks: Vec<Block>,
     fonts: Vec<CustomFont>,
     limits: Limits,
+    metadata: Metadata,
 }
 
 impl Document {
@@ -533,6 +848,21 @@ impl Document {
         Ok(())
     }
 
+    /// The metadata `render` writes; all `None` unless changed with [`Document::set_metadata`].
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// Replaces the metadata of this document. Every field is checked first (see [`Metadata`]).
+    ///
+    /// Fails with [`Error::BadMetadata`], leaving the old metadata, if a text field or the language is
+    /// invalid. Setting `Metadata::default()` removes all metadata.
+    pub fn set_metadata(&mut self, metadata: Metadata) -> Result<(), Error> {
+        metadata.check()?;
+        self.metadata = metadata;
+        Ok(())
+    }
+
     pub fn add_table(&mut self, table: Table) -> &mut Self {
         self.add(Block::Table(table))
     }
@@ -593,6 +923,7 @@ impl Document {
             .map(|f| Ok(FontRt { data: &f.data, info: &f.info, glyphs: truetype::Glyphs::new(&f.data)?, referenced: false, gids: BTreeSet::new(), unicode: BTreeMap::new() }))
             .collect::<Result<Vec<_>, Error>>()?;
         let mut lay = Layout::new(fonts, self.limits);
+        lay.metadata = if self.metadata.is_empty() { None } else { Some(&self.metadata) };
         for b in &self.blocks {
             match b {
                 Block::Text { text, font, size } => lay.text(text, Face::Std(*font), *size)?,
@@ -698,6 +1029,8 @@ struct Layout<'a> {
     /// Bytes of the font files text has used; counted against `limits.max_content_bytes` with the page content.
     font_bytes: usize,
     limits: Limits,
+    /// Set by `render` when the document has any metadata.
+    metadata: Option<&'a Metadata>,
 }
 
 impl<'a> Layout<'a> {
@@ -711,6 +1044,7 @@ impl<'a> Layout<'a> {
             fonts,
             font_bytes: 0,
             limits,
+            metadata: None,
         }
     }
 
@@ -978,7 +1312,19 @@ impl<'a> Layout<'a> {
         let first_page = first_font + 5 * self.fonts.iter().filter(|f| f.referenced).count();
         let mut w = Writer::new();
 
-        w.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+        let next_id = first_page + 2 * self.pages.len();
+        let has_dates = self.metadata.is_some_and(|m| m.created.is_some() || m.modified.is_some());
+        let info_id = has_dates.then_some(next_id);
+        let xmp_id = self.metadata.map(|_| next_id + has_dates as usize);
+        let mut catalog = String::from("<< /Type /Catalog /Pages 2 0 R");
+        if let (Some(m), Some(id)) = (self.metadata, xmp_id) {
+            catalog.push_str(&format!(" /Metadata {id} 0 R"));
+            if let Some(l) = &m.language {
+                catalog.push_str(&format!(" /Lang {}", pdf_text_string(l)));
+            }
+        }
+        catalog.push_str(" >>");
+        w.obj(1, catalog.into_bytes());
         let kids: String = (0..self.pages.len()).map(|i| format!("{} 0 R ", first_page + 2 * i + 1)).collect();
         w.obj(2, format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids, self.pages.len()).into_bytes());
         for f in Font::ALL {
@@ -1080,7 +1426,22 @@ impl<'a> Layout<'a> {
                 .into_bytes(),
             );
         }
-        Ok(w.finish())
+        if let (Some(m), Some(xmp_id)) = (self.metadata, xmp_id) {
+            if let Some(id) = info_id {
+                let mut info = String::from("<<");
+                if let Some(t) = &m.created {
+                    info.push_str(&format!(" /CreationDate ({})", t.to_pdf()));
+                }
+                if let Some(t) = &m.modified {
+                    info.push_str(&format!(" /ModDate ({})", t.to_pdf()));
+                }
+                info.push_str(" >>");
+                w.obj(id, info.into_bytes());
+            }
+            let xmp = m.xmp().into_bytes();
+            w.stream(xmp_id, format!("<< /Type /Metadata /Subtype /XML /Length {} >>", xmp.len()), xmp);
+        }
+        Ok(w.finish(info_id))
     }
 }
 
@@ -1167,7 +1528,7 @@ impl Writer {
         self.obj(id, body);
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self, info_id: Option<usize>) -> Vec<u8> {
         self.offsets.sort_unstable();
         let n = self.offsets.last().map(|o| o.0).unwrap_or(0) + 1;
         let xref = self.buf.len();
@@ -1183,8 +1544,9 @@ impl Writer {
             .iter()
             .map(|&seed| format!("{:016X}", fnv1a64(seed, &self.buf)))
             .collect();
+        let info = info_id.map(|i| format!(" /Info {i} 0 R")).unwrap_or_default();
         self.buf.extend_from_slice(
-            format!("trailer\n<< /Size {n} /Root 1 0 R /ID [<{id}> <{id}>] >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+            format!("trailer\n<< /Size {n} /Root 1 0 R{info} /ID [<{id}> <{id}>] >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
         );
         self.buf
     }
@@ -1197,6 +1559,17 @@ fn fnv1a64(seed: u64, data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/Lang` is ASCII after validation, so the UTF-16BE branch is only reachable here.
+    #[test]
+    fn pdf_text_string_is_literal_for_printable_ascii_and_utf16be_otherwise() {
+        assert_eq!(pdf_text_string("en-GB"), "(en-GB)");
+        assert_eq!(pdf_text_string("a(b)c\\d"), "(a\\(b\\)c\\\\d)");
+        assert_eq!(pdf_text_string("\u{e9}"), "<FEFF00E9>");
+        assert_eq!(pdf_text_string("a\n"), "<FEFF0061000A>");
+        // U+1F389 is a surrogate pair in UTF-16.
+        assert_eq!(pdf_text_string("\u{1F389}"), "<FEFFD83CDF89>");
+    }
 
     fn capped(cap: usize) -> Layout<'static> {
         let mut limits = Limits::default();

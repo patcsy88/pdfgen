@@ -6,6 +6,9 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Locale;
 
 /** A document being built. Close it when done. Not thread-safe: use one instance per thread. */
 public final class PdfDocument extends NativeHandle {
@@ -58,6 +61,83 @@ public final class PdfDocument extends NativeHandle {
             }
             return out.get(ValueLayout.JAVA_LONG, 0);
         }
+    }
+
+    /**
+     * Sets, or clears, one property of this document. There is no getter: keep the value if you need it again. Call it
+     * before {@link #render()}; the properties are written when the document is rendered, and a document that sets
+     * none renders as it always did.
+     *
+     * <p>A text field takes at most 64 KiB of UTF-8 and no control character other than TAB, LF and CR.
+     * {@link MetadataField#LANGUAGE} takes a BCP 47 tag such as {@code en-GB}. {@link MetadataField#CREATED} and
+     * {@link MetadataField#MODIFIED} take ISO 8601 as {@code YYYY-MM-DDTHH:MM:SS} followed by {@code Z} or
+     * {@code +HH:MM} / {@code -HH:MM}, without fractional seconds; {@link #setCreated} and {@link #setModified} do the
+     * formatting from an {@link OffsetDateTime}.
+     *
+     * <p>{@code null} or an empty string clears the field. Clearing every field leaves no metadata in the PDF.
+     *
+     * @throws NullPointerException if {@code field} is null
+     * @throws IllegalArgumentException if {@code value} contains a NUL character
+     * @throws PdfException with code -3 if the value is rejected (a control character, more than 64 KiB, a malformed
+     *     language tag or date); the old value is kept
+     */
+    public PdfDocument setMetadata(MetadataField field, String value) {
+        if (field == null) {
+            throw new NullPointerException("field must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            // NULL clears, like "".
+            MemorySegment c = value == null ? MemorySegment.NULL : utf8(arena, value, "value");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docSetMetadata(h.handle, field.id, c));
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Sets the creation date (the PDF {@code /CreationDate} and {@code xmp:CreateDate}), or clears it with
+     * {@code null}. Fractional seconds are truncated, not rounded, and an offset with a seconds part is cut toward
+     * zero to whole minutes while keeping the same instant. A zero offset is written as {@code Z}. A year outside 1 to
+     * 9999 is not special-cased: the native library rejects it. There is no getter; see
+     * {@link #setMetadata(MetadataField, String)}.
+     *
+     * @throws PdfException with code -3 if the date is rejected; the old value is kept
+     */
+    public PdfDocument setCreated(OffsetDateTime created) {
+        return setMetadata(MetadataField.CREATED, iso8601(created));
+    }
+
+    /**
+     * Sets the modification date (the PDF {@code /ModDate}, {@code xmp:ModifyDate} and {@code xmp:MetadataDate}), or
+     * clears it with {@code null}. Truncation, offsets and errors are those of {@link #setCreated}.
+     *
+     * @throws PdfException with code -3 if the date is rejected; the old value is kept
+     */
+    public PdfDocument setModified(OffsetDateTime modified) {
+        return setMetadata(MetadataField.MODIFIED, iso8601(modified));
+    }
+
+    /** {@code YYYY-MM-DDTHH:MM:SS} plus {@code Z} or {@code +HH:MM}, truncated to the second; null stays null. */
+    private static String iso8601(OffsetDateTime t) {
+        if (t == null) {
+            return null;
+        }
+        int offset = t.getOffset().getTotalSeconds();
+        if (offset % 60 != 0) {
+            t = t.withOffsetSameInstant(ZoneOffset.ofTotalSeconds(offset / 60 * 60));
+            offset = t.getOffset().getTotalSeconds();
+        }
+        StringBuilder s = new StringBuilder(25);
+        s.append(String.format(Locale.ROOT, "%04d-%02d-%02dT%02d:%02d:%02d", t.getYear(), t.getMonthValue(),
+                t.getDayOfMonth(), t.getHour(), t.getMinute(), t.getSecond()));
+        if (offset == 0) {
+            s.append('Z');
+        } else {
+            int minutes = Math.abs(offset) / 60;
+            s.append(offset < 0 ? '-' : '+').append(String.format(Locale.ROOT, "%02d:%02d", minutes / 60, minutes % 60));
+        }
+        return s.toString();
     }
 
     /** Version of the native library. */

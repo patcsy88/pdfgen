@@ -8,7 +8,7 @@
 //! - Strings are NUL-terminated UTF-8.
 //! - Panics never cross the boundary; they become `PDFGEN_ERR_PANIC`.
 
-use pdfgen_core::{Block, Document, Error, Font, FontId, FontRef, Image, Table};
+use pdfgen_core::{Block, Document, Error, Font, FontId, FontRef, Image, Table, Timestamp};
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -28,6 +28,17 @@ pub const PDFGEN_LIMIT_CONTENT_BYTES: i32 = 1;
 pub const PDFGEN_LIMIT_COLUMNS: i32 = 2;
 pub const PDFGEN_LIMIT_FONTS: i32 = 3;
 pub const PDFGEN_LIMIT_FONT_FILE_BYTES: i32 = 4;
+
+/// Field ids for `pdfgen_doc_set_metadata`.
+pub const PDFGEN_META_TITLE: i32 = 0;
+pub const PDFGEN_META_AUTHOR: i32 = 1;
+pub const PDFGEN_META_SUBJECT: i32 = 2;
+pub const PDFGEN_META_KEYWORDS: i32 = 3;
+pub const PDFGEN_META_CREATOR: i32 = 4;
+pub const PDFGEN_META_PRODUCER: i32 = 5;
+pub const PDFGEN_META_LANGUAGE: i32 = 6;
+pub const PDFGEN_META_CREATED: i32 = 7;
+pub const PDFGEN_META_MODIFIED: i32 = 8;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -246,6 +257,53 @@ pub unsafe extern "C" fn pdfgen_doc_get_limit(doc: *const PdfgenDoc, limit: i32,
             _ => return fail(PDFGEN_ERR_ARG, "unknown limit id"),
         };
         PDFGEN_OK
+    })
+}
+
+/// Sets or clears one metadata field. `field` is a `PDFGEN_META_*` id; `value` is NUL-terminated UTF-8, or
+/// NULL or "" to clear the field. `PDFGEN_META_CREATED` and `PDFGEN_META_MODIFIED` take an ISO 8601 string
+/// such as `2026-11-29T14:45:26+08:00` or `...Z`. A rejected value leaves the old metadata unchanged.
+///
+/// # Safety
+/// `doc` valid handle; `value` NULL or a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_set_metadata(doc: *mut PdfgenDoc, field: i32, value: *const c_char) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        if !(PDFGEN_META_TITLE..=PDFGEN_META_MODIFIED).contains(&field) {
+            return fail(PDFGEN_ERR_ARG, "unknown metadata field id");
+        }
+        let text = if value.is_null() { "" } else { tri!(cstr(value)) };
+        let text = if text.is_empty() { None } else { Some(text) };
+        let mut meta = doc.0.metadata().clone();
+        let text_slot = match field {
+            PDFGEN_META_TITLE => Some(&mut meta.title),
+            PDFGEN_META_AUTHOR => Some(&mut meta.author),
+            PDFGEN_META_SUBJECT => Some(&mut meta.subject),
+            PDFGEN_META_KEYWORDS => Some(&mut meta.keywords),
+            PDFGEN_META_CREATOR => Some(&mut meta.creator),
+            PDFGEN_META_PRODUCER => Some(&mut meta.producer),
+            PDFGEN_META_LANGUAGE => Some(&mut meta.language),
+            _ => None,
+        };
+        if let Some(slot) = text_slot {
+            *slot = text.map(str::to_owned);
+        } else {
+            let ts = match text.map(Timestamp::parse).transpose() {
+                Ok(ts) => ts,
+                Err(e) => return fail(PDFGEN_ERR_ARG, &e.to_string()),
+            };
+            if field == PDFGEN_META_CREATED {
+                meta.created = ts;
+            } else {
+                meta.modified = ts;
+            }
+        }
+        match doc.0.set_metadata(meta) {
+            Ok(()) => PDFGEN_OK,
+            Err(e @ Error::BadMetadata(_)) => fail(PDFGEN_ERR_ARG, &e.to_string()),
+            Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+        }
     })
 }
 

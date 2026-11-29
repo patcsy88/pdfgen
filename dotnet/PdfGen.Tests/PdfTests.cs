@@ -475,4 +475,186 @@ public class PdfTests
         Assert.Throws<ObjectDisposedException>(() => doc.SetLimit(PdfLimit.Pages, 1));
         Assert.Throws<ObjectDisposedException>(() => doc.GetLimit(PdfLimit.Pages));
     }
+
+    private static string PdfText(byte[] pdf) => Encoding.UTF8.GetString(pdf);
+
+    [Fact]
+    public void EveryFieldAndBothDatesAreWrittenToTheXmpInfoAndCatalog()
+    {
+        using var doc = new PdfDocument();
+        doc.AddText("body");
+        Assert.Same(doc, doc.SetMetadata(PdfMetadataField.Title, "Quarterly Report"));
+        doc.SetMetadata(PdfMetadataField.Author, "Ann Author")
+           .SetMetadata(PdfMetadataField.Subject, "Numbers")
+           .SetMetadata(PdfMetadataField.Keywords, "q3, finance")
+           .SetMetadata(PdfMetadataField.Creator, "report-tool")
+           .SetMetadata(PdfMetadataField.Producer, "pdfgen " + PdfDocument.NativeVersion)
+           .SetMetadata(PdfMetadataField.Language, "en-GB");
+        Assert.Same(doc, doc.SetCreated(new DateTimeOffset(2026, 11, 29, 14, 45, 26, TimeSpan.FromHours(8))));
+        Assert.Same(doc, doc.SetModified(new DateTimeOffset(2026, 11, 30, 1, 2, 3, TimeSpan.Zero)));
+
+        var pdf = doc.Render();
+        CheckValid("dotnet_metadata_all.pdf", pdf);
+        var text = PdfText(pdf);
+        Assert.Contains("<?xpacket begin=", text);
+        Assert.Contains("<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Quarterly Report</rdf:li></rdf:Alt></dc:title>", text);
+        Assert.Contains("<dc:creator><rdf:Seq><rdf:li>Ann Author</rdf:li></rdf:Seq></dc:creator>", text);
+        Assert.Contains("<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Numbers</rdf:li></rdf:Alt></dc:description>", text);
+        Assert.Contains("<pdf:Keywords>q3, finance</pdf:Keywords>", text);
+        Assert.Contains("<xmp:CreatorTool>report-tool</xmp:CreatorTool>", text);
+        Assert.Contains("<pdf:Producer>pdfgen " + PdfDocument.NativeVersion + "</pdf:Producer>", text);
+        Assert.Contains("<dc:language><rdf:Bag><rdf:li>en-GB</rdf:li></rdf:Bag></dc:language>", text);
+        Assert.Contains("<xmp:CreateDate>2026-11-29T14:45:26+08:00</xmp:CreateDate>", text);
+        Assert.Contains("<xmp:ModifyDate>2026-11-30T01:02:03Z</xmp:ModifyDate>", text);
+        Assert.Contains("/CreationDate (D:20261129144526+08'00)", text);
+        Assert.Contains("/ModDate (D:20261130010203Z)", text);
+        Assert.Contains("/Lang (en-GB)", text);
+        Assert.Contains("/Info ", text);
+        Assert.Contains("/Type /Metadata /Subtype /XML", text);
+    }
+
+    [Fact]
+    public void NullAndEmptyClearFieldsAndTheMetadataObjectsDisappear()
+    {
+        using var plain = new PdfDocument().AddText("body");
+        var reference = plain.Render();
+        Assert.DoesNotContain("/Metadata", PdfText(reference));
+
+        using var doc = new PdfDocument().AddText("body");
+        doc.SetMetadata(PdfMetadataField.Title, "T")
+           .SetMetadata(PdfMetadataField.Author, "A")
+           .SetMetadata(PdfMetadataField.Language, "de")
+           .SetCreated(new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero))
+           .SetModified(new DateTimeOffset(2026, 1, 2, 3, 4, 6, TimeSpan.Zero));
+
+        // Clearing one field leaves the rest.
+        doc.SetMetadata(PdfMetadataField.Title, null);
+        var partial = PdfText(doc.Render());
+        Assert.DoesNotContain("dc:title", partial);
+        Assert.Contains("<dc:creator>", partial);
+        Assert.Contains("/Lang (de)", partial);
+
+        // Null clears text fields, an empty string clears them too, and null clears typed dates.
+        doc.SetMetadata(PdfMetadataField.Author, "")
+           .SetMetadata(PdfMetadataField.Language, null)
+           .SetCreated(null);
+        var datesOnly = PdfText(doc.Render());
+        Assert.DoesNotContain("dc:creator", datesOnly);
+        Assert.DoesNotContain("/Lang", datesOnly);
+        Assert.DoesNotContain("/CreationDate", datesOnly);
+        Assert.DoesNotContain("xmp:CreateDate", datesOnly);
+        Assert.Contains("/ModDate (D:20260102030406Z)", datesOnly);
+
+        doc.SetMetadata(PdfMetadataField.Modified, "");
+        var cleared = doc.Render();
+        var clearedText = PdfText(cleared);
+        Assert.DoesNotContain("/Metadata", clearedText);
+        Assert.DoesNotContain("<?xpacket", clearedText);
+        Assert.DoesNotContain("/Info", clearedText);
+        Assert.DoesNotContain("/Lang", clearedText);
+        Assert.Equal(reference, cleared);
+        CheckValid("dotnet_metadata_cleared.pdf", cleared);
+    }
+
+    [Fact]
+    public void RejectedValuesThrowTheNativeErrorAndKeepTheOldValue()
+    {
+        using var doc = new PdfDocument().AddText("body");
+        doc.SetMetadata(PdfMetadataField.Title, "Old title")
+           .SetMetadata(PdfMetadataField.Language, "en")
+           .SetMetadata(PdfMetadataField.Created, "2026-11-29T14:45:26Z");
+
+        var ex = Assert.Throws<PdfException>(() => doc.SetMetadata(PdfMetadataField.Title, "bad\u0001title"));
+        Assert.Equal(-3, ex.Code);
+        Assert.False(string.IsNullOrEmpty(ex.Message));
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetMetadata(PdfMetadataField.Language, "en_GB")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetMetadata(PdfMetadataField.Created, "2026-13-45T00:00:00Z")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetMetadata(PdfMetadataField.Created, "2026-11-29T14:45:26.5Z")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetMetadata(PdfMetadataField.Modified, "yesterday")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetMetadata((PdfMetadataField)99, "x")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetMetadata((PdfMetadataField)(-1), "x")).Code);
+
+        var text = PdfText(doc.Render());
+        Assert.Contains(">Old title<", text);
+        Assert.DoesNotContain("bad", text);
+        Assert.Contains("/Lang (en)", text);
+        Assert.Contains("/CreationDate (D:20261129144526Z)", text);
+        Assert.DoesNotContain("/ModDate", text);
+    }
+
+    [Fact]
+    public void TextFieldsAreLimitedTo64KiB()
+    {
+        using var doc = new PdfDocument().AddText("body");
+        doc.SetMetadata(PdfMetadataField.Subject, new string('a', 65_536));
+        var ex = Assert.Throws<PdfException>(() => doc.SetMetadata(PdfMetadataField.Subject, new string('a', 65_537)));
+        Assert.Equal(-3, ex.Code);
+        Assert.Contains(new string('a', 65_536), PdfText(doc.Render()));
+    }
+
+    [Fact]
+    public void TypedDatesKeepTheirOffsetWriteZAndTruncateFractionalSeconds()
+    {
+        using var doc = new PdfDocument().AddText("body");
+        doc.SetCreated(new DateTimeOffset(2026, 1, 2, 3, 4, 5, 999, TimeSpan.FromMinutes(-210)))
+           .SetModified(new DateTimeOffset(2026, 1, 2, 3, 4, 5, 999, TimeSpan.Zero));
+        var pdf = doc.Render();
+        var text = PdfText(pdf);
+        Assert.Contains("<xmp:CreateDate>2026-01-02T03:04:05-03:30</xmp:CreateDate>", text);
+        Assert.Contains("/CreationDate (D:20260102030405-03'30)", text);
+        Assert.Contains("<xmp:ModifyDate>2026-01-02T03:04:05Z</xmp:ModifyDate>", text);
+        Assert.Contains("<xmp:MetadataDate>2026-01-02T03:04:05Z</xmp:MetadataDate>", text);
+        Assert.Contains("/ModDate (D:20260102030405Z)", text);
+        CheckValid("dotnet_metadata_dates.pdf", pdf);
+
+        doc.SetCreated(new DateTimeOffset(2026, 6, 7, 8, 9, 10, TimeSpan.FromHours(14)))
+           .SetModified(new DateTimeOffset(9999, 12, 31, 23, 59, 59, TimeSpan.FromHours(12)));
+        text = PdfText(doc.Render());
+        Assert.Contains("/CreationDate (D:20260607080910+14'00)", text);
+        Assert.Contains("/ModDate (D:99991231235959+12'00)", text);
+
+        doc.SetCreated(new DateTimeOffset(1, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        Assert.Contains("/CreationDate (D:00010101000000Z)", PdfText(doc.Render()));
+
+        // The string form takes the same ISO 8601 text.
+        doc.SetMetadata(PdfMetadataField.Created, "2026-11-29T14:45:26+08:00");
+        Assert.Contains("/CreationDate (D:20261129144526+08'00)", PdfText(doc.Render()));
+    }
+
+    [Fact]
+    public void NonLatinAndXmlSpecialCharactersRoundTripThroughTheXmp()
+    {
+        using var doc = new PdfDocument().AddText("body");
+        const string title = "\u041E\u0442\u0447\u0451\u0442 \u62A5\u544A \U0001F600";
+        doc.SetMetadata(PdfMetadataField.Title, title)
+           .SetMetadata(PdfMetadataField.Author, "Tom & Jerry <tj@example.org>")
+           .SetMetadata(PdfMetadataField.Keywords, "a\tb\nc");
+        var pdf = doc.Render();
+        CheckValid("dotnet_metadata_unicode.pdf", pdf);
+
+        // The packet is uncompressed UTF-8: the raw bytes of the title are in the file.
+        Assert.True(pdf.AsSpan().IndexOf(Encoding.UTF8.GetBytes(">" + title + "<")) >= 0);
+        var text = PdfText(pdf);
+        Assert.Contains("Tom &amp; Jerry &lt;tj@example.org&gt;", text);
+        Assert.DoesNotContain("<tj@example.org>", text);
+    }
+
+    [Fact]
+    public void MetadataStringsWithNulAreRejectedNotTruncated()
+    {
+        using var doc = new PdfDocument();
+        Assert.Throws<ArgumentException>(() => doc.SetMetadata(PdfMetadataField.Title, "before\0after"));
+        Assert.DoesNotContain("/Metadata", PdfText(doc.Render()));
+    }
+
+    [Fact]
+    public void MetadataOnADisposedDocumentThrows()
+    {
+        var doc = new PdfDocument();
+        doc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => doc.SetMetadata(PdfMetadataField.Title, "x"));
+        Assert.Throws<ObjectDisposedException>(() => doc.SetMetadata(PdfMetadataField.Title, null));
+        Assert.Throws<ObjectDisposedException>(() => doc.SetCreated(DateTimeOffset.UnixEpoch));
+        Assert.Throws<ObjectDisposedException>(() => doc.SetModified(null));
+    }
 }

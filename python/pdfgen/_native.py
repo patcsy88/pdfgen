@@ -1,6 +1,7 @@
 """Raw ctypes declarations for the pdfgen_ffi C ABI. Use the names exported by `pdfgen` instead."""
 
 import ctypes as C
+import enum
 import os
 import sys
 from pathlib import Path
@@ -57,6 +58,21 @@ def _declare(name: str, restype, *argtypes):
     return fn
 
 
+
+class MetadataField(enum.IntEnum):
+    """Metadata field ids; values match the PDFGEN_META_* constants of the C ABI."""
+
+    TITLE = 0
+    AUTHOR = 1
+    SUBJECT = 2
+    KEYWORDS = 3
+    CREATOR = 4
+    PRODUCER = 5
+    LANGUAGE = 6
+    CREATED = 7
+    MODIFIED = 8
+
+
 _p = C.c_void_p
 
 last_error = _declare("pdfgen_last_error", C.c_char_p)
@@ -73,6 +89,7 @@ doc_add_image_raw = _declare(
 doc_add_image_jpeg = _declare("pdfgen_doc_add_image_jpeg", C.c_int, _p, _p, C.c_size_t, C.c_float)
 doc_set_limit = _declare("pdfgen_doc_set_limit", C.c_int32, _p, C.c_int32, C.c_size_t)
 doc_get_limit = _declare("pdfgen_doc_get_limit", C.c_int32, _p, C.c_int32, C.POINTER(C.c_size_t))
+doc_set_metadata = _declare("pdfgen_doc_set_metadata", C.c_int32, _p, C.c_int32, C.c_char_p)
 
 table_new = _declare("pdfgen_table_new", _p, _p, C.c_size_t, C.c_float)
 table_free = _declare("pdfgen_table_free", None, _p)

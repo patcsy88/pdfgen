@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes as C
+import datetime
 import enum
 import os
 import threading
@@ -12,7 +13,18 @@ from collections.abc import Iterable
 
 from . import _native as _n
 
-__all__ = ["CustomFont", "Font", "Limit", "PdfDocument", "PdfError", "PdfTable", "native_version"]
+__all__ = [
+    "CustomFont",
+    "Font",
+    "Limit",
+    "MetadataField",
+    "PdfDocument",
+    "PdfError",
+    "PdfTable",
+    "native_version",
+]
+
+MetadataField = _n.MetadataField
 
 _ERR_ARG = -3
 _ERR_CORE = -4
@@ -101,6 +113,28 @@ def _limit_id(limit: int) -> int:
     if not isinstance(limit, int) or isinstance(limit, bool) or not -(2**31) <= limit < 2**31:
         raise ValueError("limit must be a Limit or an integer that fits in a C int")
     return int(limit)
+
+
+def _iso(when: datetime.datetime | None, name: str) -> str | None:
+    if when is None:
+        return None
+    if not isinstance(when, datetime.datetime):
+        raise TypeError(f"{name} must be datetime, not {type(when).__name__}")
+    offset = when.utcoffset()
+    if offset is None:
+        raise ValueError(f"{name} must be timezone-aware")
+    minutes, rest = divmod(offset.total_seconds(), 60)
+    if rest:
+        raise ValueError(f"{name} offset must be a whole number of minutes")
+    minutes = int(minutes)
+    if minutes == 0:
+        zone = "Z"
+    else:
+        sign = "+" if minutes > 0 else "-"
+        zone = f"{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+    return (
+        f"{when.year:04d}-{when.month:02d}-{when.day:02d}T{when.hour:02d}:{when.minute:02d}:{when.second:02d}{zone}"
+    )
 
 
 def _buffer(data: bytes | bytearray | memoryview, name: str) -> bytes:
@@ -294,6 +328,37 @@ class PdfDocument(_Handle):
         with self._use() as h:
             _check(_n.doc_get_limit(h, limit_id, C.byref(out)))
         return out.value
+
+    def set_metadata(self, field: MetadataField | int, value: str | None) -> PdfDocument:
+        """Sets one metadata field, or clears it when `value` is None or "".
+
+        Text fields (title, author, subject, keywords, creator, producer) take up to 64 KiB of UTF-8 and no
+        control characters other than TAB, LF and CR. LANGUAGE takes a BCP 47 shape such as "en-GB". CREATED
+        and MODIFIED take an ISO 8601 string, `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `+HH:MM` / `-HH:MM`,
+        without fractional seconds; `set_created` / `set_modified` format one from a datetime.
+
+        A rejected value or unknown field raises PdfError (code -3) and keeps the old value. A `value` that
+        is neither str nor None, or that contains NUL, raises TypeError / ValueError. There is no getter.
+        Set metadata before `render`; nothing is written for a document that sets none.
+        """
+        if not isinstance(field, int) or isinstance(field, bool) or not -(2**31) <= field < 2**31:
+            raise ValueError("field must be a MetadataField or an integer that fits in a C int")
+        data = None if value is None else _utf8(value, "value")
+        with self._use() as h:
+            _check(_n.doc_set_metadata(h, int(field), data))
+        return self
+
+    def set_created(self, when: datetime.datetime | None) -> PdfDocument:
+        """Sets the creation date from an aware `datetime`; None clears it.
+
+        A naive datetime raises ValueError (no implicit local time), as does an offset that is not a whole
+        number of minutes. Fractional seconds are truncated. A zero offset is written `Z`.
+        """
+        return self.set_metadata(MetadataField.CREATED, _iso(when, "when"))
+
+    def set_modified(self, when: datetime.datetime | None) -> PdfDocument:
+        """Sets the modification date; same rules as `set_created`."""
+        return self.set_metadata(MetadataField.MODIFIED, _iso(when, "when"))
 
     def add_raw_image(
         self, width: int, height: int, channels: int, pixels: bytes | bytearray | memoryview, width_pt: float

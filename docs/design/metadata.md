@@ -1,6 +1,6 @@
 # Design note: document metadata
 
-Status: decided, not implemented (the seven open questions are answered under "Decisions"). Written against v0.4.0 (`core/src/lib.rs`, `ffi/src/lib.rs`).
+Status: implemented (unreleased; written against v0.4.0 (`core/src/lib.rs`, `ffi/src/lib.rs`), shipping in the next release, planned as 0.5.0). The seven open questions are answered under "Decisions". Where the implementation chose something the first draft left open, the section says so.
 Roadmap item: P1, "Metadata and document properties" (see `ROADMAP.md`). It also unblocks PDF/A (P2).
 
 ## Problem
@@ -62,7 +62,7 @@ No default for any field. In particular `producer` is not filled with `pdfgen 0.
 
 Checked by `Document::set_metadata`, which validates every field and replaces the whole value or fails with `Error::BadMetadata`, leaving the old metadata (the shape of `set_limits`).
 
-- **Text fields:** not empty, at most 64 KiB of UTF-8 (a fixed constant, `MAX_METADATA_FIELD_BYTES`). No control character other than TAB, LF and CR, no U+FFFE or U+FFFF. A Rust `&str` already excludes lone surrogates.
+- **Text fields:** not empty, at most 64 KiB of UTF-8 (a fixed constant, `MAX_METADATA_FIELD_BYTES`, a `pub const` of the crate root; the cap counts bytes, not characters). No Unicode control character (C0, DEL and C1) other than TAB, LF and CR, no U+FFFE or U+FFFF. A Rust `&str` already excludes lone surrogates. A blank string such as `" "` is a valid value.
 - **Language:** `[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*`, at most 35 characters. It is checked for shape only, not against the IANA registry.
 - **Timestamp:** `year` 1 to 9999, a real calendar date (leap years included), `hour` 0 to 23, `minute` and `second` 0 to 59 (no leap second), offset from -1439 to +1439 minutes. Sub-second precision does not exist: a wrapper truncates it, and says so.
 
@@ -102,17 +102,17 @@ impl Document {
 }
 ```
 
-`Metadata` is `non_exhaustive` like `Limits`: build one from `Metadata::default()` and assign fields. `Document` gains one field, and a clone keeps its metadata. A new variant `Error::BadMetadata(String)` reports every failure above.
+`Metadata` is `non_exhaustive` like `Limits`: build one from `Metadata::default()` and assign fields. `Document` gains one field, and a clone keeps its metadata. A new variant `Error::BadMetadata(String)` reports every failure above; its message starts with `bad metadata: ` and names the field. The `Timestamp` fields are private and it has no getters: a caller builds one with `new` or `parse`, compares it and hands it to `Metadata`. `parse` accepts `+00:00` and `-00:00` as the zero offset, which is written `Z`. Add getters when a caller needs them.
 
 ### 4. What `render` writes
 
 Nothing, if `metadata` is all `None`. Otherwise the new objects are appended after the last page, so every existing object number is unchanged:
 
-- **Info dictionary** (only if `created` or `modified` is set): `<< /CreationDate (D:20261129144526+08'00) /ModDate (...) >>`. Only the two keys PDF 2.0 does not deprecate. A zero offset is written `Z`. The trailer gains `/Info N 0 R`.
-- **Metadata stream** (if any field is set): `<< /Type /Metadata /Subtype /XML /Length n >>`, no filter, UTF-8. One `rdf:Description` with the `dc`, `xmp` and `pdf` namespaces, wrapped in `<?xpacket begin="\u{FEFF}" id="W5M0MpCehiHzreSzNTczkc9d"?>` and `<?xpacket end="r"?>` and no padding, because pdfgen never edits a file in place. Text is XML-escaped (`& < > " '`). Dates are `2026-11-29T14:45:26+08:00` or `...Z`.
-- **Catalog:** `/Metadata N 0 R`, and `/Lang (en-GB)` when a language is set. `/Lang` is a text string, so it takes the same encoding as below.
+- **Info dictionary** (only if `created` or `modified` is set): `<< /CreationDate (D:20261129144526+08'00) /ModDate (...) >>`. Only the two keys PDF 2.0 does not deprecate, each only if its date is set. A zero offset is written `Z` (`D:20261129064526Z`). The trailer gains `/Info N 0 R`. It is the first new object, so N is the object number after the last page's.
+- **Metadata stream** (if any field is set): `<< /Type /Metadata /Subtype /XML /Length n >>`, no filter, UTF-8; it follows the Info dictionary, or is the first new object when there is none. One `rdf:Description` with the `dc`, `xmp` and `pdf` namespaces, wrapped in `<?xpacket begin="\u{FEFF}" id="W5M0MpCehiHzreSzNTczkc9d"?>` (the BOM character U+FEFF is written inside the quotes) and `<?xpacket end="r"?>` and no padding, because pdfgen never edits a file in place. Only the properties that are set are written, in the order of the table in section 1 (title, author, subject, keywords, creator, producer, language, created, modified), and `xmp:MetadataDate` comes last, right after `xmp:ModifyDate`. Text is XML-escaped (`& < > " '` as `&amp; &lt; &gt; &quot; &apos;`), and a carriage return is written `&#13;` so XML end-of-line normalisation does not turn it into a line feed. Dates are `2026-11-29T14:45:26+08:00` or `...Z`.
+- **Catalog:** `/Metadata N 0 R`, and `/Lang (en-GB)` when a language is set. The catalog stays object 1.
 
-PDF text strings (only `/Lang` now, and dates, which are ASCII) use a literal string with escapes when every character is printable ASCII, and UTF-16BE with a BOM in a hex string otherwise. PDF 2.0 also allows UTF-8 with a BOM, but older readers show those three bytes as stray characters, so the note keeps UTF-16BE.
+PDF text strings use a literal string with escapes when every character is printable ASCII, and UTF-16BE with a BOM in a hex string otherwise. PDF 2.0 also allows UTF-8 with a BOM, but older readers show those three bytes as stray characters, so the note keeps UTF-16BE. The language is validated as ASCII, so `/Lang` is always the literal form; the UTF-16BE branch is not reachable from `set_metadata` and is covered by a unit test of the helper only. The two dates are written as ASCII literal strings directly.
 
 `/ID` is still the hash of the body, so a document with metadata gets a different `/ID` than one without, and the same input still gives the same bytes.
 
@@ -134,7 +134,7 @@ One function and nine constants, following the limits pattern (a later field is 
 int32_t pdfgen_doc_set_metadata(PdfgenDoc *doc, int32_t field, const char *value);
 ```
 
-`value` is NUL-terminated UTF-8; NULL or `""` clears the field. Errors: NULL doc is `PDFGEN_ERR_NULL`; invalid UTF-8 is `PDFGEN_ERR_UTF8`; an unknown field, a rejected value or a bad date is `PDFGEN_ERR_ARG`, the old value stays and the message is in `pdfgen_last_error()`. The function reads the document's current `Metadata`, changes one field and calls `set_metadata`, so every other field is revalidated and unchanged.
+`value` is NUL-terminated UTF-8; NULL or `""` clears the field. Errors: NULL doc is `PDFGEN_ERR_NULL`; invalid UTF-8 is `PDFGEN_ERR_UTF8`; an unknown field, a rejected value or a bad date is `PDFGEN_ERR_ARG`, the old value stays and the message is in `pdfgen_last_error()`. The checks run in this order: the document, the field id, the UTF-8, then the value, so an unknown field id is `PDFGEN_ERR_ARG` even if `value` is not UTF-8. The function reads the document's current `Metadata`, changes one field and calls `set_metadata`, so every other field is revalidated and unchanged.
 
 There is no getter. A string getter needs an ownership rule for the returned buffer, and the caller knows what it set (decision 3).
 
@@ -148,7 +148,7 @@ One setter per wrapper and a `MetadataField` enum mirroring the constants; the d
 | Node.js | `MetadataField` object; `doc.setMetadata(MetadataField.Title, 'x')`, `doc.setCreated(date)` taking a `Date` (written as UTC `Z`) |
 | Python | `MetadataField` `IntEnum`; `doc.set_metadata(field, value)`, `doc.set_created(dt)` taking an aware `datetime`; a naive one raises `ValueError`, because guessing a zone would make output depend on the machine |
 | Java | `enum MetadataField`; `doc.setMetadata(field, String)`, `doc.setCreated(OffsetDateTime)` |
-| Go | `type MetadataField int`; `doc.SetMetadata(field, string) error`, `doc.SetCreated(time.Time) error` |
+| Go | `type MetadataField int32`; `doc.SetMetadata(field, string) error`, `doc.SetCreated(time.Time) error` (the zero `time.Time` clears) |
 
 `null` / `None` / empty clears a field. A wrapper truncates fractional seconds and says so in its docs. Rejected values come back as the wrapper's normal error for `PDFGEN_ERR_ARG`.
 
@@ -157,7 +157,7 @@ One setter per wrapper and a `MetadataField` enum mirroring the constants; the d
 - **Unchanged defaults:** `core/tests/builtin_golden.rs` and the whole existing suite pass untouched; a test also compares a document with `Metadata::default()` set to one that never called `set_metadata`, byte for byte.
 - **Round trip (core):** with `lopdf`, set every field, render, parse, and read the Info dictionary, the catalog and the metadata stream back; check `/Metadata` is unfiltered and the object numbers of the existing objects did not move.
 - **Exact XMP:** the packet for a fixed input is compared against a literal, so a change in namespaces or element order shows up in review.
-- **Escaping and encoding:** `& < > " '` in every text field; a non-Latin title, an emoji (four-byte UTF-8, a surrogate pair in UTF-16) and a language tag; `/Lang` written as UTF-16BE only when needed.
+- **Escaping and encoding:** `& < > " '` in every text field and a carriage return; a non-Latin title, an emoji (four-byte UTF-8 in the packet) and a language tag. `/Lang` is always a literal string (the language is ASCII), and the UTF-16BE form of the string helper (a surrogate pair for the emoji) is tested on the helper alone.
 - **Validation:** control characters, U+FFFE, an empty string, 64 KiB and 64 KiB + 1, language shapes, `Timestamp` edges (Feb 29 in 2024, 1900 and 2000; offsets of 0, +14:00, -12:00, +23:59, +24:00; second 60), and that a failed `set_metadata` leaves the old metadata.
 - **Determinism:** two renders of one document are identical; the same input in a clone gives the same bytes.
 - **External checkers:** the existing `external_pdfs` test runs every test PDF through `qpdf --check` and the Arlington model; metadata tests write there, so the new objects are validated. The XMP packet is not validated by any tool in CI (decision 6).
@@ -191,7 +191,7 @@ Each was an open question in the first draft; the choice was "go with the propos
 1. **Info dictionary: dates only.** `/CreationDate` and `/ModDate` are the two keys PDF 2.0 does not deprecate and old tools read them. Everything else is XMP only. Rejected: no `/Info` at all (already PDF/A-4-clean, but loses dates in old tools), and all keys (duplicates XMP, contradicts the deprecation, conflicts with PDF/A-4).
 2. **`language` is included now.** It is a catalog `/Lang` and `dc:language`; PDF/UA needs it later and it costs almost nothing here.
 3. **No getter in the C ABI.** The Rust API has `Document::metadata()`. A wrapper getter needs a string-out convention that does not exist yet; add one when a caller needs it.
-4. **A fixed 64 KiB cap per text field, not a `Limits` field.** It bounds the packet at about 2 MB (every character escaped to `&amp;`). A configurable cap would add a `Limit` id and a ceiling for no known caller.
+4. **A fixed 64 KiB cap per text field, not a `Limits` field.** It bounds the packet at about 2 MB when every character is escaped to `&amp;` (up to about 2.4 MB with `'` or `"`, which become six bytes). A configurable cap would add a `Limit` id and a ceiling for no known caller.
 5. **`Timestamp` is a core type.** It validates once and gives Rust callers a checked value; the C ABI still takes an ISO 8601 string and parses it with `Timestamp::parse`.
 6. **No XMP validator in CI for now.** `qpdf` and Arlington do not read XMP, and `exiftool` or `xmllint` are not installed by the workflow. The exact-packet literal and the escaping tests carry correctness. Revisit if an XMP bug is ever found.
 7. **0.5.0 ships alone.** Metadata and headers/footers share no code, and a smaller release is easier to review and to revert.

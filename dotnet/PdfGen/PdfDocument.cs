@@ -30,6 +30,33 @@ public enum PdfLimit
 }
 
 /// <summary>
+/// The document properties settable with <see cref="PdfDocument.SetMetadata"/>. Values match the C ABI
+/// <c>PDFGEN_META_*</c> ids. The text fields hold up to 64 KiB of UTF-8 each; <see cref="Language"/> is a BCP 47
+/// tag such as <c>en-GB</c>; <see cref="Created"/> and <see cref="Modified"/> are ISO 8601 date-times.
+/// </summary>
+public enum PdfMetadataField
+{
+    /// <summary>The document title.</summary>
+    Title = 0,
+    /// <summary>The author.</summary>
+    Author = 1,
+    /// <summary>The subject (description).</summary>
+    Subject = 2,
+    /// <summary>The keywords, as one string.</summary>
+    Keywords = 3,
+    /// <summary>The tool that made the source content.</summary>
+    Creator = 4,
+    /// <summary>The library or program that wrote the PDF.</summary>
+    Producer = 5,
+    /// <summary>The document language, a BCP 47 tag of the form <c>[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*</c>, at most 35 characters.</summary>
+    Language = 6,
+    /// <summary>The creation date and time: <c>YYYY-MM-DDTHH:MM:SS</c> followed by <c>Z</c> or <c>+HH:MM</c> / <c>-HH:MM</c>, no fractional seconds.</summary>
+    Created = 7,
+    /// <summary>The modification date and time, in the same form as <see cref="Created"/>.</summary>
+    Modified = 8,
+}
+
+/// <summary>
 /// A TrueType font added with <see cref="PdfDocument.AddFont"/>. It is valid for that document only; using it
 /// with another document throws <see cref="ArgumentException"/>, and using it after its document is disposed
 /// throws <see cref="ObjectDisposedException"/>.
@@ -204,6 +231,60 @@ public sealed class PdfDocument : IDisposable
             GC.KeepAlive(this);
         }
         return (long)(ulong)value;
+    }
+
+    /// <summary>
+    /// Sets one document property, or clears it when <paramref name="value"/> is <c>null</c> or empty. There is
+    /// no getter: the caller knows what it set. Set properties before <see cref="Render"/>; a document that sets
+    /// none renders without any metadata and no value comes from the clock or the environment. A text field
+    /// holds at most 64 KiB of UTF-8 and no control character other than TAB, LF and CR.
+    /// <see cref="PdfMetadataField.Created"/> and <see cref="PdfMetadataField.Modified"/> take an ISO 8601 string
+    /// (<c>2026-11-29T14:45:26+08:00</c> or <c>...Z</c>); use <see cref="SetCreated"/> and
+    /// <see cref="SetModified"/> to pass a <see cref="DateTimeOffset"/>. An unknown field or a rejected value
+    /// (control character, too long, bad language tag, bad date) throws <see cref="PdfException"/> (code -3) and
+    /// keeps the old value. A value containing a NUL character throws <see cref="ArgumentException"/>.
+    /// </summary>
+    public PdfDocument SetMetadata(PdfMetadataField field, string? value)
+    {
+        if (value is not null) Interop.NoNul(value, nameof(value));
+        lock (_gate)
+        {
+            var h = Handle;
+            // Null gives a null pointer, which clears the field like an empty string.
+            var p = Marshal.StringToCoTaskMemUTF8(value);
+            try { Interop.Check(Native.pdfgen_doc_set_metadata(h, (int)field, p)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the creation date (<c>/CreationDate</c>, <c>xmp:CreateDate</c>), or clears it when
+    /// <paramref name="value"/> is <c>null</c>. The date is written with its own offset (<c>Z</c> for a zero
+    /// offset) and fractional seconds are truncated, not rounded. There is no getter; set it before
+    /// <see cref="Render"/>.
+    /// </summary>
+    public PdfDocument SetCreated(DateTimeOffset? value) =>
+        SetMetadata(PdfMetadataField.Created, FormatDate(value));
+
+    /// <summary>
+    /// Sets the modification date (<c>/ModDate</c>, <c>xmp:ModifyDate</c>), or clears it when
+    /// <paramref name="value"/> is <c>null</c>. The date is written with its own offset (<c>Z</c> for a zero
+    /// offset) and fractional seconds are truncated, not rounded. There is no getter; set it before
+    /// <see cref="Render"/>.
+    /// </summary>
+    public PdfDocument SetModified(DateTimeOffset? value) =>
+        SetMetadata(PdfMetadataField.Modified, FormatDate(value));
+
+    private static string? FormatDate(DateTimeOffset? value)
+    {
+        if (value is not { } d) return null;
+        var s = d.ToString("yyyy-MM-dd'T'HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+        var offset = d.Offset;
+        if (offset == TimeSpan.Zero) return s + "Z";
+        var abs = offset.Duration();
+        return s + (offset < TimeSpan.Zero ? '-' : '+') + abs.Hours.ToString("00") + ":" + abs.Minutes.ToString("00");
     }
 
     public PdfDocument AddText(string text, PdfFont font = PdfFont.Helvetica, float size = 12f)

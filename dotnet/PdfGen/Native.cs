@@ -33,6 +33,9 @@ internal static partial class Native
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int pdfgen_doc_get_limit(IntPtr doc, int limit, out UIntPtr outValue);
 
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_set_metadata(IntPtr doc, int field, IntPtr utf8Value);
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_add_page_break(IntPtr doc);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]

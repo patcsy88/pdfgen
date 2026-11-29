@@ -2,3 +2,8 @@ Subset of https://github.com/pdf-association/arlington-pdf-model
 commit cdc485e4238c55bbd6204f6fda31997245d54b71, directory tsv/latest.
 Files are unmodified. License: Apache-2.0 (see LICENSE, NOTICE.txt).
 Only the models reachable from the objects this crate writes are included.
+Metadata.tsv and DocInfo.tsv were added for the document metadata feature (the XMP stream and the Info
+dictionary); like the others they are the unmodified files from the same commit, fetched from
+https://raw.githubusercontent.com/pdf-association/arlington-pdf-model/cdc485e4238c55bbd6204f6fda31997245d54b71/tsv/latest/.
+The models they link to for keys this crate never writes (e.g. filters, decode parameters, file
+specifications, ArrayOfStringsText) are not included, as for Stream.tsv.

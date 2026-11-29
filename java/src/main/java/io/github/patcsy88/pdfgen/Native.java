@@ -56,6 +56,7 @@ final class Native {
     private final MethodHandle docAddFont;
     private final MethodHandle docSetLimit;
     private final MethodHandle docGetLimit;
+    private final MethodHandle docSetMetadata;
     private final MethodHandle docAddPageBreak;
     private final MethodHandle docAddImageRaw;
     private final MethodHandle docAddImageJpeg;
@@ -85,6 +86,8 @@ final class Native {
         docSetLimit = handle("pdfgen_doc_set_limit",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_LONG));
         docGetLimit = handle("pdfgen_doc_get_limit",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
+        docSetMetadata = handle("pdfgen_doc_set_metadata",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
         docAddPageBreak = handle("pdfgen_doc_add_page_break", FunctionDescriptor.of(JAVA_INT, ADDRESS));
         docAddImageRaw = handle("pdfgen_doc_add_image_raw", FunctionDescriptor.of(
@@ -167,6 +170,14 @@ final class Native {
     int docGetLimit(MemorySegment doc, int limit, MemorySegment outValue) {
         try {
             return (int) docGetLimit.invokeExact(doc, limit, outValue);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docSetMetadata(MemorySegment doc, int field, MemorySegment value) {
+        try {
+            return (int) docSetMetadata.invokeExact(doc, field, value);
         } catch (Throwable t) {
             throw rethrow(t);
         }

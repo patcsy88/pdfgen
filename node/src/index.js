@@ -23,6 +23,27 @@ export const Limit = Object.freeze({
   FontFileBytes: 4,
 });
 
+/**
+ * Document metadata fields for `PdfDocument.setMetadata`. Values match the C ABI `PDFGEN_META_*` ids.
+ * `Created` and `Modified` take an ISO 8601 string (see `setMetadata`); `setCreated` / `setModified` take a `Date`.
+ */
+export const MetadataField = Object.freeze({
+  Title: 0,
+  Author: 1,
+  Subject: 2,
+  Keywords: 3,
+  /** The tool that made the source document. */
+  Creator: 4,
+  /** The library that wrote the PDF. Nothing is filled in by default. */
+  Producer: 5,
+  /** A BCP 47 language tag such as `en-GB`. */
+  Language: 6,
+  Created: 7,
+  Modified: 8,
+});
+
+const pad = (v, width) => String(v).padStart(width, '0');
+
 /** Raised when the native library reports an error. `code` is the negative PDFGEN_ERR_* value. */
 export class PdfError extends Error {
   constructor(code, message) {
@@ -236,6 +257,58 @@ export class PdfDocument {
     const out = [0];
     check(n.pdfgen_doc_get_limit(h, limit, out));
     return Number(out[0]);
+  }
+
+  /**
+   * Sets one metadata field; `field` is a `MetadataField` value. `value` is a string; `null`, `undefined` or the
+   * empty string clears the field. Text fields hold at most 64 KiB of UTF-8 and may not contain control
+   * characters other than TAB, LF and CR. `Language` must be a BCP 47 tag of the form `en` or `en-GB`.
+   * `Created` and `Modified` take ISO 8601 `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `+HH:MM` / `-HH:MM`, with
+   * no fractional seconds. There is no getter. Set metadata before `render`; nothing is written for a document
+   * that sets none. A `field` that is not an int32 integer, or a `value` that is not a string, throws before any
+   * native call. A rejected value (unknown field, bad characters, too long, bad language or date) throws a
+   * `PdfError` with code -3 and keeps the old value.
+   * @param {number} field
+   * @param {string | null | undefined} value
+   */
+  setMetadata(field, value) {
+    const h = this.#h;
+    requireInt32(field, 'field');
+    const text = value === null || value === undefined ? null : requireString(value, 'value');
+    check(n.pdfgen_doc_set_metadata(h, field, text));
+    return this;
+  }
+
+  /**
+   * Sets the creation date from a `Date`, written in UTC with a `Z` suffix. Milliseconds are truncated.
+   * `null` or `undefined` clears it. An invalid `Date` or a non-`Date` throws before any native call; a year
+   * outside 1 to 9999 is rejected by the library with a `PdfError` (code -3). There is no getter; see `setMetadata`.
+   * @param {Date | null | undefined} date
+   */
+  setCreated(date) {
+    return this.#setDate(MetadataField.Created, date);
+  }
+
+  /** Sets the modification date; same rules as `setCreated`. */
+  setModified(date) {
+    return this.#setDate(MetadataField.Modified, date);
+  }
+
+  #setDate(field, date) {
+    const h = this.#h;
+    let text = null;
+    if (date !== null && date !== undefined) {
+      if (!(date instanceof Date)) throw new TypeError('date must be a Date');
+      const ms = date.getTime();
+      if (Number.isNaN(ms)) throw new RangeError('date is an invalid Date');
+      const year = date.getUTCFullYear();
+      const y = year < 0 ? `-${pad(-year, 4)}` : pad(year, 4);
+      text =
+        `${y}-${pad(date.getUTCMonth() + 1, 2)}-${pad(date.getUTCDate(), 2)}` +
+        `T${pad(date.getUTCHours(), 2)}:${pad(date.getUTCMinutes(), 2)}:${pad(date.getUTCSeconds(), 2)}Z`;
+    }
+    check(n.pdfgen_doc_set_metadata(h, field, text));
+    return this;
   }
 
   addPageBreak() {

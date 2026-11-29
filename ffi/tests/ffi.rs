@@ -407,3 +407,59 @@ fn lowered_limits_are_enforced_by_add_font_and_render() {
         pdfgen_doc_free(doc);
     }
 }
+
+fn contains(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+#[test]
+fn metadata_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_text(doc, cs("body").as_ptr(), 0, 12.0), PDFGEN_OK);
+        let plain = render(doc);
+        assert!(!contains(&plain, "<?xpacket"));
+
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, cs("Quarterly <report>").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_AUTHOR, cs("Ann").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_LANGUAGE, cs("en-GB").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_CREATED, cs("2026-11-29T14:45:26+08:00").as_ptr()), PDFGEN_OK);
+        let with = render(doc);
+        assert!(contains(&with, "Quarterly &lt;report&gt;"));
+        assert!(contains(&with, "<dc:language><rdf:Bag><rdf:li>en-GB</rdf:li>"));
+        assert!(contains(&with, "/CreationDate (D:20261129144526+08'00)"));
+        assert!(contains(&with, "/Lang (en-GB)"));
+        qpdf_check("metadata.pdf", &with);
+
+        // Clear with NULL and with "".
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, ptr::null()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_AUTHOR, cs("").as_ptr()), PDFGEN_OK);
+        let cleared = render(doc);
+        assert!(!contains(&cleared, "<dc:title>") && !contains(&cleared, "<dc:creator>"));
+        assert!(contains(&cleared, "<dc:language>"));
+        for f in [PDFGEN_META_LANGUAGE, PDFGEN_META_CREATED] {
+            assert_eq!(pdfgen_doc_set_metadata(doc, f, ptr::null()), PDFGEN_OK);
+        }
+        assert_eq!(render(doc), plain, "all fields cleared renders as a document without metadata");
+
+        // Errors keep the old value.
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, cs("Kept").as_ptr()), PDFGEN_OK);
+        let kept = render(doc);
+        assert_eq!(pdfgen_doc_set_metadata(doc, 99, cs("x").as_ptr()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_metadata(doc, -1, cs("x").as_ptr()), PDFGEN_ERR_ARG);
+        let invalid_value = [0xffu8, 0];
+        assert_eq!(pdfgen_doc_set_metadata(doc, 99, invalid_value.as_ptr().cast()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, cs("a\u{1}b").as_ptr()), PDFGEN_ERR_ARG);
+        assert!(last_error().contains("bad metadata"), "{}", last_error());
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_LANGUAGE, cs("e").as_ptr()), PDFGEN_ERR_ARG);
+        for bad in ["2026-02-30T00:00:00Z", "2026-11-29", "2026-11-29T14:45:26.5Z", "2026-11-29T14:45:26+24:00", "x"] {
+            assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_MODIFIED, cs(bad).as_ptr()), PDFGEN_ERR_ARG, "{bad}");
+            assert!(last_error().contains("bad metadata"), "{}", last_error());
+        }
+        let invalid = [0xffu8, 0];
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, invalid.as_ptr().cast()), PDFGEN_ERR_UTF8);
+        assert_eq!(pdfgen_doc_set_metadata(ptr::null_mut(), PDFGEN_META_TITLE, cs("x").as_ptr()), PDFGEN_ERR_NULL);
+        assert_eq!(render(doc), kept);
+        pdfgen_doc_free(doc);
+    }
+}

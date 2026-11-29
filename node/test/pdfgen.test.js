@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Font, Limit, PdfDocument, PdfError, PdfTable } from '../src/index.js';
+import { Font, Limit, MetadataField, PdfDocument, PdfError, PdfTable } from '../src/index.js';
 
 const outDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'test-output');
 
@@ -631,6 +631,180 @@ describe('limits', () => {
     assert.throws(() => doc.getLimit(Limit.Pages), /disposed/);
   });
 });
+
+describe('metadata', () => {
+  const argError = (e) => e instanceof PdfError && e.code === -3;
+  const withDoc = (fn) => {
+    const doc = new PdfDocument();
+    try {
+      doc.addText('metadata');
+      fn(doc);
+    } finally {
+      doc.dispose();
+    }
+  };
+  const text = (pdf) => pdf.toString('utf8');
+
+  it('freezes MetadataField with the nine ids', () => {
+    assert.ok(Object.isFrozen(MetadataField));
+    assert.deepEqual(Object.values(MetadataField), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(Object.keys(MetadataField), [
+      'Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer', 'Language', 'Created', 'Modified',
+    ]);
+  });
+
+  it('writes every field into the rendered bytes', () => {
+    withDoc((doc) => {
+      assert.strictEqual(doc.setMetadata(MetadataField.Title, 'The Title'), doc);
+      doc.setMetadata(MetadataField.Author, 'An Author');
+      doc.setMetadata(MetadataField.Subject, 'A Subject');
+      doc.setMetadata(MetadataField.Keywords, 'one, two');
+      doc.setMetadata(MetadataField.Creator, 'A Creator');
+      doc.setMetadata(MetadataField.Producer, 'A Producer');
+      doc.setMetadata(MetadataField.Language, 'en-GB');
+      assert.strictEqual(doc.setCreated(new Date(Date.UTC(2026, 10, 29, 14, 45, 26, 987))), doc);
+      assert.strictEqual(doc.setModified(new Date(Date.UTC(2027, 0, 2, 3, 4, 5))), doc);
+      const pdf = doc.render();
+      checked('metadata_all.pdf', pdf);
+      const t = text(pdf);
+      for (const s of ['The Title', 'An Author', 'A Subject', 'one, two', 'A Creator', 'A Producer', 'en-GB']) {
+        assert.ok(t.includes(s), s);
+      }
+      assert.ok(t.includes('<dc:title>'));
+      assert.ok(t.includes('/CreationDate (D:20261129144526Z)'));
+      assert.ok(t.includes('/ModDate (D:20270102030405Z)'));
+      assert.ok(t.includes('/Lang (en-GB)'));
+      assert.ok(t.includes('2026-11-29T14:45:26Z'));
+    });
+  });
+
+  it('writes a non-zero offset from an ISO string', () => {
+    withDoc((doc) => {
+      doc.setMetadata(MetadataField.Created, '2026-11-29T14:45:26+08:00');
+      doc.setMetadata(MetadataField.Modified, '2026-11-29T14:45:26-05:30');
+      const pdf = doc.render();
+      checked('metadata_offset.pdf', pdf);
+      const t = text(pdf);
+      assert.ok(t.includes("/CreationDate (D:20261129144526+08'00)"));
+      assert.ok(t.includes("/ModDate (D:20261129144526-05'30)"));
+      assert.ok(t.includes('2026-11-29T14:45:26+08:00'));
+    });
+  });
+
+  it('clears fields with null, undefined and the empty string', () => {
+    for (const clear of [null, undefined, '']) {
+      withDoc((doc) => {
+        doc.setMetadata(MetadataField.Title, 'Gone Title');
+        doc.setMetadata(MetadataField.Author, 'Kept Author');
+        doc.setMetadata(MetadataField.Language, 'de');
+        doc.setCreated(new Date(Date.UTC(2026, 0, 1)));
+        doc.setMetadata(MetadataField.Title, clear);
+        doc.setMetadata(MetadataField.Language, clear);
+        doc.setMetadata(MetadataField.Created, clear);
+        if (clear !== '') {
+          doc.setCreated(new Date(Date.UTC(2026, 0, 1)));
+          assert.strictEqual(doc.setCreated(clear), doc);
+          doc.setModified(new Date(Date.UTC(2026, 0, 1)));
+          doc.setModified(clear);
+        }
+        const t = text(checkedBuf('metadata_clear_one.pdf', doc.render()));
+        assert.ok(!t.includes('Gone Title'));
+        assert.ok(!t.includes('/Lang'));
+        assert.ok(!t.includes('/CreationDate'));
+        assert.ok(t.includes('Kept Author'));
+        doc.setMetadata(MetadataField.Author, clear);
+        const bare = text(checkedBuf('metadata_clear_all.pdf', doc.render()));
+        assert.ok(!bare.includes('Kept Author'));
+        assert.ok(!bare.includes('/Metadata'));
+        assert.ok(!bare.includes('/Info'));
+        assert.ok(!bare.includes('xpacket'));
+      });
+    }
+  });
+
+  it('rejects bad values with code -3 and keeps the old value', () => {
+    withDoc((doc) => {
+      doc.setMetadata(MetadataField.Title, 'Old Title');
+      doc.setMetadata(MetadataField.Language, 'en-GB');
+      doc.setMetadata(MetadataField.Created, '2026-11-29T14:45:26Z');
+      assert.throws(() => doc.setMetadata(MetadataField.Title, 'bad\u0001title'), argError);
+      assert.throws(() => doc.setMetadata(MetadataField.Title, 'x'.repeat(65537)), argError);
+      assert.throws(() => doc.setMetadata(MetadataField.Language, 'en_GB'), argError);
+      assert.throws(() => doc.setMetadata(MetadataField.Created, '2026-11-29'), argError);
+      assert.throws(() => doc.setMetadata(MetadataField.Created, '2026-02-30T00:00:00Z'), argError);
+      assert.throws(() => doc.setMetadata(MetadataField.Created, '2026-11-29T14:45:26.5Z'), argError);
+      assert.throws(() => doc.setMetadata(99, 'x'), argError);
+      assert.throws(() => doc.setMetadata(-1, 'x'), argError);
+      assert.throws(() => doc.setCreated(new Date(Date.UTC(10000, 0, 1))), argError);
+      const t = text(checkedBuf('metadata_rejected.pdf', doc.render()));
+      assert.ok(t.includes('Old Title'));
+      assert.ok(!t.includes('bad'));
+      assert.ok(t.includes('/Lang (en-GB)'));
+      assert.ok(t.includes('/CreationDate (D:20261129144526Z)'));
+    });
+  });
+
+  it('checks argument types before calling native', () => {
+    withDoc((doc) => {
+      doc.setMetadata(MetadataField.Title, 'Still Here');
+      for (const bad of [1.5, Number.NaN, '1', 2 ** 31, 1n]) {
+        assert.throws(() => doc.setMetadata(bad, 'x'), RangeError, String(bad));
+      }
+      assert.throws(() => doc.setMetadata(MetadataField.Title, 5), TypeError);
+      assert.throws(() => doc.setMetadata(MetadataField.Title, 'a\0b'), TypeError);
+      assert.throws(() => doc.setCreated(new Date(Number.NaN)), RangeError);
+      assert.throws(() => doc.setModified(new Date('nope')), RangeError);
+      assert.throws(() => doc.setCreated('2026-01-01T00:00:00Z'), TypeError);
+      assert.throws(() => doc.setCreated(0), TypeError);
+      assert.ok(text(doc.render()).includes('Still Here'));
+    });
+  });
+
+  it('truncates fractional seconds and writes UTC for a Date', () => {
+    withDoc((doc) => {
+      doc.setCreated(new Date('2026-11-29T23:59:59.999+02:00'));
+      doc.setModified(new Date('2026-12-31T23:59:59.999Z'));
+      const t = text(checkedBuf('metadata_dates.pdf', doc.render()));
+      assert.ok(t.includes('/CreationDate (D:20261129215959Z)'));
+      assert.ok(t.includes('/ModDate (D:20261231235959Z)'));
+    });
+  });
+
+  it('renders a year below 1000 with four digits', () => {
+    withDoc((doc) => {
+      const d = new Date(0);
+      d.setUTCFullYear(1, 0, 1);
+      d.setUTCHours(0, 0, 0, 0);
+      doc.setCreated(d);
+      const t = text(checkedBuf('metadata_year1.pdf', doc.render()));
+      assert.ok(t.includes('/CreationDate (D:00010101000000Z)'));
+      assert.ok(t.includes('0001-01-01T00:00:00Z'));
+    });
+  });
+
+  it('round-trips non-Latin and XML-special characters', () => {
+    withDoc((doc) => {
+      doc.setMetadata(MetadataField.Title, 'Тест 日本語 😀 A&B <c> "q"');
+      const t = text(checkedBuf('metadata_unicode.pdf', doc.render()));
+      assert.ok(t.includes('Тест 日本語 😀 A&amp;B &lt;c&gt; &quot;q&quot;'));
+      assert.ok(t.includes('Тест 日本語 😀'));
+      assert.ok(!t.includes('A&B'));
+    });
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.setMetadata(MetadataField.Title, 'x'), /disposed/);
+    assert.throws(() => doc.setCreated(new Date()), /disposed/);
+    assert.throws(() => doc.setModified(null), /disposed/);
+  });
+});
+
+function checkedBuf(name, pdf) {
+  checked(name, pdf);
+  return pdf;
+}
 
 describe('native library lookup', () => {
   const nodeDir = join(dirname(fileURLToPath(import.meta.url)), '..');

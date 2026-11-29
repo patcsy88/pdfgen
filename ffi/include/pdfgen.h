@@ -111,6 +111,32 @@ int32_t pdfgen_doc_set_limit(PdfgenDoc *doc, int32_t limit, size_t value);
  * Errors: NULL doc or out_value (PDFGEN_ERR_NULL); an unknown limit id (PDFGEN_ERR_ARG). */
 int32_t pdfgen_doc_get_limit(const PdfgenDoc *doc, int32_t limit, size_t *out_value);
 
+/* Metadata field ids for pdfgen_doc_set_metadata(). Each document has its own metadata; nothing is set by
+ * default and nothing comes from the clock or the environment.
+ *   PDFGEN_META_TITLE .. PDFGEN_META_PRODUCER  text, 1 to 65536 bytes of UTF-8, no Unicode control characters
+ *                                               (C0, DEL and C1) except TAB, LF and CR, no U+FFFE or U+FFFF
+ *   PDFGEN_META_LANGUAGE                        BCP 47 tag such as "en" or "en-GB" (shape only, 35 characters
+ *                                               at most)
+ *   PDFGEN_META_CREATED, PDFGEN_META_MODIFIED   ISO 8601 date and time, no fraction:
+ *                                               "2026-11-29T14:45:26+08:00" or "2026-11-29T06:45:26Z" */
+#define PDFGEN_META_TITLE    0
+#define PDFGEN_META_AUTHOR   1
+#define PDFGEN_META_SUBJECT  2
+#define PDFGEN_META_KEYWORDS 3
+#define PDFGEN_META_CREATOR  4
+#define PDFGEN_META_PRODUCER 5
+#define PDFGEN_META_LANGUAGE 6
+#define PDFGEN_META_CREATED  7
+#define PDFGEN_META_MODIFIED 8
+
+/* Sets or clears one metadata field. field is a PDFGEN_META_* id; value is NUL-terminated UTF-8, and NULL or ""
+ * clears the field. pdfgen_doc_render() writes the fields to an XMP metadata stream (plus an /Info dictionary
+ * with the two dates and a catalog /Lang); a document with no metadata renders as before.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); an unknown field id, a value the
+ * rules above reject or a bad date (PDFGEN_ERR_ARG; the old value stays and the message is in
+ * pdfgen_last_error()). */
+int32_t pdfgen_doc_set_metadata(PdfgenDoc *doc, int32_t field, const char *value);
+
 /* Starts a new page. */
 int32_t pdfgen_doc_add_page_break(PdfgenDoc *doc);
 

@@ -24,6 +24,7 @@ void pdfgen_doc_free(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_text(PdfgenDoc* doc, char* text, int32_t font, float size);
 int32_t pdfgen_doc_add_font(PdfgenDoc* doc, uint8_t* data, size_t len, int32_t* out_font);
 int32_t pdfgen_doc_set_limit(PdfgenDoc* doc, int32_t limit, size_t value);
+int32_t pdfgen_doc_set_metadata(PdfgenDoc* doc, int32_t field, char* value);
 int32_t pdfgen_doc_get_limit(PdfgenDoc* doc, int32_t limit, size_t* out_value);
 int32_t pdfgen_doc_add_page_break(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_image_raw(PdfgenDoc* doc, uint32_t width, uint32_t height, uint32_t channels,
@@ -47,6 +48,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -77,6 +79,34 @@ const (
 	LimitFonts
 	// LimitFontFileBytes is the size of one font file: 1 to 16777216 (16 MiB), default 16777216.
 	LimitFontFileBytes
+)
+
+// MetadataField selects one metadata field for Document.SetMetadata. The values match the C ABI
+// PDFGEN_META_* ids.
+type MetadataField int32
+
+const (
+	// MetadataTitle is the document title (text).
+	MetadataTitle MetadataField = iota
+	// MetadataAuthor is the author (text).
+	MetadataAuthor
+	// MetadataSubject is the subject, a short description (text).
+	MetadataSubject
+	// MetadataKeywords is the keywords as one string (text).
+	MetadataKeywords
+	// MetadataCreator is the tool that made the source of the document (text).
+	MetadataCreator
+	// MetadataProducer is the library that wrote the PDF (text). It is not filled in by default.
+	MetadataProducer
+	// MetadataLanguage is the document language, a BCP 47 tag such as "en" or "en-GB" (shape checked only,
+	// 35 characters at most).
+	MetadataLanguage
+	// MetadataCreated is the creation date, an ISO 8601 string such as "2026-11-29T14:45:26+08:00" or
+	// "2026-11-29T06:45:26Z" (no fractional seconds). Document.SetCreated takes a time.Time instead.
+	MetadataCreated
+	// MetadataModified is the modification date, in the same form as MetadataCreated.
+	// Document.SetModified takes a time.Time instead.
+	MetadataModified
 )
 
 // Error codes reported by the native library.
@@ -358,6 +388,61 @@ func (d *Document) GetLimit(limit Limit) (uint64, error) {
 		return 0, err
 	}
 	return uint64(value), nil
+}
+
+// SetMetadata sets one metadata field of the document, or clears it when value is the empty string. Text
+// fields (title, author, subject, keywords, creator, producer) take 1 to 65536 bytes (64 KiB) of UTF-8
+// without control characters other than TAB, LF and CR; MetadataLanguage takes a BCP 47 tag; the two date
+// fields take an ISO 8601 string, "YYYY-MM-DDTHH:MM:SS" followed by "Z" or "+HH:MM" / "-HH:MM", with no
+// fractional seconds (Document.SetCreated and Document.SetModified take a time.Time instead). Nothing is
+// written by default and nothing comes from the clock or the environment.
+//
+// There is no getter: the caller knows what it set. Set metadata before Render; it is written then. The
+// empty string clears the field; when no field is left set, Render writes no metadata objects. An unknown
+// field or a rejected value (a control character, a value over 64 KiB, a bad language tag, a bad date) is a
+// *Error with code -3, and the old value stays. A value that contains a NUL character is rejected before
+// any native call with a plain error (not a *Error), like the other argument checks made in Go, and the old
+// value stays.
+func (d *Document) SetMetadata(field MetadataField, value string) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(value, "metadata value")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t { return C.pdfgen_doc_set_metadata(h, C.int32_t(field), c) })
+	})
+}
+
+// SetCreated sets the creation date of the document from t, or clears it when t is the zero time.Time
+// (t.IsZero(); the one instant 0001-01-01T00:00:00Z therefore cannot be set, use SetMetadata with
+// MetadataCreated for that). It is written with t's own offset ("+HH:MM" or "-HH:MM"), or as "Z" when the
+// offset is zero; use t.UTC() to write UTC. Fractional seconds are truncated, not rounded. An offset with a
+// seconds part (e.g. +05:30:15) is cut toward zero to whole minutes (+05:30) and the local time is
+// recomputed, so the instant is preserved (as in the Java binding). Years outside 1 to 9999 are not
+// special-cased: the native library rejects them with a *Error with code -3, and the old date stays.
+// There is no getter; set it before Render. See SetMetadata for the other rules.
+func (d *Document) SetCreated(t time.Time) error {
+	return d.SetMetadata(MetadataCreated, formatDate(t))
+}
+
+// SetModified is SetCreated for the modification date: it sets it from t, or clears it when t is the zero
+// time.Time.
+func (d *Document) SetModified(t time.Time) error {
+	return d.SetMetadata(MetadataModified, formatDate(t))
+}
+
+// formatDate returns t as "YYYY-MM-DDTHH:MM:SS" plus "Z" or "+HH:MM" / "-HH:MM" (no fraction), or "" for the
+// zero time, which clears the field. A sub-minute part of the zone offset is cut toward zero and the local
+// time recomputed so the instant is unchanged.
+func formatDate(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	if _, off := t.Zone(); off%60 != 0 {
+		t = t.In(time.FixedZone("", off-off%60))
+	}
+	return t.Format("2006-01-02T15:04:05Z07:00")
 }
 
 // AddPageBreak starts a new page.

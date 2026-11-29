@@ -106,7 +106,7 @@ measured: nothing here has been built with a compiler older than 1.100.
 All commands run from the repository root.
 
 ```bash
-# Rust: core + ffi tests (124 + 14). Needs qpdf on PATH.
+# Rust: core + ffi tests (144 + 15). Needs qpdf on PATH.
 cargo test --workspace
 
 # License, advisory, ban and source checks against deny.toml.
@@ -307,6 +307,80 @@ doc.set_limits(limits)?;
 ```
 
 The JPEG pixel cap (100 Mpx) is not configurable.
+
+### Metadata
+
+Unreleased: v0.4.0 has no metadata API. On `main` a document can carry a title, author, subject, keywords,
+creator, producer, language, creation date and modification date, in the Rust core, the C ABI and all five
+wrappers. It ships with the next release (design: `docs/design/metadata.md`).
+
+`render` writes only what was set:
+
+- **XMP stream:** every text field, the language and both dates, in an uncompressed UTF-8 metadata stream that the
+  catalog references as `/Metadata`. PDF 2.0 prefers it to the Info dictionary.
+- **Info dictionary:** only `/CreationDate` and `/ModDate`, the two keys PDF 2.0 does not deprecate, and only if a
+  date is set. A zero offset is written `Z`.
+- **Catalog `/Lang`:** the language.
+
+Nothing is written unless set. A document that sets no metadata renders byte for byte as before (no new
+objects, no new keys), and no value comes from the clock, the environment or the user name, so the output stays
+deterministic; `producer` is not filled in either. The new objects follow the last page, so no existing object
+number moves.
+
+| Field | Content | XMP property | Info or catalog |
+|---|---|---|---|
+| Title | text | `dc:title` | |
+| Author | text | `dc:creator` | |
+| Subject | text | `dc:description` | |
+| Keywords | text, one string | `pdf:Keywords` | |
+| Creator | text: the tool that made the content | `xmp:CreatorTool` | |
+| Producer | text: the library that wrote the PDF | `pdf:Producer` | |
+| Language | BCP 47 tag | `dc:language` | catalog `/Lang` |
+| Created | date | `xmp:CreateDate` | `/CreationDate` |
+| Modified | date | `xmp:ModifyDate` and `xmp:MetadataDate` | `/ModDate` |
+
+Each value is checked when it is set, not at `render`:
+
+- **Text fields:** 1 byte to 64 KiB (65536 bytes) of UTF-8, with no control character except TAB, LF and CR and no
+  U+FFFE or U+FFFF. Markup characters (`& < > " '`) are escaped in the XMP stream.
+- **Language:** the shape of a BCP 47 tag, `[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*` and at most 35 characters, such as
+  `en` or `en-GB`. `en_GB` is rejected. It is not checked against the IANA registry.
+- **Dates:** `YYYY-MM-DDTHH:MM:SS` followed by `Z`, `+HH:MM` or `-HH:MM`, a date that exists (year 1 to 9999, leap
+  years included), a time from 00:00:00 to 23:59:59, an offset under 24 hours. No fractions: the typed date
+  methods below truncate them.
+
+A rejected value is `Error::BadMetadata` in Rust and C error code `-3` through the C ABI (`-2` for invalid UTF-8,
+`-1` for a NULL document), and the old value stays. In the C ABI and the wrappers, NULL or `""` clears a field; in
+Rust `Metadata` uses `None`, and `Some("")` is rejected. There is no getter in the C ABI or the wrappers, because
+the caller knows what it set; Rust has `Document::metadata()`. Set metadata before `render`: it writes what is
+set at that moment, and the document can be changed and rendered again.
+
+| Where | Set | Dates | Field ids |
+|---|---|---|---|
+| Rust | `Document::set_metadata(Metadata)`, read with `Document::metadata()` | `Timestamp::new(..)`, `Timestamp::parse(&str)` | fields of `Metadata` (`#[non_exhaustive]`: start from `Metadata::default()`) |
+| C ABI | `pdfgen_doc_set_metadata(doc, field, value)` | ISO 8601 string as `value` | `PDFGEN_META_TITLE`, `_AUTHOR`, `_SUBJECT`, `_KEYWORDS`, `_CREATOR`, `_PRODUCER`, `_LANGUAGE`, `_CREATED`, `_MODIFIED` (0 to 8) |
+| .NET | `PdfDocument.SetMetadata(PdfMetadataField, string?)` | `SetCreated(DateTimeOffset?)`, `SetModified(DateTimeOffset?)`; `null` clears | `PdfMetadataField.Title`, `Author`, `Subject`, `Keywords`, `Creator`, `Producer`, `Language`, `Created`, `Modified` |
+| Node.js | `doc.setMetadata(MetadataField, value)` | `setCreated(Date)`, `setModified(Date)`; written as UTC `Z`; an invalid `Date` throws `RangeError`; `null` clears | `MetadataField.Title`, `Author`, `Subject`, `Keywords`, `Creator`, `Producer`, `Language`, `Created`, `Modified` |
+| Python | `doc.set_metadata(MetadataField, value)` | `set_created(datetime)`, `set_modified(datetime)`; a naive `datetime` raises `ValueError`; `None` clears | `MetadataField.TITLE`, `AUTHOR`, `SUBJECT`, `KEYWORDS`, `CREATOR`, `PRODUCER`, `LANGUAGE`, `CREATED`, `MODIFIED` |
+| Java | `doc.setMetadata(MetadataField, String)` | `setCreated(OffsetDateTime)`, `setModified(OffsetDateTime)`; `null` clears | `MetadataField.TITLE`, `AUTHOR`, `SUBJECT`, `KEYWORDS`, `CREATOR`, `PRODUCER`, `LANGUAGE`, `CREATED`, `MODIFIED` |
+| Go | `doc.SetMetadata(MetadataField, string)` | `SetCreated(time.Time)`, `SetModified(time.Time)`; the zero `time.Time` clears | `MetadataTitle`, `MetadataAuthor`, `MetadataSubject`, `MetadataKeywords`, `MetadataCreator`, `MetadataProducer`, `MetadataLanguage`, `MetadataCreated`, `MetadataModified` |
+
+Every wrapper turns a typed date into the ISO string itself, with the date's own offset (`Z` for offset zero; Node
+writes UTC) and fractional seconds truncated, not rounded. An offset with a seconds part (Java and Go zones can
+have one) is cut toward zero to whole minutes and the local time adjusted so the instant is kept; Python raises
+`ValueError` for one, and .NET and Node cannot express one. A year outside 1 to 9999 is not special-cased: the
+native error comes back.
+
+```rust
+use pdfgen_core::{Metadata, Timestamp};
+
+let mut meta = Metadata::default();
+meta.title = Some("Quarterly report".into());
+meta.author = Some("Finance team".into());
+meta.language = Some("en-GB".into());
+meta.created = Some(Timestamp::parse("2026-11-29T14:45:26+08:00")?);
+doc.set_metadata(meta)?;
+```
 
 ## Use from .NET
 
@@ -573,6 +647,7 @@ constants that each wrapper declares for itself.
 | `pdfgen_table_set_header(t, cells, n)` / `pdfgen_table_add_row(t, cells, n)` | fill the table |
 | `pdfgen_doc_add_table(doc, t)` | copy the table into the document |
 | `pdfgen_doc_set_limit(doc, id, value)` / `pdfgen_doc_get_limit(doc, id, &value)` | lower or read one per-document limit (`PDFGEN_LIMIT_*`) |
+| `pdfgen_doc_set_metadata(doc, field, value)` | set or clear (NULL or `""`) one metadata field (`PDFGEN_META_*`); the dates are ISO 8601 strings |
 | `pdfgen_doc_render(doc, &data, &len)` / `pdfgen_buffer_free(data, len)` | produce the PDF bytes |
 
 ## Regenerating font data
@@ -648,7 +723,7 @@ from a real-world corpus. It has run only on Linux x86-64 with Rust 1.100.0.
 
 Limits, so "passes" isn't read as "certified":
 
-- **Model subset:** only the 16 Arlington models reachable from objects this
+- **Model subset:** only the 18 Arlington models reachable from objects this
   writer emits are vendored. A new object kind fails the check until its model is
   added.
 - **Arlington's own scope:** Arlington doesn't cover every prose rule in ISO
