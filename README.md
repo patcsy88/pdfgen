@@ -101,7 +101,7 @@ measured: nothing here has been built with a compiler older than 1.100.
 All commands run from the repository root.
 
 ```bash
-# Rust: core + ffi tests (43 + 8). Needs qpdf on PATH.
+# Rust: core + ffi tests (124 + 14). Needs qpdf on PATH.
 cargo test --workspace
 
 # License, advisory, ban and source checks against deny.toml.
