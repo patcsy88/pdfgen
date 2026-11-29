@@ -136,7 +136,7 @@ int32_t pdfgen_doc_set_metadata(PdfgenDoc *doc, int32_t field, const char *value
 
 `value` is NUL-terminated UTF-8; NULL or `""` clears the field. Errors: NULL doc is `PDFGEN_ERR_NULL`; invalid UTF-8 is `PDFGEN_ERR_UTF8`; an unknown field, a rejected value or a bad date is `PDFGEN_ERR_ARG`, the old value stays and the message is in `pdfgen_last_error()`. The function reads the document's current `Metadata`, changes one field and calls `set_metadata`, so every other field is revalidated and unchanged.
 
-There is no getter. A string getter needs an ownership rule for the returned buffer, and the caller knows what it set (open question 3).
+There is no getter. A string getter needs an ownership rule for the returned buffer, and the caller knows what it set (decision 3).
 
 ### 6. Wrappers
 
