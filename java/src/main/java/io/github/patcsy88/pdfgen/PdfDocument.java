@@ -21,6 +21,45 @@ public final class PdfDocument extends NativeHandle {
         return handle;
     }
 
+    /**
+     * Sets a limit of this document to any value from its floor up to its ceiling; the accepted range of each is
+     * listed on {@link Limit}. Call it before {@link #addFont(byte[])}: the font limits and the content-bytes limit
+     * apply when a font is added; pages, columns and content bytes apply when the document is rendered, where
+     * exceeding one makes {@link #render()} throw {@link PdfException}.
+     * {@link Limit#CONTENT_BYTES} is a document-wide total of page content, image data and font files used.
+     *
+     * @throws IllegalArgumentException if {@code value} is negative
+     * @throws PdfException with code -3 if {@code value} is outside the range of {@code limit}, or the fonts already
+     *     added do not fit: more fonts than {@link Limit#FONTS}, a font file larger than {@link Limit#FONT_FILE_BYTES},
+     *     or font files together above {@link Limit#CONTENT_BYTES}; the old limit is kept
+     */
+    public PdfDocument setLimit(Limit limit, long value) {
+        if (limit == null) {
+            throw new NullPointerException("limit must not be null");
+        }
+        if (value < 0) {
+            throw new IllegalArgumentException("value must not be negative");
+        }
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docSetLimit(h.handle, limit.id, value));
+        }
+        return this;
+    }
+
+    /** The current value of a limit of this document; its ceiling until lowered with {@link #setLimit}. */
+    public long getLimit(Limit limit) {
+        if (limit == null) {
+            throw new NullPointerException("limit must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docGetLimit(h.handle, limit.id, out));
+            }
+            return out.get(ValueLayout.JAVA_LONG, 0);
+        }
+    }
+
     /** Version of the native library. */
     public static String nativeVersion() {
         return Native.get().versionString();

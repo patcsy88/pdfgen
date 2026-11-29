@@ -223,7 +223,8 @@ encoding and a `ToUnicode` map), and a font no text uses is not written. A chara
 is drawn as the font's glyph 0. Widths come from the font's `hmtx`.
 
 - **Limits:** a font file of at most 16 MiB, at most 64 fonts per document, 256 MiB for all font files of a
-  document, and the embedded data counts toward the 256 MiB content cap.
+  document, and the embedded data counts toward the 256 MiB content cap. These are the defaults and the
+  ceilings; see [Limits](#limits) to lower them.
 - **Licence:** the font's licence is your responsibility. A font whose `OS/2` `fsType` has the restricted
   (0x0002), no-subsetting (0x0100) or bitmap-only (0x0200) bit set is rejected.
 - **No shaping:** no kerning, ligatures, bidirectional text or complex scripts (Arabic, Indic, Thai).
@@ -262,6 +263,45 @@ doc.addText("Привет 中", font, 14f);
 font, err := doc.AddFont(ttf)                                  // Go
 err = doc.AddTextWithFont("Привет 中", font, 12)
 ```
+
+### Limits
+
+Unreleased: v0.3.0 has these limits fixed at the values below. On `main` each document has its own limits,
+and a caller can set each one to any value from its floor up to its ceiling. The default of every limit is its
+ceiling, so a document that sets none behaves as before. Nothing can be set above a ceiling: the ceilings keep
+the file under the 10^10 bytes the xref table can address and bound the work `render` and `add_font` do.
+
+| Limit | Default and ceiling | Lowest value | Checked |
+|---|---|---|---|
+| Pages | 10000 | 1 | `render` |
+| Content bytes: uncompressed page content, image data and the font files used, counted together | 256 MiB | 1 | `render`, and `add_font` for the font files held |
+| Table columns | 256 | 1 | `render` |
+| Fonts | 64 | 0 | `add_font` |
+| Font file size | 16 MiB | 1 | `add_font` |
+
+Set limits before `add_font`. Exceeding a limit makes `render` or `add_font` fail (`Error::TooLarge` for pages and
+content bytes, `Error::BadDimension` for columns, `Error::BadFont` for the font limits; C error code `-4`). A
+value outside the range, an unknown limit, or a lowered font limit that the fonts already added do not fit is
+rejected and the old value stays (`Error::BadLimit`; C error code `-3`).
+
+| Where | Set | Read | Limit ids |
+|---|---|---|---|
+| Rust | `Document::set_limits(Limits)` | `Document::limits()` | fields of `Limits` (`#[non_exhaustive]`: start from `Limits::default()`) |
+| C ABI | `pdfgen_doc_set_limit(doc, id, value)` | `pdfgen_doc_get_limit(doc, id, &value)` | `PDFGEN_LIMIT_PAGES`, `_CONTENT_BYTES`, `_COLUMNS`, `_FONTS`, `_FONT_FILE_BYTES` (0 to 4) |
+| .NET | `PdfDocument.SetLimit(PdfLimit, long)` | `GetLimit(PdfLimit)` | `PdfLimit.Pages`, `ContentBytes`, `Columns`, `Fonts`, `FontFileBytes` |
+| Node.js | `doc.setLimit(Limit, value)` | `doc.getLimit(Limit)` | `Limit.Pages`, `ContentBytes`, `Columns`, `Fonts`, `FontFileBytes` |
+| Python | `doc.set_limit(Limit, value)` | `doc.get_limit(Limit)` | `Limit.PAGES`, `CONTENT_BYTES`, `COLUMNS`, `FONTS`, `FONT_FILE_BYTES` |
+| Java | `doc.setLimit(Limit, long)` | `doc.getLimit(Limit)` | `Limit.PAGES`, `CONTENT_BYTES`, `COLUMNS`, `FONTS`, `FONT_FILE_BYTES` |
+| Go | `doc.SetLimit(Limit, uint64)` | `doc.GetLimit(Limit)` | `LimitPages`, `LimitContentBytes`, `LimitColumns`, `LimitFonts`, `LimitFontFileBytes` |
+
+```rust
+let mut limits = pdfgen_core::Limits::default();
+limits.max_pages = 100;
+limits.max_content_bytes = 8 << 20;
+doc.set_limits(limits)?;
+```
+
+The JPEG pixel cap (100 Mpx) is not configurable.
 
 ## Use from .NET
 
@@ -527,6 +567,7 @@ constants that each wrapper declares for itself.
 | `pdfgen_table_new(widths, ncols, font_size)` / `pdfgen_table_free(t)` | table builder; NULL on error |
 | `pdfgen_table_set_header(t, cells, n)` / `pdfgen_table_add_row(t, cells, n)` | fill the table |
 | `pdfgen_doc_add_table(doc, t)` | copy the table into the document |
+| `pdfgen_doc_set_limit(doc, id, value)` / `pdfgen_doc_get_limit(doc, id, &value)` | lower or read one per-document limit (`PDFGEN_LIMIT_*`) |
 | `pdfgen_doc_render(doc, &data, &len)` / `pdfgen_buffer_free(data, len)` | produce the PDF bytes |
 
 ## Regenerating font data

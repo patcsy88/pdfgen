@@ -43,6 +43,21 @@ extern "C" {
 #define PDFGEN_FONT_COURIER 2
 #define PDFGEN_FONT_COURIER_BOLD 3
 
+/* Limit ids for pdfgen_doc_set_limit() and pdfgen_doc_get_limit(). Each document has its own limits. The
+ * value of a limit may be anything from its lowest value up to its default, which is also its highest: the default and the
+ * lowest value accepted are
+ *   PDFGEN_LIMIT_PAGES            pages rendered                    10000   (1 to 10000)
+ *   PDFGEN_LIMIT_CONTENT_BYTES    bytes of uncompressed page content, image data and font files used
+ *                                                                   268435456 (1 to 256 MiB)
+ *   PDFGEN_LIMIT_COLUMNS          columns of a table                256     (1 to 256)
+ *   PDFGEN_LIMIT_FONTS            fonts added to the document        64     (0 to 64)
+ *   PDFGEN_LIMIT_FONT_FILE_BYTES  size of one font file         16777216  (1 to 16 MiB) */
+#define PDFGEN_LIMIT_PAGES 0
+#define PDFGEN_LIMIT_CONTENT_BYTES 1
+#define PDFGEN_LIMIT_COLUMNS 2
+#define PDFGEN_LIMIT_FONTS 3
+#define PDFGEN_LIMIT_FONT_FILE_BYTES 4
+
 typedef struct PdfgenDoc PdfgenDoc;     /* a document being built */
 typedef struct PdfgenTable PdfgenTable; /* a table being built */
 
@@ -74,13 +89,27 @@ int32_t pdfgen_doc_add_text(PdfgenDoc *doc, const char *text, int32_t font, floa
  * including when doc is NULL. Only the glyphs the document uses are
  * embedded, and a font no text uses is not written. A character the font has no glyph for is drawn as the
  * font's glyph 0. There is no text shaping (no kerning, ligatures, bidirectional text or complex scripts).
- * Limits: a font file of at most 16 MiB, at most 64 fonts per document, font files of one document at most
- * 256 MiB together. The caller is responsible for the font's licence; a font whose OS/2 fsType forbids
+ * Limits: a font file of at most PDFGEN_LIMIT_FONT_FILE_BYTES, at most PDFGEN_LIMIT_FONTS fonts per
+ * document, font files of one document at most PDFGEN_LIMIT_CONTENT_BYTES together (defaults 16 MiB, 64
+ * fonts, 256 MiB; see pdfgen_doc_set_limit()). The caller is responsible for the font's licence; a font whose OS/2 fsType forbids
  * embedding, subsetting or outlines is rejected.
  * Errors: NULL doc or out_font, or NULL data with len > 0 (PDFGEN_ERR_NULL); a file that is not a usable
  * font, or a limit passed (PDFGEN_ERR_CORE, message in pdfgen_last_error()). data may be NULL only if len
  * is 0, which is not a font and gives PDFGEN_ERR_CORE. */
 int32_t pdfgen_doc_add_font(PdfgenDoc *doc, const uint8_t *data, size_t len, int32_t *out_font);
+
+/* Sets one limit of the document. limit is a PDFGEN_LIMIT_* id, value the new limit. Call it before
+ * pdfgen_doc_add_font(): the font limits and the content-bytes limit apply when a font is added; pages,
+ * columns and content bytes apply when the document is rendered, where exceeding one makes
+ * pdfgen_doc_render() fail with PDFGEN_ERR_CORE.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); an unknown limit id, a value outside the range listed above, or fonts
+ * already added that do not fit the new value (PDFGEN_ERR_ARG; the old limit stays and the message is in
+ * pdfgen_last_error()). */
+int32_t pdfgen_doc_set_limit(PdfgenDoc *doc, int32_t limit, size_t value);
+
+/* Reads one limit. On success *out_value is the limit; on failure it is 0.
+ * Errors: NULL doc or out_value (PDFGEN_ERR_NULL); an unknown limit id (PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_get_limit(const PdfgenDoc *doc, int32_t limit, size_t *out_value);
 
 /* Starts a new page. */
 int32_t pdfgen_doc_add_page_break(PdfgenDoc *doc);
@@ -119,12 +148,12 @@ int32_t pdfgen_doc_add_table(PdfgenDoc *doc, const PdfgenTable *t);
  * pdfgen_buffer_free(*out_data, *out_len). On failure *out_data is NULL and *out_len is 0. Besides the
  * row-width case above, it fails with PDFGEN_ERR_CORE when a text size is below 1 or above 618.33, a
  * table font size is below 1 or above 1000, a column width is at most 8 or above 32767, the column
- * widths add up to more than 32717, a table has more than 256 columns, a table row (together with the
- * header) is taller than a page, or
- * the layout needs more than 10000 pages or 256 MiB of uncompressed page content, image data and font
- * data, or an
- * image would render with a zero-sized side, or a used font's glyph data is malformed in a way only
- * subsetting can see. The document is not consumed: it can be changed and rendered again. */
+ * widths add up to more than 32717, a table has more columns than PDFGEN_LIMIT_COLUMNS (256 unless
+ * lowered), a table row (together with the header) is taller than a page, or the layout needs more
+ * pages than PDFGEN_LIMIT_PAGES (10000 unless lowered) or more bytes of uncompressed page content, image
+ * data and font data than PDFGEN_LIMIT_CONTENT_BYTES (256 MiB unless lowered), or an image would render
+ * with a zero-sized side, or a used font's glyph data is malformed in a way only subsetting can see. The
+ * document is not consumed: it can be changed and rendered again. */
 int32_t pdfgen_doc_render(const PdfgenDoc *doc, uint8_t **out_data, size_t *out_len);
 
 /* Frees a buffer from pdfgen_doc_render(). data and len must be exactly what that call returned; free

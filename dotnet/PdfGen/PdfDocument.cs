@@ -12,6 +12,24 @@ public enum PdfFont
 }
 
 /// <summary>
+/// The per-document limits. Each has a default that is also its ceiling; <see cref="PdfDocument.SetLimit"/>
+/// accepts any value from the limit's floor up to the ceiling. Values match the C ABI limit ids.
+/// </summary>
+public enum PdfLimit
+{
+    /// <summary>Pages rendered. Default and ceiling 10000, lowest value 1.</summary>
+    Pages = 0,
+    /// <summary>Document-wide total of bytes of uncompressed page content, image data and font files used. Checked when a font is added (the font files held together must stay within it) and when the document is rendered. Default and ceiling 268435456 (256 MiB), lowest value 1.</summary>
+    ContentBytes = 1,
+    /// <summary>Columns of a table. Default and ceiling 256, lowest value 1.</summary>
+    Columns = 2,
+    /// <summary>Fonts added with <see cref="PdfDocument.AddFont"/>. Default and ceiling 64, lowest value 0.</summary>
+    Fonts = 3,
+    /// <summary>Size of one font file in bytes. Default and ceiling 16777216 (16 MiB), lowest value 1.</summary>
+    FontFileBytes = 4,
+}
+
+/// <summary>
 /// A TrueType font added with <see cref="PdfDocument.AddFont"/>. It is valid for that document only; using it
 /// with another document throws <see cref="ArgumentException"/>, and using it after its document is disposed
 /// throws <see cref="ObjectDisposedException"/>.
@@ -151,6 +169,42 @@ public sealed class PdfDocument : IDisposable
 
     /// <summary>The native handle. The caller must hold <c>_gate</c> for as long as it uses it.</summary>
     private IntPtr Handle => _handle != IntPtr.Zero ? _handle : throw new ObjectDisposedException(nameof(PdfDocument));
+
+    /// <summary>
+    /// Sets a limit of this document, up to its ceiling. Call it before <see cref="AddFont"/>: the font
+    /// limits and the content-bytes limit apply when a font is added; pages, columns and content bytes apply
+    /// when the document is rendered, where exceeding one makes <see cref="Render"/> throw
+    /// <see cref="PdfException"/>. A value outside the range documented on
+    /// <see cref="PdfLimit"/>, an unknown limit, or a limit the fonts already added do not fit (more fonts than
+    /// <see cref="PdfLimit.Fonts"/>, a font file larger than <see cref="PdfLimit.FontFileBytes"/>, or font files
+    /// together above <see cref="PdfLimit.ContentBytes"/>) throws <see cref="PdfException"/> (code -3) and keeps
+    /// the old value. A negative <paramref name="value"/> throws <see cref="ArgumentOutOfRangeException"/>.
+    /// </summary>
+    public PdfDocument SetLimit(PdfLimit limit, long value)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(value);
+        // On a 32-bit process a value above nuint.MaxValue is out of range for every limit; clamping keeps it
+        // so (native rejects it) instead of wrapping into a valid one.
+        var native = (UIntPtr)Math.Min((ulong)value, (ulong)UIntPtr.MaxValue);
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_set_limit(Handle, (int)limit, native));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>The current value of a limit of this document; <see cref="PdfException"/> for an unknown limit.</summary>
+    public long GetLimit(PdfLimit limit)
+    {
+        UIntPtr value;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_limit(Handle, (int)limit, out value));
+            GC.KeepAlive(this);
+        }
+        return (long)(ulong)value;
+    }
 
     public PdfDocument AddText(string text, PdfFont font = PdfFont.Helvetica, float size = 12f)
     {

@@ -71,6 +71,8 @@ doc_add_image_raw = _declare(
     "pdfgen_doc_add_image_raw", C.c_int, _p, C.c_uint32, C.c_uint32, C.c_uint32, _p, C.c_size_t, C.c_float
 )
 doc_add_image_jpeg = _declare("pdfgen_doc_add_image_jpeg", C.c_int, _p, _p, C.c_size_t, C.c_float)
+doc_set_limit = _declare("pdfgen_doc_set_limit", C.c_int32, _p, C.c_int32, C.c_size_t)
+doc_get_limit = _declare("pdfgen_doc_get_limit", C.c_int32, _p, C.c_int32, C.POINTER(C.c_size_t))
 
 table_new = _declare("pdfgen_table_new", _p, _p, C.c_size_t, C.c_float)
 table_free = _declare("pdfgen_table_free", None, _p)

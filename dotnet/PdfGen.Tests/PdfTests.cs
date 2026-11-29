@@ -332,4 +332,147 @@ public class PdfTests
         Assert.Throws<ObjectDisposedException>(() => doc.AddText("A", font));
         Assert.Throws<ObjectDisposedException>(() => doc.AddFont(FixtureFont()));
     }
+
+    [Fact]
+    public void LimitsDefaultToTheirCeilings()
+    {
+        using var doc = new PdfDocument();
+        Assert.Equal(10_000, doc.GetLimit(PdfLimit.Pages));
+        Assert.Equal(268_435_456, doc.GetLimit(PdfLimit.ContentBytes));
+        Assert.Equal(256, doc.GetLimit(PdfLimit.Columns));
+        Assert.Equal(64, doc.GetLimit(PdfLimit.Fonts));
+        Assert.Equal(16_777_216, doc.GetLimit(PdfLimit.FontFileBytes));
+    }
+
+    [Fact]
+    public void SetLimitRoundTripsAndTouchesOnlyThatLimit()
+    {
+        using var doc = new PdfDocument();
+        Assert.Same(doc, doc.SetLimit(PdfLimit.Pages, 5));
+        doc.SetLimit(PdfLimit.ContentBytes, 1_000_000)
+           .SetLimit(PdfLimit.Columns, 8)
+           .SetLimit(PdfLimit.Fonts, 0)
+           .SetLimit(PdfLimit.FontFileBytes, 1);
+        Assert.Equal(5, doc.GetLimit(PdfLimit.Pages));
+        Assert.Equal(1_000_000, doc.GetLimit(PdfLimit.ContentBytes));
+        Assert.Equal(8, doc.GetLimit(PdfLimit.Columns));
+        Assert.Equal(0, doc.GetLimit(PdfLimit.Fonts));
+        Assert.Equal(1, doc.GetLimit(PdfLimit.FontFileBytes));
+
+        using var other = new PdfDocument();
+        Assert.Equal(10_000, other.GetLimit(PdfLimit.Pages));
+    }
+
+    [Fact]
+    public void OutOfRangeLimitsAreRejectedAndKeepTheOldValue()
+    {
+        using var doc = new PdfDocument();
+        var ex = Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.Pages, 10_001));
+        Assert.Equal(-3, ex.Code);
+        Assert.False(string.IsNullOrEmpty(ex.Message));
+        Assert.Equal(10_000, doc.GetLimit(PdfLimit.Pages));
+
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.Pages, 0)).Code);
+        Assert.Equal(10_000, doc.GetLimit(PdfLimit.Pages));
+
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.Columns, 257)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.Fonts, 65)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.FontFileBytes, 16_777_217)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.ContentBytes, 268_435_457)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.Pages, long.MaxValue)).Code);
+        Assert.Equal(256, doc.GetLimit(PdfLimit.Columns));
+        Assert.Equal(64, doc.GetLimit(PdfLimit.Fonts));
+        Assert.Equal(16_777_216, doc.GetLimit(PdfLimit.FontFileBytes));
+        Assert.Equal(268_435_456, doc.GetLimit(PdfLimit.ContentBytes));
+    }
+
+    [Fact]
+    public void NegativeLimitValuesAndUnknownLimitsAreRejected()
+    {
+        using var doc = new PdfDocument();
+        doc.SetLimit(PdfLimit.Pages, 7);
+        Assert.Throws<ArgumentOutOfRangeException>(() => doc.SetLimit(PdfLimit.Pages, -1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => doc.SetLimit(PdfLimit.Pages, long.MinValue));
+        Assert.Equal(7, doc.GetLimit(PdfLimit.Pages));
+
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit((PdfLimit)9, 1)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.GetLimit((PdfLimit)9)).Code);
+    }
+
+    [Fact]
+    public void LoweringPagesFailsRenderOfALongerDocument()
+    {
+        using var two = new PdfDocument().SetLimit(PdfLimit.Pages, 1);
+        two.AddText("one").AddPageBreak().AddText("two");
+        var ex = Assert.Throws<PdfException>(() => two.Render());
+        Assert.Equal(-4, ex.Code);
+
+        using var one = new PdfDocument().SetLimit(PdfLimit.Pages, 1);
+        one.AddText("only page");
+        var path = CheckValid("dotnet_limit_pages.pdf", one.Render());
+        Assert.Equal(1, PageCount(path));
+    }
+
+    [Fact]
+    public void LoweringColumnsFailsRenderOfAWiderTable()
+    {
+        using var doc = new PdfDocument().SetLimit(PdfLimit.Columns, 2);
+        using var table = new PdfTable(new[] { 50f, 50f, 50f });
+        table.AddRow("a", "b", "c");
+        doc.AddTable(table);
+        Assert.Equal(-4, Assert.Throws<PdfException>(() => doc.Render()).Code);
+    }
+
+    [Fact]
+    public void FontLimitsApplyWhenAFontIsAdded()
+    {
+        var bytes = FixtureFont();
+
+        using var none = new PdfDocument().SetLimit(PdfLimit.Fonts, 0);
+        Assert.Equal(-4, Assert.Throws<PdfException>(() => none.AddFont(bytes)).Code);
+
+        using var tiny = new PdfDocument().SetLimit(PdfLimit.FontFileBytes, 1);
+        Assert.Equal(-4, Assert.Throws<PdfException>(() => tiny.AddFont(bytes)).Code);
+
+        // Fonts already added must fit the new limit.
+        using var doc = new PdfDocument();
+        doc.AddFont(bytes);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.Fonts, 0)).Code);
+        Assert.Equal(64, doc.GetLimit(PdfLimit.Fonts));
+        doc.SetLimit(PdfLimit.Fonts, 1);
+        Assert.Equal(-4, Assert.Throws<PdfException>(() => doc.AddFont(bytes)).Code);
+    }
+
+    [Fact]
+    public void LoweringContentBytesFailsRender()
+    {
+        using var doc = new PdfDocument().SetLimit(PdfLimit.ContentBytes, 1);
+        doc.AddText("some page content");
+        var ex = Assert.Throws<PdfException>(() => doc.Render());
+        Assert.Equal(-4, ex.Code);
+    }
+
+    [Fact]
+    public void ContentBytesBelowHeldFontBytesIsRejectedAndKeepsTheOldValue()
+    {
+        var bytes = FixtureFont();
+        using var doc = new PdfDocument();
+        doc.AddFont(bytes);
+        var ex = Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.ContentBytes, bytes.Length - 1));
+        Assert.Equal(-3, ex.Code);
+        Assert.Equal(268_435_456, doc.GetLimit(PdfLimit.ContentBytes));
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetLimit(PdfLimit.FontFileBytes, bytes.Length - 1)).Code);
+        Assert.Equal(16_777_216, doc.GetLimit(PdfLimit.FontFileBytes));
+        doc.SetLimit(PdfLimit.ContentBytes, bytes.Length);
+        Assert.Equal(bytes.Length, doc.GetLimit(PdfLimit.ContentBytes));
+    }
+
+    [Fact]
+    public void LimitsOnADisposedDocumentThrow()
+    {
+        var doc = new PdfDocument();
+        doc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => doc.SetLimit(PdfLimit.Pages, 1));
+        Assert.Throws<ObjectDisposedException>(() => doc.GetLimit(PdfLimit.Pages));
+    }
 }

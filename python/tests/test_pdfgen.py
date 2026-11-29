@@ -5,6 +5,7 @@ qpdf is not a PDF 2.0 conformance validator; see README.md for what the checks c
 """
 
 import copy
+import ctypes
 import os
 import re
 import shutil
@@ -15,8 +16,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from pdfgen import CustomFont, Font, PdfDocument, PdfError, PdfTable, native_version
+import pdfgen
+from pdfgen import CustomFont, Font, Limit, PdfDocument, PdfError, PdfTable, native_version
 from pdfgen import _native
 
 OUT = Path(__file__).resolve().parents[1] / "test-output"
@@ -424,6 +427,192 @@ class PageTests(unittest.TestCase):
                     bad.save(path)
         self.assertEqual(good.read_bytes(), before)
         self.assertFalse(fresh.exists())
+
+
+CEILINGS = {
+    Limit.PAGES: 10000,
+    Limit.CONTENT_BYTES: 268435456,
+    Limit.COLUMNS: 256,
+    Limit.FONTS: 64,
+    Limit.FONT_FILE_BYTES: 16777216,
+}
+
+
+class LimitTests(unittest.TestCase):
+    def test_ids_match_the_c_abi(self):
+        self.assertEqual([int(l) for l in Limit], [0, 1, 2, 3, 4])
+
+    def test_defaults_equal_the_ceilings(self):
+        with PdfDocument() as doc:
+            for limit, ceiling in CEILINGS.items():
+                with self.subTest(limit=limit):
+                    self.assertEqual(doc.get_limit(limit), ceiling)
+
+    def test_set_then_get_round_trips_and_plain_ints_work(self):
+        with PdfDocument() as doc:
+            for limit, ceiling in CEILINGS.items():
+                with self.subTest(limit=limit):
+                    self.assertIs(doc.set_limit(limit, 3), doc)
+                    self.assertEqual(doc.get_limit(limit), 3)
+                    doc.set_limit(int(limit), 2)
+                    self.assertEqual(doc.get_limit(int(limit)), 2)
+
+    def test_raising_above_the_ceiling_or_zero_pages_keeps_the_old_value(self):
+        with PdfDocument() as doc:
+            doc.set_limit(Limit.PAGES, 5)
+            for value in (CEILINGS[Limit.PAGES] + 1, 0):
+                with self.subTest(value=value), self.assertRaises(PdfError) as cm:
+                    doc.set_limit(Limit.PAGES, value)
+                self.assertEqual(cm.exception.code, -3)
+                self.assertEqual(doc.get_limit(Limit.PAGES), 5)
+            for limit, ceiling in CEILINGS.items():
+                with self.subTest(limit=limit), self.assertRaises(PdfError) as cm:
+                    doc.set_limit(limit, ceiling + 1)
+                self.assertEqual(cm.exception.code, -3)
+            self.assertEqual(doc.get_limit(Limit.PAGES), 5)
+
+    def test_unknown_limit_ids_are_rejected_by_the_library(self):
+        with PdfDocument() as doc:
+            for limit in (5, -1):
+                with self.subTest(limit=limit):
+                    with self.assertRaises(PdfError) as cm:
+                        doc.set_limit(limit, 1)
+                    self.assertEqual(cm.exception.code, -3)
+                    with self.assertRaises(PdfError) as cm:
+                        doc.get_limit(limit)
+                    self.assertEqual(cm.exception.code, -3)
+
+    def test_negative_and_non_integer_arguments_raise_before_the_native_call(self):
+        with PdfDocument() as doc:
+            for value in (-1, 2**64, 1.5, "1", None, True):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    doc.set_limit(Limit.PAGES, value)
+            for limit in (1.5, "0", None, True, 2**31):
+                with self.subTest(limit=limit):
+                    with self.assertRaises(ValueError):
+                        doc.set_limit(limit, 1)
+                    with self.assertRaises(ValueError):
+                        doc.get_limit(limit)
+            self.assertEqual(doc.get_limit(Limit.PAGES), CEILINGS[Limit.PAGES])
+
+    def test_a_lowered_page_limit_fails_a_longer_render_and_allows_a_fitting_one(self):
+        with PdfDocument() as two:
+            two.set_limit(Limit.PAGES, 1)
+            two.add_text("page one").add_page_break().add_text("page two")
+            with self.assertRaises(PdfError) as cm:
+                two.render()
+            self.assertEqual(cm.exception.code, -4)
+            with self.assertRaises(PdfError) as cm:
+                two.save(OUT / "limit_exceeded.pdf")
+            self.assertEqual(cm.exception.code, -4)
+        self.assertFalse((OUT / "limit_exceeded.pdf").exists())
+        with PdfDocument() as one:
+            one.set_limit(Limit.PAGES, 1)
+            one.add_text("only page")
+            self.assertEqual(page_count(checked("limit_one_page.pdf", one.render())), 1)
+
+    def test_a_lowered_column_limit_fails_a_wider_table(self):
+        with PdfDocument() as doc, PdfTable([50, 50, 50]) as table:
+            table.add_row("a", "b", "c")
+            doc.add_table(table)
+            doc.set_limit(Limit.COLUMNS, 3)  # the table's three columns fit exactly
+            self.assertEqual(page_count(checked("limit_three_columns.pdf", doc.render())), 1)
+            doc.set_limit(Limit.COLUMNS, 2)
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+            doc.set_limit(Limit.COLUMNS, 2)  # equal to the current value is allowed
+            self.assertEqual(doc.get_limit(Limit.COLUMNS), 2)
+
+    def test_zero_fonts_makes_add_font_fail_and_a_later_limit_must_fit_added_fonts(self):
+        with PdfDocument() as doc:
+            doc.set_limit(Limit.FONTS, 0)
+            self.assertEqual(doc.get_limit(Limit.FONTS), 0)
+            with self.assertRaises(PdfError) as cm:
+                doc.add_font(font_bytes())
+            self.assertEqual(cm.exception.code, -4)
+        with PdfDocument() as doc:
+            doc.add_font(font_bytes())
+            doc.add_font(font_bytes())
+            with self.assertRaises(PdfError) as cm:
+                doc.set_limit(Limit.FONTS, 1)
+            self.assertEqual(cm.exception.code, -3)
+            self.assertEqual(doc.get_limit(Limit.FONTS), CEILINGS[Limit.FONTS])
+            doc.set_limit(Limit.FONTS, 2)
+            with self.assertRaises(PdfError) as cm:
+                doc.add_font(font_bytes())
+            self.assertEqual(cm.exception.code, -4)
+
+    def test_a_small_font_file_limit_rejects_the_fixture_font(self):
+        data = font_bytes()
+        with PdfDocument() as doc:
+            doc.set_limit(Limit.FONT_FILE_BYTES, len(data) - 1)
+            with self.assertRaises(PdfError) as cm:
+                doc.add_font(data)
+            self.assertEqual(cm.exception.code, -4)
+            doc.set_limit(Limit.FONT_FILE_BYTES, len(data))
+            doc.add_font(data)
+        with PdfDocument() as doc:
+            doc.add_font(data)
+            with self.assertRaises(PdfError) as cm:
+                doc.set_limit(Limit.FONT_FILE_BYTES, len(data) - 1)  # an added font no longer fits
+            self.assertEqual(cm.exception.code, -3)
+            self.assertEqual(doc.get_limit(Limit.FONT_FILE_BYTES), CEILINGS[Limit.FONT_FILE_BYTES])
+
+    def test_a_tiny_content_limit_fails_the_render_of_a_text_document(self):
+        with PdfDocument() as doc:
+            doc.add_text("some text")
+            doc.set_limit(Limit.CONTENT_BYTES, 1)
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+            with self.assertRaises(PdfError) as cm:
+                doc.save(OUT / "content_limit_exceeded.pdf")
+            self.assertEqual(cm.exception.code, -4)
+            doc.set_limit(Limit.CONTENT_BYTES, CEILINGS[Limit.CONTENT_BYTES])  # raising it again is allowed
+            self.assertEqual(page_count(checked("content_limit_raised.pdf", doc.render())), 1)
+        self.assertFalse((OUT / "content_limit_exceeded.pdf").exists())
+
+    def test_the_content_limit_also_counts_font_files_when_they_are_added(self):
+        data = font_bytes()
+        with PdfDocument() as doc:
+            doc.set_limit(Limit.CONTENT_BYTES, len(data) - 1)
+            with self.assertRaises(PdfError) as cm:
+                doc.add_font(data)
+            self.assertEqual(cm.exception.code, -4)
+        with PdfDocument() as doc:
+            doc.add_font(data)
+            with self.assertRaises(PdfError) as cm:
+                doc.set_limit(Limit.CONTENT_BYTES, len(data) - 1)  # the added font file does not fit
+            self.assertEqual(cm.exception.code, -3)
+            self.assertEqual(doc.get_limit(Limit.CONTENT_BYTES), CEILINGS[Limit.CONTENT_BYTES])
+
+    def test_the_size_bound_is_the_platform_size_t_maximum(self):
+        top = (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1
+        self.assertEqual(pdfgen._size_max(), top)
+        self.assertEqual(pdfgen._size(top, "value"), top)
+        with self.assertRaisesRegex(ValueError, f"from 0 to {top}$"):
+            pdfgen._size(top + 1, "value")
+
+    def test_the_size_check_and_its_message_use_the_bound_helper(self):
+        # Stands in for a 32-bit size_t, where ctypes would truncate 2**32 + 5 to 5 instead of rejecting it.
+        with mock.patch.object(pdfgen, "_size_max", return_value=2**32 - 1):
+            self.assertEqual(pdfgen._size(2**32 - 1, "value"), 2**32 - 1)
+            for value in (2**32, 2**32 + 5):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "from 0 to 4294967295$"):
+                    pdfgen._size(value, "value")
+            with PdfDocument() as doc:
+                with self.assertRaises(ValueError):
+                    doc.set_limit(Limit.PAGES, 2**32 + 5)  # rejected, not truncated to 5
+                self.assertEqual(doc.get_limit(Limit.PAGES), CEILINGS[Limit.PAGES])
+
+    def test_closed_documents_raise(self):
+        doc = PdfDocument()
+        doc.close()
+        with self.assertRaisesRegex(ValueError, "closed"):
+            doc.set_limit(Limit.PAGES, 1)
+        with self.assertRaisesRegex(ValueError, "closed"):
+            doc.get_limit(Limit.PAGES)
 
 
 class LibraryPathTests(unittest.TestCase):

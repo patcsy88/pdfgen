@@ -12,7 +12,7 @@ from collections.abc import Iterable
 
 from . import _native as _n
 
-__all__ = ["CustomFont", "Font", "PdfDocument", "PdfError", "PdfTable", "native_version"]
+__all__ = ["CustomFont", "Font", "Limit", "PdfDocument", "PdfError", "PdfTable", "native_version"]
 
 _ERR_ARG = -3
 _ERR_CORE = -4
@@ -29,6 +29,20 @@ class Font(enum.IntEnum):
     HELVETICA_BOLD = 1
     COURIER = 2
     COURIER_BOLD = 3
+
+
+class Limit(enum.IntEnum):
+    """Per-document limits for `PdfDocument.set_limit` / `get_limit`. Values match the C ABI limit ids.
+
+    Each defaults to its ceiling, the highest allowed value. The allowed range is in brackets; `set_limit`
+    accepts any value in it, including one above the current value.
+    """
+
+    PAGES = 0  # pages in the rendered PDF [1, 10000]
+    CONTENT_BYTES = 1  # document-wide total of page content, image data and font files used [1, 268435456]
+    COLUMNS = 2  # columns in one table [1, 256]
+    FONTS = 3  # custom fonts added with `add_font` [0, 64]
+    FONT_FILE_BYTES = 4  # bytes of one font file passed to `add_font` [1, 16777216]
 
 
 class PdfError(Exception):
@@ -68,6 +82,25 @@ def _uint32(value: int, name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 0xFFFFFFFF:
         raise ValueError(f"{name} must be an integer from 0 to 4294967295")
     return value
+
+
+def _size_max() -> int:
+    # The largest value a C size_t holds here: ctypes silently truncates anything wider (2**32 + 5 -> 5 on 32-bit).
+    return (1 << (8 * C.sizeof(C.c_size_t))) - 1
+
+
+def _size(value: int, name: str) -> int:
+    # ctypes wraps out-of-range integers instead of rejecting them.
+    top = _size_max()
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= top:
+        raise ValueError(f"{name} must be an integer from 0 to {top}")
+    return value
+
+
+def _limit_id(limit: int) -> int:
+    if not isinstance(limit, int) or isinstance(limit, bool) or not -(2**31) <= limit < 2**31:
+        raise ValueError("limit must be a Limit or an integer that fits in a C int")
+    return int(limit)
 
 
 def _buffer(data: bytes | bytearray | memoryview, name: str) -> bytes:
@@ -234,6 +267,33 @@ class PdfDocument(_Handle):
         with self._use() as h:
             _check(_n.doc_add_page_break(h))
         return self
+
+    def set_limit(self, limit: Limit | int, value: int) -> PdfDocument:
+        """Sets `limit` to `value`. Each limit starts at its ceiling, which is also its highest allowed value.
+
+        Any `value` in the limit's range (see `Limit`) is accepted, including one above the current value.
+        A `value` outside the range, an unknown `limit`, or fonts already added that do not fit (more fonts
+        than `FONTS`, a font file larger than `FONT_FILE_BYTES`, or font files together above
+        `CONTENT_BYTES`) raises PdfError (code -3) and keeps the old value. A `value` that is negative, not
+        an int (bool included) or above the platform size_t maximum raises ValueError.
+
+        Call it before `add_font`: the font limits and the content-bytes limit apply when a font is added
+        (`add_font` raises PdfError, code -4, when one is exceeded); pages, columns and content bytes apply
+        when the document is rendered, where exceeding one makes `render` raise PdfError (code -4).
+        """
+        limit_id = _limit_id(limit)
+        size = _size(value, "value")
+        with self._use() as h:
+            _check(_n.doc_set_limit(h, limit_id, size))
+        return self
+
+    def get_limit(self, limit: Limit | int) -> int:
+        """The current value of `limit`."""
+        limit_id = _limit_id(limit)
+        out = C.c_size_t()
+        with self._use() as h:
+            _check(_n.doc_get_limit(h, limit_id, C.byref(out)))
+        return out.value
 
     def add_raw_image(
         self, width: int, height: int, channels: int, pixels: bytes | bytearray | memoryview, width_pt: float

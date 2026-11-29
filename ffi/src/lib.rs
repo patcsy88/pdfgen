@@ -8,7 +8,7 @@
 //! - Strings are NUL-terminated UTF-8.
 //! - Panics never cross the boundary; they become `PDFGEN_ERR_PANIC`.
 
-use pdfgen_core::{Block, Document, Font, FontId, FontRef, Image, Table, MAX_FONT_BYTES};
+use pdfgen_core::{Block, Document, Error, Font, FontId, FontRef, Image, Table};
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,6 +21,13 @@ pub const PDFGEN_ERR_UTF8: i32 = -2;
 pub const PDFGEN_ERR_ARG: i32 = -3;
 pub const PDFGEN_ERR_CORE: i32 = -4;
 pub const PDFGEN_ERR_PANIC: i32 = -5;
+
+/// Limit ids for `pdfgen_doc_set_limit` and `pdfgen_doc_get_limit`.
+pub const PDFGEN_LIMIT_PAGES: i32 = 0;
+pub const PDFGEN_LIMIT_CONTENT_BYTES: i32 = 1;
+pub const PDFGEN_LIMIT_COLUMNS: i32 = 2;
+pub const PDFGEN_LIMIT_FONTS: i32 = 3;
+pub const PDFGEN_LIMIT_FONT_FILE_BYTES: i32 = 4;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -63,6 +70,19 @@ unsafe fn bytes<'a>(p: *const u8, len: usize) -> Result<&'a [u8], i32> {
         return Err(fail(PDFGEN_ERR_NULL, "null data pointer"));
     }
     Ok(if len == 0 { &[] } else { std::slice::from_raw_parts(p, len) })
+}
+
+/// Next unused font code, or `None` once the counter would pass `i32::MAX`. A compare-exchange loop rather
+/// than `fetch_update`, which newer toolchains deprecate and the minimum supported one lacks a replacement for.
+fn next_font_code() -> Option<i32> {
+    let mut cur = NEXT_FONT_CODE.load(Ordering::Relaxed);
+    loop {
+        let next = cur.checked_add(1)?;
+        match NEXT_FONT_CODE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(cur),
+            Err(seen) => cur = seen,
+        }
+    }
 }
 
 /// Source of the codes `pdfgen_doc_add_font` hands out. Process-wide, not per document, so a code from one
@@ -159,13 +179,14 @@ pub unsafe extern "C" fn pdfgen_doc_add_font(doc: *mut PdfgenDoc, data: *const u
         *out_font = -1;
         let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
         let data = tri!(bytes(data, len));
-        // Checked before the copy: core enforces the same limit, but only after `to_vec`.
-        if data.len() > MAX_FONT_BYTES {
-            return fail(PDFGEN_ERR_CORE, &format!("bad font: font file is {} bytes, over the {MAX_FONT_BYTES} byte limit", data.len()));
+        // The document's own limits are checked before the copy, so an oversize buffer is never duplicated.
+        // The rules and messages live in core.
+        if let Err(e) = doc.0.check_font_len(data.len()) {
+            return fail(PDFGEN_ERR_CORE, &e.to_string());
         }
         match doc.0.add_font(data.to_vec()) {
             Ok(id) => {
-                let Ok(code) = NEXT_FONT_CODE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1)) else {
+                let Some(code) = next_font_code() else {
                     return fail(PDFGEN_ERR_CORE, "font codes exhausted");
                 };
                 doc.1.push((code, id));
@@ -174,6 +195,57 @@ pub unsafe extern "C" fn pdfgen_doc_add_font(doc: *mut PdfgenDoc, data: *const u
             }
             Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
         }
+    })
+}
+
+/// Sets one limit of the document. `limit` is a `PDFGEN_LIMIT_*` id; the value must lie between its floor
+/// and its ceiling (see `pdfgen.h`), else `PDFGEN_ERR_ARG`. A value above the current limit is accepted too.
+///
+/// # Safety
+/// `doc` valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_set_limit(doc: *mut PdfgenDoc, limit: i32, value: usize) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let mut limits = doc.0.limits();
+        match limit {
+            PDFGEN_LIMIT_PAGES => limits.max_pages = value,
+            PDFGEN_LIMIT_CONTENT_BYTES => limits.max_content_bytes = value,
+            PDFGEN_LIMIT_COLUMNS => limits.max_columns = value,
+            PDFGEN_LIMIT_FONTS => limits.max_fonts = value,
+            PDFGEN_LIMIT_FONT_FILE_BYTES => limits.max_font_file_bytes = value,
+            _ => return fail(PDFGEN_ERR_ARG, "unknown limit id"),
+        }
+        match doc.0.set_limits(limits) {
+            Ok(()) => PDFGEN_OK,
+            Err(e @ Error::BadLimit(_)) => fail(PDFGEN_ERR_ARG, &e.to_string()),
+            Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+        }
+    })
+}
+
+/// Reads one limit of the document. On failure `*out_value` is 0.
+///
+/// # Safety
+/// `doc` valid handle; `out_value` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_limit(doc: *const PdfgenDoc, limit: i32, out_value: *mut usize) -> i32 {
+    guard(|| {
+        if out_value.is_null() {
+            return fail(PDFGEN_ERR_NULL, "null output pointer");
+        }
+        *out_value = 0;
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let limits = doc.0.limits();
+        *out_value = match limit {
+            PDFGEN_LIMIT_PAGES => limits.max_pages,
+            PDFGEN_LIMIT_CONTENT_BYTES => limits.max_content_bytes,
+            PDFGEN_LIMIT_COLUMNS => limits.max_columns,
+            PDFGEN_LIMIT_FONTS => limits.max_fonts,
+            PDFGEN_LIMIT_FONT_FILE_BYTES => limits.max_font_file_bytes,
+            _ => return fail(PDFGEN_ERR_ARG, "unknown limit id"),
+        };
+        PDFGEN_OK
     })
 }
 

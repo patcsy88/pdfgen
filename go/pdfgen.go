@@ -23,6 +23,8 @@ PdfgenDoc* pdfgen_doc_new(void);
 void pdfgen_doc_free(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_text(PdfgenDoc* doc, char* text, int32_t font, float size);
 int32_t pdfgen_doc_add_font(PdfgenDoc* doc, uint8_t* data, size_t len, int32_t* out_font);
+int32_t pdfgen_doc_set_limit(PdfgenDoc* doc, int32_t limit, size_t value);
+int32_t pdfgen_doc_get_limit(PdfgenDoc* doc, int32_t limit, size_t* out_value);
 int32_t pdfgen_doc_add_page_break(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_image_raw(PdfgenDoc* doc, uint32_t width, uint32_t height, uint32_t channels,
 	uint8_t* data, size_t len, float width_pt);
@@ -56,6 +58,25 @@ const (
 	HelveticaBold
 	Courier
 	CourierBold
+)
+
+// Limit selects one per-document limit for Document.SetLimit and Document.GetLimit. The values match the C
+// ABI limit ids.
+type Limit int32
+
+const (
+	// LimitPages is the number of pages rendered: 1 to 10000, default 10000.
+	LimitPages Limit = iota
+	// LimitContentBytes is the document-wide total, in bytes, of the uncompressed page content, the image
+	// data and the font files used: 1 to 268435456 (256 MiB), default 268435456. It applies when a font is
+	// added (the font files held together must stay within it) and when the document is rendered.
+	LimitContentBytes
+	// LimitColumns is the number of columns of a table: 1 to 256, default 256.
+	LimitColumns
+	// LimitFonts is the number of fonts added with Document.AddFont: 0 to 64, default 64.
+	LimitFonts
+	// LimitFontFileBytes is the size of one font file: 1 to 16777216 (16 MiB), default 16777216.
+	LimitFontFileBytes
 )
 
 // Error codes reported by the native library.
@@ -306,6 +327,37 @@ func (d *Document) AddTextWithFont(text string, font *CustomFont, size float32) 
 		return errors.New("pdfgen: font belongs to a different document")
 	}
 	return d.addText(text, font.code, size)
+}
+
+// SetLimit sets one limit of the document to value, which must lie between the limit's lowest value and its
+// default (see the Limit constants). The default is also the highest value, so no value above it is accepted.
+// Call it before AddFont: the font limits and the content-bytes limit apply when a font is added; pages,
+// columns and content bytes apply when the document is rendered, where exceeding one makes Render fail. An
+// unknown limit, a value out of range, or fonts already added that do not fit the new value (more fonts than
+// LimitFonts, a font file larger than LimitFontFileBytes, or font files together above LimitContentBytes)
+// is a *Error with code -3, and the old limit stays. The one exception is a value above math.MaxUint, which
+// exists only where uint is 32 bits: it is rejected before any native call with a plain error (not a
+// *Error), like the other argument checks made in Go, and the old limit stays.
+func (d *Document) SetLimit(limit Limit, value uint64) error {
+	if value > uint64(math.MaxUint) {
+		return fmt.Errorf("pdfgen: limit value %d does not fit in size_t", value)
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_set_limit(h, C.int32_t(limit), C.size_t(value)) })
+	})
+}
+
+// GetLimit returns the current value of one limit of the document. An unknown limit is a *Error with
+// code -3.
+func (d *Document) GetLimit(limit Limit) (uint64, error) {
+	var value C.size_t
+	err := d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_get_limit(h, C.int32_t(limit), &value) })
+	})
+	if err != nil {
+		return 0, err
+	}
+	return uint64(value), nil
 }
 
 // AddPageBreak starts a new page.

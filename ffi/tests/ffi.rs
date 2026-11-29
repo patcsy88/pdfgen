@@ -279,3 +279,131 @@ fn a_font_code_from_another_document_is_rejected_even_if_that_document_has_fonts
         pdfgen_doc_free(b);
     }
 }
+
+/// Table with `ncols` columns and one row.
+unsafe fn table_with_columns(ncols: usize) -> *mut PdfgenTable {
+    let widths = vec![20.0f32; ncols];
+    let t = pdfgen_table_new(widths.as_ptr(), ncols, 10.0);
+    assert!(!t.is_null());
+    let cells: Vec<CString> = (0..ncols).map(|i| cs(&i.to_string())).collect();
+    let ptrs: Vec<*const c_char> = cells.iter().map(|c| c.as_ptr()).collect();
+    assert_eq!(pdfgen_table_add_row(t, ptrs.as_ptr(), ptrs.len()), PDFGEN_OK);
+    t
+}
+
+unsafe fn limit(doc: *const PdfgenDoc, id: i32) -> usize {
+    let mut v = 99;
+    assert_eq!(pdfgen_doc_get_limit(doc, id, &mut v), PDFGEN_OK, "{}", last_error());
+    v
+}
+
+#[test]
+fn limits_default_to_the_ceilings_and_round_trip() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(limit(doc, PDFGEN_LIMIT_PAGES), 10_000);
+        assert_eq!(limit(doc, PDFGEN_LIMIT_CONTENT_BYTES), 256 << 20);
+        assert_eq!(limit(doc, PDFGEN_LIMIT_COLUMNS), 256);
+        assert_eq!(limit(doc, PDFGEN_LIMIT_FONTS), 64);
+        assert_eq!(limit(doc, PDFGEN_LIMIT_FONT_FILE_BYTES), 16 << 20);
+        for (id, v) in [(PDFGEN_LIMIT_PAGES, 3), (PDFGEN_LIMIT_CONTENT_BYTES, 1 << 20), (PDFGEN_LIMIT_COLUMNS, 4), (PDFGEN_LIMIT_FONTS, 0), (PDFGEN_LIMIT_FONT_FILE_BYTES, 2048)] {
+            assert_eq!(pdfgen_doc_set_limit(doc, id, v), PDFGEN_OK, "{}", last_error());
+            assert_eq!(limit(doc, id), v);
+        }
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn limit_errors_are_codes_and_leave_the_old_value() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        // Out of range: below the floor, above the ceiling. Reported as an argument error.
+        for (id, bad) in [(PDFGEN_LIMIT_PAGES, 0), (PDFGEN_LIMIT_PAGES, 10_001), (PDFGEN_LIMIT_CONTENT_BYTES, 0), (PDFGEN_LIMIT_CONTENT_BYTES, (256 << 20) + 1), (PDFGEN_LIMIT_COLUMNS, 0), (PDFGEN_LIMIT_COLUMNS, 257), (PDFGEN_LIMIT_FONTS, 65), (PDFGEN_LIMIT_FONT_FILE_BYTES, 0), (PDFGEN_LIMIT_FONT_FILE_BYTES, (16 << 20) + 1), (PDFGEN_LIMIT_PAGES, usize::MAX)] {
+            let before = limit(doc, id);
+            assert_eq!(pdfgen_doc_set_limit(doc, id, bad), PDFGEN_ERR_ARG, "limit {id} value {bad}");
+            assert!(last_error().contains("bad limit"), "{}", last_error());
+            assert_eq!(limit(doc, id), before);
+        }
+        assert_eq!(pdfgen_doc_set_limit(doc, 99, 1), PDFGEN_ERR_ARG);
+        assert!(last_error().contains("unknown limit"), "{}", last_error());
+        assert_eq!(pdfgen_doc_set_limit(doc, -1, 1), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_limit(ptr::null_mut(), PDFGEN_LIMIT_PAGES, 1), PDFGEN_ERR_NULL);
+
+        let mut v = 7;
+        assert_eq!(pdfgen_doc_get_limit(doc, 99, &mut v), PDFGEN_ERR_ARG);
+        assert_eq!(v, 0, "a failed get leaves 0");
+        v = 7;
+        assert_eq!(pdfgen_doc_get_limit(ptr::null(), PDFGEN_LIMIT_PAGES, &mut v), PDFGEN_ERR_NULL);
+        assert_eq!(v, 0);
+        assert_eq!(pdfgen_doc_get_limit(doc, PDFGEN_LIMIT_PAGES, ptr::null_mut()), PDFGEN_ERR_NULL);
+
+        // Fonts already added that do not fit the new value.
+        let mut code = 0;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_FONTS, 0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_FONT_FILE_BYTES, FIXTURE_FONT.len() - 1), PDFGEN_ERR_ARG);
+        assert_eq!(limit(doc, PDFGEN_LIMIT_FONTS), 64);
+        assert_eq!(limit(doc, PDFGEN_LIMIT_FONT_FILE_BYTES), 16 << 20);
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_CONTENT_BYTES, FIXTURE_FONT.len() - 1), PDFGEN_ERR_ARG);
+        assert_eq!(limit(doc, PDFGEN_LIMIT_CONTENT_BYTES), 256 << 20);
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn lowered_limits_are_enforced_by_add_font_and_render() {
+    unsafe {
+        // Pages: 2 allowed, a page break twice makes 3.
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_PAGES, 2), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_page_break(doc), PDFGEN_OK);
+        render(doc);
+        assert_eq!(pdfgen_doc_add_page_break(doc), PDFGEN_OK);
+        let (mut data, mut len): (*mut u8, usize) = (ptr::null_mut(), 0);
+        assert_eq!(pdfgen_doc_render(doc, &mut data, &mut len), PDFGEN_ERR_CORE);
+        assert!(data.is_null() && len == 0);
+        assert!(last_error().contains("more than 2 pages"), "{}", last_error());
+        pdfgen_doc_free(doc);
+
+        // Columns.
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_COLUMNS, 3), PDFGEN_OK);
+        let ok = table_with_columns(3);
+        assert_eq!(pdfgen_doc_add_table(doc, ok), PDFGEN_OK);
+        pdfgen_table_free(ok);
+        render(doc);
+        let wide = table_with_columns(4);
+        assert_eq!(pdfgen_doc_add_table(doc, wide), PDFGEN_OK);
+        pdfgen_table_free(wide);
+        assert_eq!(pdfgen_doc_render(doc, &mut data, &mut len), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("4 columns"), "{}", last_error());
+        pdfgen_doc_free(doc);
+
+        // Content bytes.
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_CONTENT_BYTES, 200), PDFGEN_OK);
+        let long = cs(&"word ".repeat(2000));
+        assert_eq!(pdfgen_doc_add_text(doc, long.as_ptr(), 0, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_render(doc, &mut data, &mut len), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("exceed 200 bytes"), "{}", last_error());
+        pdfgen_doc_free(doc);
+
+        // Font limits apply when the font is added.
+        let doc = pdfgen_doc_new();
+        let mut code = 0;
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_FONTS, 1), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_ERR_CORE);
+        assert_eq!(code, -1);
+        assert!(last_error().contains("at most 1 fonts"), "{}", last_error());
+        pdfgen_doc_free(doc);
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_FONT_FILE_BYTES, FIXTURE_FONT.len() - 1), PDFGEN_OK);
+        code = 0;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_ERR_CORE);
+        assert_eq!(code, -1);
+        assert!(last_error().contains("byte limit"), "{}", last_error());
+        pdfgen_doc_free(doc);
+    }
+}

@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Font, PdfDocument, PdfError, PdfTable } from '../src/index.js';
+import { Font, Limit, PdfDocument, PdfError, PdfTable } from '../src/index.js';
 
 const outDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'test-output');
 
@@ -464,6 +464,171 @@ describe('lifecycle', () => {
       const pdf = render((d) => d.addText(`doc ${i}`, Font.Courier, 10));
       assert.equal(pdf.subarray(0, 5).toString('latin1'), '%PDF-');
     }
+  });
+});
+
+describe('limits', () => {
+  const ceilings = [
+    ['Pages', Limit.Pages, 10000],
+    ['ContentBytes', Limit.ContentBytes, 268435456],
+    ['Columns', Limit.Columns, 256],
+    ['Fonts', Limit.Fonts, 64],
+    ['FontFileBytes', Limit.FontFileBytes, 16777216],
+  ];
+
+  it('defaults every limit to its ceiling', () => {
+    const doc = new PdfDocument();
+    try {
+      for (const [name, id, ceiling] of ceilings) assert.equal(doc.getLimit(id), ceiling, name);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('round-trips a lowered value for each limit', () => {
+    const doc = new PdfDocument();
+    try {
+      for (const [name, id, ceiling] of ceilings) {
+        assert.strictEqual(doc.setLimit(id, ceiling - 1), doc);
+        assert.equal(doc.getLimit(id), ceiling - 1, name);
+      }
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('rejects values above the ceiling and 0 for pages, keeping the old value', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.setLimit(Limit.Pages, 5);
+      assert.throws(() => doc.setLimit(Limit.Pages, 10001), (e) => e instanceof PdfError && e.code === -3);
+      assert.throws(() => doc.setLimit(Limit.Pages, 0), (e) => e instanceof PdfError && e.code === -3);
+      assert.equal(doc.getLimit(Limit.Pages), 5);
+      for (const [, id, ceiling] of ceilings) {
+        assert.throws(() => doc.setLimit(id, ceiling + 1), (e) => e instanceof PdfError && e.code === -3);
+      }
+      assert.throws(() => doc.setLimit(Limit.Pages, 2 ** 53), RangeError);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('sends a negative or unknown limit id to native, which rejects it with code -3', () => {
+    const doc = new PdfDocument();
+    try {
+      assert.throws(() => doc.setLimit(99, 1), (e) => e instanceof PdfError && e.code === -3);
+      assert.throws(() => doc.setLimit(-1, 1), (e) => e instanceof PdfError && e.code === -3);
+      assert.throws(() => doc.getLimit(-1), (e) => e instanceof PdfError && e.code === -3);
+      assert.throws(() => doc.getLimit(99), (e) => e instanceof PdfError && e.code === -3);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('rejects negative and non-integer arguments before calling native', () => {
+    const doc = new PdfDocument();
+    try {
+      for (const bad of [-1, 1.5, Number.NaN, Infinity, '1', null, 1n]) {
+        assert.throws(() => doc.setLimit(Limit.Pages, bad), RangeError, `value ${String(bad)}`);
+      }
+      for (const bad of [1.5, Number.NaN, Infinity, '1', null, 1n, 2 ** 31]) {
+        assert.throws(() => doc.setLimit(bad, 1), RangeError, `limit ${String(bad)}`);
+        assert.throws(() => doc.getLimit(bad), RangeError, `limit ${String(bad)}`);
+      }
+      assert.equal(doc.getLimit(Limit.Pages), 10000);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('fails render of a 2-page document under Pages=1 and renders a 1-page one', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.setLimit(Limit.Pages, 1);
+      doc.addText('one');
+      checked('limit_pages_one.pdf', doc.render());
+      doc.addPageBreak().addText('two');
+      assert.throws(() => doc.render(), (e) => e instanceof PdfError && e.code === -4);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('fails render of a 3-column table under Columns=2 and renders it under Columns=3', () => {
+    const doc = new PdfDocument();
+    const t = new PdfTable([50, 50, 50], 10).setHeader('A', 'B', 'C').addRow('a', 'b', 'c');
+    try {
+      doc.setLimit(Limit.Columns, 2);
+      doc.addTable(t);
+      assert.throws(() => doc.render(), (e) => e instanceof PdfError && e.code === -4);
+      doc.setLimit(Limit.Columns, 3);
+      assert.equal(doc.render().subarray(0, 5).toString('latin1'), '%PDF-');
+    } finally {
+      t.dispose();
+      doc.dispose();
+    }
+  });
+
+  it('enforces FontFileBytes on addFont: fails one byte under the font size, succeeds at it', () => {
+    const ttf = loadFixtureFont();
+    const doc = new PdfDocument();
+    try {
+      doc.setLimit(Limit.FontFileBytes, ttf.length - 1);
+      assert.throws(() => doc.addFont(ttf), (e) => e instanceof PdfError && e.code === -4);
+      doc.setLimit(Limit.FontFileBytes, ttf.length);
+      doc.addFont(ttf);
+      assert.throws(() => doc.setLimit(Limit.FontFileBytes, ttf.length - 1), (e) => e instanceof PdfError && e.code === -3);
+      assert.equal(doc.getLimit(Limit.FontFileBytes), ttf.length);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('fails render of a text document under a tiny ContentBytes cap', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.addText('some text that needs more than one byte of page content');
+      doc.setLimit(Limit.ContentBytes, 1);
+      assert.throws(() => doc.render(), (e) => e instanceof PdfError && e.code === -4);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('makes addFont fail under Fonts=0 and keeps the document usable', () => {
+    const ttf = loadFixtureFont();
+    const doc = new PdfDocument();
+    try {
+      doc.setLimit(Limit.Fonts, 0);
+      assert.equal(doc.getLimit(Limit.Fonts), 0);
+      assert.throws(() => doc.addFont(ttf), (e) => e instanceof PdfError && e.code === -4);
+      doc.addText('still fine');
+      assert.equal(doc.render().subarray(0, 5).toString('latin1'), '%PDF-');
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('rejects lowering Fonts below the fonts already added, keeping the old value', () => {
+    const ttf = loadFixtureFont();
+    const doc = new PdfDocument();
+    try {
+      doc.addFont(ttf);
+      doc.addFont(ttf);
+      assert.throws(() => doc.setLimit(Limit.Fonts, 1), (e) => e instanceof PdfError && e.code === -3);
+      assert.equal(doc.getLimit(Limit.Fonts), 64);
+      doc.setLimit(Limit.Fonts, 2);
+      assert.equal(doc.getLimit(Limit.Fonts), 2);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.setLimit(Limit.Pages, 1), /disposed/);
+    assert.throws(() => doc.getLimit(Limit.Pages), /disposed/);
   });
 });
 

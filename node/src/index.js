@@ -9,6 +9,20 @@ export const Font = Object.freeze({
   CourierBold: 3,
 });
 
+/** Per-document limits for `PdfDocument.setLimit` / `getLimit`. Values match the C ABI limit ids. */
+export const Limit = Object.freeze({
+  /** Pages in the rendered document: 1 to 10000 (default 10000). */
+  Pages: 0,
+  /** Document-wide total of bytes of page content, image data and font files used: 1 to 268435456. */
+  ContentBytes: 1,
+  /** Table columns: 1 to 256. */
+  Columns: 2,
+  /** Custom fonts added with `addFont`: 0 to 64. */
+  Fonts: 3,
+  /** Bytes of one font file passed to `addFont`: 1 to 16777216. */
+  FontFileBytes: 4,
+});
+
 /** Raised when the native library reports an error. `code` is the negative PDFGEN_ERR_* value. */
 export class PdfError extends Error {
   constructor(code, message) {
@@ -42,6 +56,20 @@ function requireCells(cells) {
 function requireNonNegativeInt(value, name) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
     throw new RangeError(`${name} must be an integer from 0 to 4294967295`);
+  }
+  return value;
+}
+
+function requireInt32(value, name) {
+  if (!Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff) {
+    throw new RangeError(`${name} must be a 32-bit integer`);
+  }
+  return value;
+}
+
+function requireSize(value, name) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${name} must be a non-negative integer no greater than ${Number.MAX_SAFE_INTEGER}`);
   }
   return value;
 }
@@ -175,6 +203,39 @@ export class PdfDocument {
     const out = [0];
     check(n.pdfgen_doc_add_font(this.#h, fontBytes, typedArrayLength.call(fontBytes), out));
     return new CustomFont(fontToken, this, out[0]);
+  }
+
+  /**
+   * Sets a per-document limit; `limit` is a `Limit` value. Any value from the limit's floor up to its ceiling (the
+   * default) is accepted. A `limit` that is not an int32 integer, or a `value` that is not a non-negative safe
+   * integer, throws a `RangeError` before any native call. A value the library rejects (outside the limit's
+   * range, a negative or unknown `limit` id, or already-added fonts that do not fit: more than `Limit.Fonts`,
+   * a font file larger than `Limit.FontFileBytes`, or font files together above `Limit.ContentBytes`) throws a
+   * `PdfError` with code -3 and keeps the old value. Call it before `addFont`: the font limits and the
+   * content-bytes limit apply when a font is added; pages, columns and content bytes apply when the document is
+   * rendered, where exceeding one makes `render` fail with a `PdfError` (code -4).
+   * @param {number} limit
+   * @param {number} value
+   */
+  setLimit(limit, value) {
+    const h = this.#h;
+    requireInt32(limit, 'limit');
+    requireSize(value, 'value');
+    check(n.pdfgen_doc_set_limit(h, limit, value));
+    return this;
+  }
+
+  /**
+   * The current value of a per-document limit; `limit` is a `Limit` value.
+   * @param {number} limit
+   * @returns {number}
+   */
+  getLimit(limit) {
+    const h = this.#h;
+    requireInt32(limit, 'limit');
+    const out = [0];
+    check(n.pdfgen_doc_get_limit(h, limit, out));
+    return Number(out[0]);
   }
 
   addPageBreak() {

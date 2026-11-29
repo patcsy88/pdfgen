@@ -38,11 +38,12 @@ const MAX_COLUMNS: usize = 256;
 /// Smallest text or table font size `render` accepts. Without a lower bound a tiny size puts a whole input
 /// on one line, and the per-line work (and the page count a tall line needs) is no longer bounded by the input.
 const MIN_FONT_SIZE: f32 = 1.0;
-/// Most pages `render` lays out before failing with [`Error::TooLarge`].
+/// Ceiling and default of [`Limits::max_pages`]: most pages `render` lays out before failing with [`Error::TooLarge`].
 const MAX_PAGES: usize = 10_000;
-/// Most uncompressed page-content bytes `render` lays out before failing with [`Error::TooLarge`].
+/// Ceiling and default of [`Limits::max_content_bytes`]: most bytes of uncompressed page content, image data and
+/// font data `render` lays out before failing with [`Error::TooLarge`].
 const MAX_CONTENT_BYTES: usize = 256 << 20;
-/// Most fonts one document holds; `Document::add_font` fails with [`Error::BadFont`] beyond it.
+/// Ceiling and default of [`Limits::max_fonts`]: most fonts one document holds.
 const MAX_FONTS: usize = 64;
 /// Resource number of the first added font on a page (`/F5`); `/F1` to `/F4` are the built-in faces.
 const CUSTOM_FONT_FIRST: usize = 5;
@@ -50,6 +51,74 @@ const CUSTOM_FONT_FIRST: usize = 5;
 // output is the deflated page content plus the image data and the font files text used, all counted against
 // `MAX_CONTENT_BYTES` (deflate grows incompressible input by well under 1%), plus per-object overhead of a few MiB.
 const _: () = assert!(MAX_CONTENT_BYTES as u64 * 2 < 10_000_000_000);
+
+/// Resource limits of one [`Document`], set with [`Document::set_limits`]. A limit can be set to any value
+/// from its floor up to its ceiling, including one above its current value, but never above the ceiling:
+/// [`Limits::CEILING`] holds the highest value of each, which is also the default. The ceilings keep the
+/// file under the 10^10 bytes the xref table can address and bound the work `render` and `add_font` do.
+///
+/// `Limits` is `non_exhaustive`, so a later release can add a limit: build one from `Limits::default()` and
+/// assign the fields to change.
+///
+/// ```
+/// # use pdfgen_core::{Document, Limits};
+/// let mut limits = Limits::default();
+/// limits.max_pages = 100;
+/// limits.max_content_bytes = 8 << 20;
+/// let mut doc = Document::new();
+/// doc.set_limits(limits).unwrap();
+/// assert_eq!(doc.limits().max_pages, 100);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// Most pages `render` lays out (1 to 10 000); more fails with [`Error::TooLarge`].
+    pub max_pages: usize,
+    /// Most bytes of uncompressed page content, image data and the font files text used, counted together
+    /// (1 to 256 MiB); more fails `render` with [`Error::TooLarge`]. The embedded subsets of the fonts used are
+    /// held to the same cap on their own sum, not added to the first total. The font files a document holds
+    /// may not pass it either: `add_font` fails with [`Error::BadFont`].
+    pub max_content_bytes: usize,
+    /// Most columns of a table (1 to 256); more fails `render` with [`Error::BadDimension`].
+    pub max_columns: usize,
+    /// Most fonts `add_font` accepts (0 to 64); more fails with [`Error::BadFont`].
+    pub max_fonts: usize,
+    /// Largest font file `add_font` accepts (1 byte to 16 MiB); a larger one fails with [`Error::BadFont`].
+    pub max_font_file_bytes: usize,
+}
+
+impl Limits {
+    /// The highest value of every limit, and the default.
+    pub const CEILING: Limits = Limits {
+        max_pages: MAX_PAGES,
+        max_content_bytes: MAX_CONTENT_BYTES,
+        max_columns: MAX_COLUMNS,
+        max_fonts: MAX_FONTS,
+        max_font_file_bytes: MAX_FONT_BYTES,
+    };
+
+    /// Fails with [`Error::BadLimit`] unless every field is between its floor and its ceiling.
+    fn check(&self) -> Result<(), Error> {
+        let one = |name: &str, v: usize, min: usize, max: usize| {
+            if v < min || v > max {
+                Err(Error::BadLimit(format!("{name} must be between {min} and {max}, got {v}")))
+            } else {
+                Ok(())
+            }
+        };
+        one("max_pages", self.max_pages, 1, Limits::CEILING.max_pages)?;
+        one("max_content_bytes", self.max_content_bytes, 1, Limits::CEILING.max_content_bytes)?;
+        one("max_columns", self.max_columns, 1, Limits::CEILING.max_columns)?;
+        one("max_fonts", self.max_fonts, 0, Limits::CEILING.max_fonts)?;
+        one("max_font_file_bytes", self.max_font_file_bytes, 1, Limits::CEILING.max_font_file_bytes)
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits::CEILING
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -73,6 +142,9 @@ pub enum Error {
     /// `render` returns it too for a `FontId` this document does not hold and for a used font whose glyph
     /// data turns out to be malformed when subsetting.
     BadFont(String),
+    /// A value passed to `Document::set_limits` is below its floor or above its ceiling, or the fonts the
+    /// document already holds do not fit the new limits.
+    BadLimit(String),
 }
 
 impl fmt::Display for Error {
@@ -85,6 +157,7 @@ impl fmt::Display for Error {
             Error::BadDimension(m) => write!(f, "bad dimension: {m}"),
             Error::TooLarge(m) => write!(f, "document too large: {m}"),
             Error::BadFont(m) => write!(f, "bad font: {m}"),
+            Error::BadLimit(m) => write!(f, "bad limit: {m}"),
         }
     }
 }
@@ -361,6 +434,7 @@ static NEXT_FONT_UID: AtomicU64 = AtomicU64::new(1);
 pub struct Document {
     blocks: Vec<Block>,
     fonts: Vec<CustomFont>,
+    limits: Limits,
 }
 
 impl Document {
@@ -381,26 +455,82 @@ impl Document {
         }
     }
 
+    /// Checks that a font file of `len` bytes may be added: the document must hold fewer than `max_fonts`
+    /// fonts, `len` must not pass `max_font_file_bytes`, and the font files together must stay within
+    /// `max_content_bytes`. [`Document::add_font`] applies it first; a caller holding the bytes elsewhere can
+    /// call it before copying them. Fails with [`Error::BadFont`].
+    pub fn check_font_len(&self, len: usize) -> Result<(), Error> {
+        if self.fonts.len() >= self.limits.max_fonts {
+            return Err(Error::BadFont(format!("a document holds at most {} fonts", self.limits.max_fonts)));
+        }
+        if len > self.limits.max_font_file_bytes {
+            return Err(Error::BadFont(format!(
+                "font file is {} bytes, over the {} byte limit",
+                len, self.limits.max_font_file_bytes
+            )));
+        }
+        let held: usize = self.fonts.iter().map(|f| f.data.len()).sum();
+        if held.saturating_add(len) > self.limits.max_content_bytes {
+            return Err(Error::BadFont(format!("font files together exceed {} bytes", self.limits.max_content_bytes)));
+        }
+        Ok(())
+    }
+
     /// Adds a TrueType font (a single `glyf`-outline font; not CFF, a collection or a variable font) and
     /// returns a handle for [`Document::add_text`]. Only the glyphs the document uses are embedded, and a font
     /// that no text uses is not written. Characters the font has no glyph for are drawn as its glyph 0.
     ///
     /// Fails with [`Error::BadFont`] if the file is not a usable font, forbids embedding (`OS/2` fsType
-    /// "restricted licence"), is larger than 16 MiB, if the document already holds 64 fonts, or if all its
-    /// font files together would pass 256 MiB. The caller is responsible for the font's licence.
+    /// "restricted licence"), or breaks a limit of this document (see [`Document::check_font_len`] and
+    /// [`Limits`]): more than `max_font_file_bytes` for the file, `max_fonts` fonts, or `max_content_bytes` for
+    /// all font files together. The defaults are 16 MiB, 64 fonts and 256 MiB. The caller is responsible for
+    /// the font's licence.
     pub fn add_font(&mut self, ttf: Vec<u8>) -> Result<FontId, Error> {
-        if self.fonts.len() >= MAX_FONTS {
-            return Err(Error::BadFont(format!("a document holds at most {MAX_FONTS} fonts")));
-        }
-        let held: usize = self.fonts.iter().map(|f| f.data.len()).sum();
-        if held.saturating_add(ttf.len()) > MAX_CONTENT_BYTES {
-            return Err(Error::BadFont(format!("font files together exceed {MAX_CONTENT_BYTES} bytes")));
-        }
+        self.check_font_len(ttf.len())?;
         let info = truetype::parse(&ttf)?;
         let index = self.fonts.len() as u32;
         let uid = NEXT_FONT_UID.fetch_add(1, Ordering::Relaxed);
         self.fonts.push(CustomFont { uid, data: ttf, info });
         Ok(FontId { uid, index })
+    }
+
+    /// The limits `render` and `add_font` apply to this document; [`Limits::CEILING`] unless changed.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Sets the limits of this document. Call it before `add_font`: the font limits and the content-bytes
+    /// limit apply when a font is added; pages, columns and content bytes apply at `render`. A clone keeps the
+    /// limits.
+    ///
+    /// Fails with [`Error::BadLimit`], leaving the old limits, if a field is below its floor or above its
+    /// ceiling (see [`Limits`]), or if the fonts the document already holds are more than `max_fonts`, include
+    /// a file larger than `max_font_file_bytes`, or together pass `max_content_bytes`.
+    pub fn set_limits(&mut self, limits: Limits) -> Result<(), Error> {
+        limits.check()?;
+        if self.fonts.len() > limits.max_fonts {
+            return Err(Error::BadLimit(format!(
+                "the document holds {} fonts, more than max_fonts {}",
+                self.fonts.len(),
+                limits.max_fonts
+            )));
+        }
+        if let Some(f) = self.fonts.iter().find(|f| f.data.len() > limits.max_font_file_bytes) {
+            return Err(Error::BadLimit(format!(
+                "the document holds a {} byte font file, over max_font_file_bytes {}",
+                f.data.len(),
+                limits.max_font_file_bytes
+            )));
+        }
+        let held: usize = self.fonts.iter().map(|f| f.data.len()).sum();
+        if held > limits.max_content_bytes {
+            return Err(Error::BadLimit(format!(
+                "the document's font files are {held} bytes together, over max_content_bytes {}",
+                limits.max_content_bytes
+            )));
+        }
+        self.limits = limits;
+        Ok(())
     }
 
     pub fn add_table(&mut self, table: Table) -> &mut Self {
@@ -428,7 +558,7 @@ impl Document {
     /// Fails with [`Error::BadDimension`] before any layout if a text size is not in `[1, 618.33]` (one line
     /// as tall as the page's text area), a table font size is not in `[1, 1000]`, a column width is not
     /// finite and above 8 (twice the cell padding), the columns together reach beyond x = 32767, a table
-    /// has more than 256 columns, or an image width is not positive and finite. An image wider than the text
+    /// has more than `max_columns` columns (default 256), or an image width is not positive and finite. An image wider than the text
     /// area is scaled down.
     ///
     /// Fails with [`Error::RowTooTall`] if a table row, together with the table's header if it has one,
@@ -437,8 +567,10 @@ impl Document {
     /// Fails with [`Error::BadDimension`] during layout if an image would render with a side that
     /// underflows to zero.
     ///
-    /// Fails with [`Error::TooLarge`] if the layout needs more than 10 000 pages or more than 256 MiB of
-    /// uncompressed page content, image data and font files used; layout stops as soon as a limit is passed.
+    /// Fails with [`Error::TooLarge`] if the layout needs more pages than `max_pages` or more bytes of
+    /// uncompressed page content, image data and font files used than `max_content_bytes` (see [`Limits`];
+    /// the defaults are 10 000 pages and 256 MiB). Layout stops as soon as a limit is passed, and the page
+    /// content never holds more than `max_content_bytes`.
     ///
     /// Fails with [`Error::BadFont`] if a text block uses a [`FontId`] from another document, or if a used
     /// font's glyph data is malformed in a way only subsetting can see.
@@ -450,7 +582,7 @@ impl Document {
                     self.font_index(*font)?;
                     check_dim("text size", *size, MIN_FONT_SIZE, MAX_TEXT_SIZE)?
                 }
-                Block::Table(t) => check_table_dims(t)?,
+                Block::Table(t) => check_table_dims(t, self.limits.max_columns)?,
                 Block::Image { width, .. } => check_dim("image width", *width, 0.0, f32::MAX)?,
                 Block::PageBreak => {}
             }
@@ -460,7 +592,7 @@ impl Document {
             .iter()
             .map(|f| Ok(FontRt { data: &f.data, info: &f.info, glyphs: truetype::Glyphs::new(&f.data)?, referenced: false, gids: BTreeSet::new(), unicode: BTreeMap::new() }))
             .collect::<Result<Vec<_>, Error>>()?;
-        let mut lay = Layout::new(fonts);
+        let mut lay = Layout::new(fonts, self.limits);
         for b in &self.blocks {
             match b {
                 Block::Text { text, font, size } => lay.text(text, Face::Std(*font), *size)?,
@@ -485,10 +617,10 @@ fn check_dim(what: &str, v: f32, min: f32, max: f32) -> Result<(), Error> {
     }
 }
 
-fn check_table_dims(t: &Table) -> Result<(), Error> {
-    if t.column_widths.len() > MAX_COLUMNS {
+fn check_table_dims(t: &Table, max_columns: usize) -> Result<(), Error> {
+    if t.column_widths.len() > max_columns {
         return Err(Error::BadDimension(format!(
-            "table has {} columns, more than {MAX_COLUMNS}",
+            "table has {} columns, more than {max_columns}",
             t.column_widths.len()
         )));
     }
@@ -560,15 +692,16 @@ struct Layout<'a> {
     done_bytes: usize,
     y: f32,
     images: Vec<&'a Image>,
-    /// Bytes of image data handed to `finish`; counted against `MAX_CONTENT_BYTES` with the page content.
+    /// Bytes of image data handed to `finish`; counted against `limits.max_content_bytes` with the page content.
     image_bytes: usize,
     fonts: Vec<FontRt<'a>>,
-    /// Bytes of the font files text has used; counted against `MAX_CONTENT_BYTES` with the page content.
+    /// Bytes of the font files text has used; counted against `limits.max_content_bytes` with the page content.
     font_bytes: usize,
+    limits: Limits,
 }
 
 impl<'a> Layout<'a> {
-    fn new(fonts: Vec<FontRt<'a>>) -> Self {
+    fn new(fonts: Vec<FontRt<'a>>, limits: Limits) -> Self {
         Layout {
             pages: vec![PageBuf { content: Vec::new(), images: Vec::new() }],
             done_bytes: 0,
@@ -577,6 +710,7 @@ impl<'a> Layout<'a> {
             image_bytes: 0,
             fonts,
             font_bytes: 0,
+            limits,
         }
     }
 
@@ -585,8 +719,8 @@ impl<'a> Layout<'a> {
     }
 
     fn new_page(&mut self) -> Result<(), Error> {
-        if self.pages.len() >= MAX_PAGES {
-            return Err(Error::TooLarge(format!("more than {MAX_PAGES} pages")));
+        if self.pages.len() >= self.limits.max_pages {
+            return Err(Error::TooLarge(format!("more than {} pages", self.limits.max_pages)));
         }
         self.done_bytes += self.cur().content.len();
         self.pages.push(PageBuf { content: Vec::new(), images: Vec::new() });
@@ -594,12 +728,36 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
-    /// Fails once the page content, image data and font files used so far pass `MAX_CONTENT_BYTES`.
+    /// Bytes counted against `limits.max_content_bytes` so far: page content, image data and font files used.
+    fn content_total(&self) -> usize {
+        self.done_bytes + self.pages.last().map_or(0, |p| p.content.len()) + self.image_bytes + self.font_bytes
+    }
+
+    fn too_large(&self) -> Error {
+        Error::TooLarge(format!("page content, image data and fonts exceed {} bytes", self.limits.max_content_bytes))
+    }
+
+    /// Fails once the page content, image data and font files used so far pass `limits.max_content_bytes`.
     fn check_size(&self) -> Result<(), Error> {
-        let total = self.done_bytes + self.pages.last().map_or(0, |p| p.content.len()) + self.image_bytes + self.font_bytes;
-        if total > MAX_CONTENT_BYTES {
-            return Err(Error::TooLarge(format!("page content, image data and fonts exceed {MAX_CONTENT_BYTES} bytes")));
+        if self.content_total() > self.limits.max_content_bytes {
+            return Err(self.too_large());
         }
+        Ok(())
+    }
+
+    /// Fails with `TooLarge` if `n` more bytes on the current page would take the total past the cap.
+    fn room(&self, n: usize) -> Result<(), Error> {
+        if self.content_total().saturating_add(n) > self.limits.max_content_bytes {
+            return Err(self.too_large());
+        }
+        Ok(())
+    }
+
+    /// Appends `bytes` to the current page, failing first with `TooLarge` if that would take the total past the
+    /// cap, so a page buffer never holds more than the cap allows.
+    fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.room(bytes.len())?;
+        self.cur().content.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -607,11 +765,23 @@ impl<'a> Layout<'a> {
         self.pages.last_mut().unwrap()
     }
 
-    fn put_text(&mut self, x: f32, y: f32, font: Font, size: f32, s: &str) {
+    fn put_text(&mut self, x: f32, y: f32, font: Font, size: f32, s: &str) -> Result<(), Error> {
+        const TAIL: &[u8] = b") Tj ET\n";
+        let head = format!("BT /F{} {} Tf {:.2} {:.2} Td (", font.index() + 1, size, x, y);
+        // Exact output length, so the cap is checked before a byte is written.
+        let body: usize = s
+            .chars()
+            .map(|ch| match winansi_code(ch) {
+                b'(' | b')' | b'\\' => 2,
+                0x80..=0xFF => 4,
+                _ => 1,
+            })
+            .sum();
+        let total = head.len() + body + TAIL.len();
+        self.room(total)?;
         let c = &mut self.cur().content;
-        c.extend_from_slice(
-            format!("BT /F{} {} Tf {:.2} {:.2} Td (", font.index() + 1, size, x, y).as_bytes(),
-        );
+        c.reserve(total);
+        c.extend_from_slice(head.as_bytes());
         for ch in s.chars() {
             let b = winansi_code(ch);
             match b {
@@ -623,14 +793,21 @@ impl<'a> Layout<'a> {
                 _ => c.push(b),
             }
         }
-        c.extend_from_slice(b") Tj ET\n");
+        c.extend_from_slice(TAIL);
+        Ok(())
     }
 
     /// Writes `s` in added font `i` as two-byte glyph ids (Identity-H) and records the glyphs it uses.
-    fn put_custom(&mut self, x: f32, y: f32, i: usize, size: f32, s: &str) {
+    fn put_custom(&mut self, x: f32, y: f32, i: usize, size: f32, s: &str) -> Result<(), Error> {
+        const TAIL: &[u8] = b"> Tj ET\n";
+        let head = format!("BT /F{} {} Tf {:.2} {:.2} Td <", CUSTOM_FONT_FIRST + i, size, x, y);
+        // Every character is four hex digits, so the output length is known before anything is written.
+        let total = head.len() + 4 * s.chars().count() + TAIL.len();
+        self.room(total)?;
+        let c = &mut self.pages.last_mut().unwrap().content;
+        c.reserve(total);
+        c.extend_from_slice(head.as_bytes());
         let f = &mut self.fonts[i];
-        let mut hex = String::with_capacity(s.len() * 4 + 2);
-        hex.push('<');
         for ch in s.chars() {
             let (gid, _) = f.glyphs.glyph(ch);
             f.gids.insert(gid);
@@ -638,12 +815,11 @@ impl<'a> Layout<'a> {
                 f.unicode.entry(gid).or_insert(ch);
             }
             for shift in [12u32, 8, 4, 0] {
-                hex.push(char::from(b"0123456789ABCDEF"[usize::from((gid >> shift) & 0xF)]));
+                c.push(b"0123456789ABCDEF"[usize::from((gid >> shift) & 0xF)]);
             }
         }
-        hex.push('>');
-        let c = &mut self.cur().content;
-        c.extend_from_slice(format!("BT /F{} {} Tf {:.2} {:.2} Td {} Tj ET\n", CUSTOM_FONT_FIRST + i, size, x, y, hex).as_bytes());
+        c.extend_from_slice(TAIL);
+        Ok(())
     }
 
     /// Marks added font `i` as used, so it is written to the file and its size counted.
@@ -660,7 +836,7 @@ impl<'a> Layout<'a> {
         // More lines than the remaining pages can hold make `new_page` fail with `TooLarge`, so wrapping
         // further would only allocate lines that are never placed.
         let per_page = ((PAGE_H - 2.0 * MARGIN) / lh) as usize + 1;
-        let max_lines = (MAX_PAGES - self.pages.len() + 1) * per_page + 1;
+        let max_lines = (self.limits.max_pages - self.pages.len() + 1) * per_page + 1;
         let max_w = PAGE_W - 2.0 * MARGIN;
         let lines = match face {
             Face::Std(font) => wrap(text, size, max_w, max_lines, |c| font.char_width(c)),
@@ -680,8 +856,8 @@ impl<'a> Layout<'a> {
             self.y -= lh;
             let y = self.y + size * 0.2;
             match face {
-                Face::Std(font) => self.put_text(MARGIN, y, font, size, &line),
-                Face::Custom(i) => self.put_custom(MARGIN, y, i, size, &line),
+                Face::Std(font) => self.put_text(MARGIN, y, font, size, &line)?,
+                Face::Custom(i) => self.put_custom(MARGIN, y, i, size, &line)?,
             }
             self.check_size()?;
         }
@@ -742,17 +918,17 @@ impl<'a> Layout<'a> {
         let mut x = MARGIN;
         for (i, lines) in cells.iter().enumerate() {
             let w = widths[i];
-            let c = &mut self.cur().content;
+            let mut op = String::new();
             if shade {
-                c.extend_from_slice(format!("0.9 g {:.2} {:.2} {:.2} {:.2} re f 0 g\n", x, top - h, w, h).as_bytes());
+                op.push_str(&format!("0.9 g {:.2} {:.2} {:.2} {:.2} re f 0 g\n", x, top - h, w, h));
             }
-            c.extend_from_slice(format!("0.5 w {:.2} {:.2} {:.2} {:.2} re S\n", x, top - h, w, h).as_bytes());
+            op.push_str(&format!("0.5 w {:.2} {:.2} {:.2} {:.2} re S\n", x, top - h, w, h));
+            self.append(op.as_bytes())?;
             for (n, line) in lines.iter().enumerate() {
                 let y = top - CELL_PAD - (n as f32 + 1.0) * lh + size * 0.2 + (lh - size) / 2.0;
-                self.put_text(x + CELL_PAD, y, font, size, line);
+                self.put_text(x + CELL_PAD, y, font, size, line)?;
                 // Checked per line: a cell holds up to hundreds of lines of ~0.5 MB each, and the cap must stop
-                // the writing before the whole cell is in memory. Every cell has at least one line, so this also
-                // covers the cell's border and shading.
+                // the writing before the whole cell is in memory.
                 self.check_size()?;
             }
             x += w;
@@ -784,13 +960,11 @@ impl<'a> Layout<'a> {
         };
         let idx = self.images.len() - 1;
         let y = self.y - h;
-        let page = self.cur();
-        page.images.push(idx);
+        self.cur().images.push(idx);
         // Two decimals, except for a side under 0.01 pt: `{:.2}` would print 0.00, a singular matrix.
         let side = |v: f32| if v >= 0.01 { format!("{v:.2}") } else { format!("{v}") };
-        page.content.extend_from_slice(
-            format!("q {} 0 0 {} {:.2} {:.2} cm /Im{} Do Q\n", side(w), side(h), MARGIN, y, idx + 1).as_bytes(),
-        );
+        let op = format!("q {} 0 0 {} {:.2} {:.2} cm /Im{} Do Q\n", side(w), side(h), MARGIN, y, idx + 1);
+        self.append(op.as_bytes())?;
         self.y = y - 8.0;
         self.check_size()
     }
@@ -858,8 +1032,8 @@ impl<'a> Layout<'a> {
             let (type0, cid_font, desc, file, to_uni) = (first_font + 5 * n, first_font + 5 * n + 1, first_font + 5 * n + 2, first_font + 5 * n + 3, first_font + 5 * n + 4);
             let subset = truetype::subset(f.data, &f.gids)?;
             subset_bytes = subset_bytes.saturating_add(subset.len());
-            if subset_bytes > MAX_CONTENT_BYTES {
-                return Err(Error::TooLarge(format!("embedded font data exceeds {MAX_CONTENT_BYTES} bytes")));
+            if subset_bytes > self.limits.max_content_bytes {
+                return Err(Error::TooLarge(format!("embedded font data exceeds {} bytes", self.limits.max_content_bytes)));
             }
             let name = format!("{}+{}", truetype::subset_tag(f.data, &f.gids), f.info.ps_name);
             let mut gids = f.gids.clone();
@@ -1018,4 +1192,83 @@ impl Writer {
 
 fn fnv1a64(seed: u64, data: &[u8]) -> u64 {
     data.iter().fold(seed, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capped(cap: usize) -> Layout<'static> {
+        let mut limits = Limits::default();
+        limits.max_content_bytes = cap;
+        Layout::new(Vec::new(), limits)
+    }
+
+    /// A line is checked before it is written: a failed write leaves the page buffer untouched, so the buffer
+    /// never holds more than the cap, however long the line is.
+    #[test]
+    fn a_failed_write_leaves_the_page_buffer_within_the_cap() {
+        let cap = 4096;
+        let huge = "x".repeat(1 << 20);
+        let mut lay = capped(cap);
+        assert!(matches!(lay.put_text(MARGIN, 100.0, Font::Helvetica, 12.0, &huge), Err(Error::TooLarge(_))));
+        assert_eq!(lay.cur().content.len(), 0);
+        assert!(lay.cur().content.capacity() < cap, "no room was reserved for the rejected line");
+
+        let mut lay = capped(cap);
+        lay.put_text(MARGIN, 100.0, Font::Helvetica, 12.0, "short").unwrap();
+        let before = lay.cur().content.len();
+        assert!(matches!(lay.put_text(MARGIN, 100.0, Font::Helvetica, 12.0, &huge), Err(Error::TooLarge(_))));
+        assert_eq!(lay.cur().content.len(), before);
+        assert!(lay.content_total() <= cap);
+    }
+
+    /// The write that exactly fills the cap succeeds; one byte less room fails without writing. The text has
+    /// a backslash, parentheses, a Latin-1 character (four bytes as an octal escape) and a character outside
+    /// WinAnsi (written as `?`), so a miscount of any escape fails.
+    #[test]
+    fn a_write_that_exactly_fills_the_cap_fits() {
+        const TEXT: &str = "a (b) \u{e9} \\ \u{2603}";
+        let expected = format!("BT /F{} 10 Tf {:.2} 100.00 Td (a \\(b\\) \\351 \\\\ ?) Tj ET\n", Font::Courier.index() + 1, MARGIN);
+        let n = expected.len();
+        let mut lay = capped(n);
+        lay.put_text(MARGIN, 100.0, Font::Courier, 10.0, TEXT).unwrap();
+        assert_eq!(lay.cur().content, expected.as_bytes());
+        let mut lay = capped(n - 1);
+        assert!(matches!(lay.put_text(MARGIN, 100.0, Font::Courier, 10.0, TEXT), Err(Error::TooLarge(_))));
+        assert_eq!(lay.cur().content.len(), 0);
+    }
+
+    /// A custom-font write is `prefix + 4 bytes per character + 8`. The text has multi-byte characters, so
+    /// counting bytes instead of characters, or two bytes per character, would miss the cap.
+    #[test]
+    fn a_custom_write_that_exactly_fills_the_cap_fits() {
+        const TEXT: &str = "h\u{e9}llo w\u{f6}rld \u{2603}\u{2603}";
+        let mut doc = Document::new();
+        doc.add_font(include_bytes!("../../ffi/tests/fixtures/pdfgen-test.ttf").to_vec()).unwrap();
+        let layout = |cap: usize| {
+            let fonts = doc
+                .fonts
+                .iter()
+                .map(|f| FontRt { data: &f.data, info: &f.info, glyphs: truetype::Glyphs::new(&f.data).unwrap(), referenced: false, gids: BTreeSet::new(), unicode: BTreeMap::new() })
+                .collect();
+            let mut limits = Limits::default();
+            limits.max_content_bytes = cap;
+            Layout::new(fonts, limits)
+        };
+        let prefix = format!("BT /F{} 10 Tf {:.2} 100.00 Td <", CUSTOM_FONT_FIRST, MARGIN);
+        let chars = TEXT.chars().count();
+        assert!(TEXT.len() > chars && chars > 8);
+        let n = prefix.len() + 4 * chars + "> Tj ET\n".len();
+
+        let mut lay = layout(n);
+        lay.put_custom(MARGIN, 100.0, 0, 10.0, TEXT).unwrap();
+        let written = lay.cur().content.clone();
+        assert_eq!(written.len(), n);
+        assert!(written.starts_with(prefix.as_bytes()) && written.ends_with(b"> Tj ET\n"));
+
+        let mut lay = layout(n - 1);
+        assert!(matches!(lay.put_custom(MARGIN, 100.0, 0, 10.0, TEXT), Err(Error::TooLarge(_))));
+        assert_eq!(lay.cur().content.len(), 0);
+    }
 }

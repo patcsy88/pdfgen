@@ -1,6 +1,6 @@
 # Design note: configurable limits
 
-Status: draft for review. Not implemented. Written against v0.3.0 (`core/src/lib.rs`, `core/src/truetype.rs`, `ffi/src/lib.rs`).
+Status: implemented (unreleased; written against v0.3.0: `core/src/lib.rs`, `core/src/truetype.rs`, `ffi/src/lib.rs`).
 Roadmap item: P0, "Memory and resource limits" (see `ROADMAP.md`).
 
 ## Problem
@@ -10,17 +10,17 @@ pdfgen refuses input that would make it do unbounded work, but every bound is a 
 | Limit | Value | Enforced in | When |
 |---|---|---|---|
 | Pages | 10 000 (`MAX_PAGES`) | `Layout::new_page` | `render` |
-| Content bytes | 256 MiB (`MAX_CONTENT_BYTES`) | `Layout::check_size`, `finish` | `render` |
+| Content bytes | 256 MiB (`MAX_CONTENT_BYTES`) | `Layout::check_size`, `finish`; the font files held together in `Document::add_font` | `render`, `add_font` |
 | Table columns | 256 (`MAX_COLUMNS`) | `check_table_dims` | start of `render` |
 | Fonts per document | 64 (`MAX_FONTS`) | `Document::add_font` | `add_font` |
-| Font file size | 16 MiB (`MAX_FONT_BYTES`) | `truetype::parse` (and the FFI, before its copy) | `add_font` |
+| Font file size | 16 MiB (`MAX_FONT_BYTES`) | `truetype::parse` (and the FFI, before its copy of the bytes) | `add_font` |
 | JPEG pixels | 100 Mpx (`MAX_JPEG_PIXELS`) | `parse_jpeg` | `Image::jpeg`, before any document exists |
 
 "Content bytes" means uncompressed page content, image data, the font files text used, and the embedded subsets (`render`, decision 7 and 22 in `docs/design/decisions.md`).
 
 A service that renders documents from untrusted input cannot set a budget below these numbers. 256 MiB of content can mean several times that in memory during `render` (the page buffers, the deflate output, and the file being assembled), so a host with 64 requests in flight needs a smaller cap per request. Today the only way to get one is to validate input before calling pdfgen.
 
-The roadmap also lists a known flaw in the same area: the content cap can be overshot by about one line.
+v0.3.0 also had a flaw in the same area, which the README and roadmap noted: the content cap could be overshot by about one line. This work fixes it (section 5).
 
 ## Goals
 
@@ -32,7 +32,7 @@ The roadmap also lists a known flaw in the same area: the content cap can be ove
 
 ## Non-goals
 
-- Raising a limit above today's value (see "Ceilings" for why).
+- Raising a limit above its ceiling (see "Ceilings" for why).
 - Geometry rules: text and table font sizes, column widths, the 32767 coordinate bound, page size and margins. These keep the PDF's coordinates valid; they are not resource budgets.
 - Time or CPU limits, a limit on the size of the output file after deflate, a limit on process memory.
 - A JPEG pixel limit (see open question 5).
@@ -54,9 +54,9 @@ Five, the ones enforced inside a `Document`:
 
 The floors are the smallest value that is not self-contradictory: a document always has one page, so 0 pages could never render; 0 fonts is allowed because it means "no added fonts".
 
-### 2. Ceilings: lower only
+### 2. Ceilings: fixed
 
-A caller may lower a limit, never raise it. The defaults are the ceilings.
+A caller may set any value from a limit's floor up to its ceiling, including one above the current value. Nothing can exceed the ceiling. The defaults are the ceilings.
 
 Reason: `core/src/lib.rs` asserts `MAX_CONTENT_BYTES * 2 < 10^10`, because the xref table writes every offset in 10 digits, so a file must stay under 10^10 bytes. The 2x is the margin for deflate overhead and per-object bytes. Raising the content cap would break that bound. The page cap has the same shape: 10 000 pages is also what `wrap` uses to bound its line allocation. Keeping the ceilings fixed keeps every existing safety argument true.
 
@@ -95,15 +95,15 @@ impl Document {
 
 - `max_pages`, `max_content_bytes`: `Layout` holds a copy. `new_page` and `check_size` read it instead of the constants. `Layout::text` already bounds wrapping by `MAX_PAGES`; it uses `max_pages`, so a low page cap also stops `wrap` allocating early.
 - `max_columns`: `check_table_dims` takes the limit.
-- `max_fonts`, `max_font_file_bytes`: `add_font` reads them. `max_content_bytes` also replaces `MAX_CONTENT_BYTES` in the "font files together" check. `set_limits` re-checks the fonts the document already holds (count, and each file's size) and fails if they exceed the new values.
-- Limits are checked where they were checked before: font limits at `add_font`, the others at `render`. A caller should call `set_limits` before adding fonts.
+- `max_fonts`, `max_font_file_bytes`: `Document::add_font` reads them, through `Document::check_font_len(len)`, which it runs first. That function is public so that the C ABI can run it before it copies the caller's bytes: it fails with `Error::BadFont` if the document already holds `max_fonts` fonts, if `len` is over `max_font_file_bytes`, or if the font files held plus `len` pass `max_content_bytes`. So `max_content_bytes` also applies when a font is added, not only at `render`. `set_limits` re-checks the fonts the document already holds (count, each file's size and their total) and fails if they exceed the new values.
+- Limits are checked where they were checked before: the font limits and the font-files part of `max_content_bytes` at `add_font`, the others at `render`. A caller should call `set_limits` before adding fonts.
 - `truetype::subset` and `Glyphs::new` re-validate with the ceiling, not the document's limit; the font was already accepted.
 
 ### 5. Tightening the content cap
 
-`check_size` runs after a line or an image is written, so the buffer can pass the cap by one write. A text line can be large: the zero-advance clamp (decision 25) allows up to about 495 000 glyphs per line at size 1, or about 2 MB of hex. With a cap of 1 MiB that overshoot would be bigger than the cap.
+`check_size` ran after a line or an image was written, so the buffer could pass the cap by one write. A text line can be large: the zero-advance clamp (decision 25) allows up to about 495 000 glyphs per line at size 1, or about 2 MB of hex. With a cap of 1 MiB that overshoot would be bigger than the cap.
 
-Change: check before writing. `put_text` and `put_custom` know the bytes they are about to append; they (or their caller) call a `check_size_with(extra)` first, so the total never passes the cap for text. An image is counted into `image_bytes` before it is placed, and that is already checked, so it keeps its place. The deflated output is not part of the budget, as today.
+Change: check before writing. `put_text` and `put_custom` compute the exact bytes they are about to append (`put_custom`: prefix + 4 per character + suffix), call `Layout::room` first and then write straight into the page buffer, so the total never passes the cap for text and no scratch buffer is needed. An image is counted into `image_bytes` before it is placed, and that is already checked, so it keeps its place. The deflated output is not part of the budget, as today.
 
 This also removes the "overshot by about one line" caveat from the README and roadmap.
 
@@ -166,14 +166,14 @@ S1 and S2 land together (`AGENTS.md`: public core API changes need every wrapper
 ## Risks
 
 - **Surprise failures.** A caller that sets a low cap gets `TooLarge` or `BadLimit` from calls that worked before. The default is unchanged, so only callers who opt in see it.
-- **Order dependence.** Font limits apply at `add_font`, the others at `render`. The note, the header and the wrapper docs must say to set limits first; `set_limits` re-checks existing fonts so the failure is not silent.
+- **Order dependence.** The font limits and the font-files part of the content cap apply at `add_font`, the others at `render`. The note, the header and the wrapper docs must say to set limits first; `set_limits` re-checks existing fonts so the failure is not silent.
 - **A new `Error` variant** breaks exhaustive `match` on `Error`, as `BadFont` did in 0.3.0.
 - **`size_t` width.** On a 32-bit build every ceiling still fits; the wrapper checks reject anything larger.
 
 ## Open questions
 
 1. New `Error::BadLimit`, or reuse `BadDimension`? A new variant is accurate and breaks exhaustive matches once more; reusing it labels a limit mistake as a geometry mistake.
-2. Is "lower only" right? Raising needs a new bound that keeps the 10^10-byte xref argument true.
+2. Is a fixed ceiling right? Raising it needs a new bound that keeps the 10^10-byte xref argument true.
 3. Two functions with a limit id (proposed), or one function taking a struct?
 4. A value out of range through the C ABI: `PDFGEN_ERR_ARG` (the header defines it as "an argument is out of range") or `PDFGEN_ERR_CORE` (every other core rejection)?
 5. Include a JPEG pixel limit? `Image::jpeg` runs before a document exists, so it would need its own entry point such as `Image::jpeg_with_max_pixels`.
