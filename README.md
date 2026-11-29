@@ -39,11 +39,12 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
   Python (3.10 and 3.13), Java and Go (1.24 and stable) on pushes to `main` and on pull requests.
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.3.0`.
+  `go get github.com/patcsy88/pdfgen/go@v0.4.0`.
 
 ### Release history
 
-The latest release is [v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) (2026-11-29). Earlier ones are
+The latest release is [v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) (2026-11-29). Earlier ones are
+[v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) (2026-11-29),
 [v0.2.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.2) (2026-11-28),
 [v0.2.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.1) (2026-11-28),
 [v0.2.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.0) (2026-11-28) and
@@ -52,7 +53,11 @@ because some input that v0.1.1 rendered is now rejected: see the limits in the f
 limits. v0.2.2 changed only the version and the README (a Threading section). v0.3.0 adds embedded TrueType fonts;
 it is a minor release because the public Rust API gained `Block::FontText` and `Error::BadFont` (a `match` on
 `Error` or `Block` that lists every variant must add an arm), and in Java a literal `null` as the font
-argument of `addText` is now ambiguous. `git log v0.3.0..HEAD` lists anything pushed to `main` since.
+argument of `addText` is now ambiguous. v0.4.0 adds per-document resource limits (see [Limits](#limits)); it is
+a minor release because the public Rust API gained `Limits`, `Document::set_limits` and `Error::BadLimit` (a
+`match` on `Error` that lists every variant must add an arm). At the default limits behavior is unchanged,
+except that a rendered page's content never passes the content cap, where v0.3.0 could pass it by one line.
+`git log v0.4.0..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
 |---|---|---|---|---|
@@ -266,8 +271,8 @@ err = doc.AddTextWithFont("Привет 中", font, 12)
 
 ### Limits
 
-Unreleased: v0.3.0 has these limits fixed at the values below. On `main` each document has its own limits,
-and a caller can set each one to any value from its floor up to its ceiling. The default of every limit is its
+Since v0.4.0 each document has its own limits (v0.3.0 had them fixed at the values below), and a caller sets
+each one to any value from its floor up to its ceiling. The default of every limit is its
 ceiling, so a document that sets none behaves as before. Nothing can be set above a ceiling: the ceilings keep
 the file under the 10^10 bytes the xref table can address and bound the work `render` and `add_font` do.
 

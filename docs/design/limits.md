@@ -1,6 +1,6 @@
 # Design note: configurable limits
 
-Status: implemented (unreleased; written against v0.3.0: `core/src/lib.rs`, `core/src/truetype.rs`, `ffi/src/lib.rs`).
+Status: implemented in v0.4.0 (written against v0.3.0: `core/src/lib.rs`, `core/src/truetype.rs`, `ffi/src/lib.rs`).
 Roadmap item: P0, "Memory and resource limits" (see `ROADMAP.md`).
 
 ## Problem
