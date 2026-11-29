@@ -1,11 +1,11 @@
 # Roadmap
 
-Status is as of commit `e6bbc77` (embedded fonts), which is on `main` but not in a release: the latest release is v0.2.2. It comes from the README and the public API in `core/src/lib.rs`. Order is by priority and dependency, not by date.
+Status is as of v0.3.0 (embedded fonts). It comes from the README and the public API in `core/src/lib.rs`. Order is by priority and dependency, not by date.
 
 | Priority | Capability | Strategic value | Status | Main gap |
 |---|---|---|---|---|
 | P0 | Text, tables, images and pagination | Core document generation | Done | Wrapped text and tables with a repeating header row. RGB, gray and JPEG images. Page break and 10000-page cap. Page size and margins are fixed (A4, 50 pt). Only JPEG is accepted as a compressed image format. |
-| P0 | Fonts, Unicode and font embedding | Essential for production | Implemented, not yet released | `add_font` takes a TrueType font and embeds a subset with a `ToUnicode` map, in the Rust core, the C ABI and all five wrappers (design: `docs/design/fonts.md`, decisions: `docs/design/decisions.md`). Open: no text shaping (kerning, ligatures, bidirectional text, complex scripts), no CFF/OpenType, no custom fonts in tables, and the vendored Arlington models do not cover CID fonts. |
+| P0 | Fonts, Unicode and font embedding | Essential for production | Done in v0.3.0 | `add_font` takes a TrueType font and embeds a subset with a `ToUnicode` map, in the Rust core, the C ABI and all five wrappers (design: `docs/design/fonts.md`, decisions: `docs/design/decisions.md`). Open: no text shaping (kerning, ligatures, bidirectional text, complex scripts), no CFF/OpenType, no custom fonts in tables, and the vendored Arlington models do not cover CID fonts. |
 | P0 | Thread-safe concurrent document generation | Scalability | Met by design | The library is thread-safe, but a `Document` or `Table` is one-per-thread (see the README Threading section). Remaining work is proof, such as a concurrent stress test per wrapper, not new features. |
 | P0 | Memory and resource limits | Operational reliability | Partial | Hard-coded limits: 256 MiB of page content, image data and font data together, 10000 pages, 256 columns, JPEG up to 100 Mpx, 16 MiB per font file, 64 fonts per document. Missing: caller-configurable limits. The content cap can still be overshot by about one line. |
 | P1 | Headers, footers and page numbering | Business documents | Not started | No API. "Page N of M" needs a pass that knows the total page count. |
@@ -19,7 +19,7 @@ Status is as of commit `e6bbc77` (embedded fonts), which is on `main` but not in
 
 ## Suggested order
 
-1. **Configurable limits.** What is left of the P0 gaps: fonts, Unicode and embedding are done in `main` (unreleased).
+1. **Configurable limits.** What is left of the P0 gaps: fonts, Unicode and embedding shipped in v0.3.0.
 2. **Metadata, headers/footers and page numbers, then hyperlinks and bookmarks.** Metadata is small and unblocks PDF/A. Links must exist before annotations.
 3. **SVG.** Needs vector drawing primitives first.
 4. **PDF/A, then PDF/UA, then annotations and forms.**

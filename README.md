@@ -39,26 +39,32 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
   Python (3.10 and 3.13), Java and Go (1.24 and stable) on pushes to `main` and on pull requests.
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.2.1`.
+  `go get github.com/patcsy88/pdfgen/go@v0.3.0`.
 
 ### Release history
 
-The latest release is [v0.2.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.1) (2026-11-28). Earlier ones are
+The latest release is [v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) (2026-11-29). Earlier ones are
+[v0.2.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.2) (2026-11-28),
+[v0.2.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.1) (2026-11-28),
 [v0.2.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.0) (2026-11-28) and
 [v0.1.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.1.1) (2026-11-27). v0.2.0 was a minor release
 because some input that v0.1.1 rendered is now rejected: see the limits in the first row. v0.2.1 adds no new
-limits. `git log v0.2.1..HEAD` lists anything pushed to `main` since.
+limits. v0.2.2 changed only the version and the README (a Threading section). v0.3.0 adds embedded TrueType fonts;
+it is a minor release because the public Rust API gained `Block::FontText` and `Error::BadFont` (a `match` on
+`Error` or `Block` that lists every variant must add an arm), and in Java a literal `null` as the font
+argument of `addText` is now ambiguous. `git log v0.3.0..HEAD` lists anything pushed to `main` since.
 
-| Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 |
-|---|---|---|---|
-| Input limits | Text size at most 618.33 pt; column width above 8 pt; NaN, infinite and non-positive sizes and widths rejected; a table row taller than a page together with its header (`RowTooTall`); non-8-bit JPEG | Text and table font size at least 1; at most 256 columns; at most 10000 pages; at most 256 MiB of page content plus image data; JPEG at most 100 Mpx | |
-| JPEG | 8-bit baseline or progressive gray/RGB, embedded unchanged | Frame header length checked, an SOS marker required; second or unsupported frame headers and short segments rejected | |
-| Layout | | | A table header moves to the next page with its first row, so it is no longer drawn alone at the bottom of a page and repeated above that row |
-| Memory | | Wrapping stops at what a page can hold, so a huge cell no longer allocates every line first; image bytes count toward the cap; a tiny image keeps a valid matrix | The content cap is checked after every line of a table cell, so one huge cell can pass it by about a line instead of a whole cell |
-| Native library lookup | | Python and Node use the `target/release` default only in a source checkout; `PDFGEN_LIB` is made absolute in Python, Node and Java; .NET loads from the assembly directory only | Python and Node use the default only for the real `<repo>/python/pdfgen` and `<repo>/node/src` layouts; a vendored copy anywhere else needs `PDFGEN_LIB` |
-| Handles and I/O | Go and Java no longer free a handle during a native call | Native handles guarded against copy and close races; Python `save()` keeps an existing file when the render fails; hostile `bytes`, `Uint8Array` or `Array` subclasses can no longer desync a length; .NET throws `ArgumentNullException` for a null row | |
-| Dependency policy | | `cargo deny check` (licenses, advisories, bans, sources) in CI | |
-| CI | | | Node tests on 24 and 26; checkouts do not persist the token; `tools/gen_fontdata.py --check` runs |
+| Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
+|---|---|---|---|---|
+| Input limits | Text size at most 618.33 pt; column width above 8 pt; NaN, infinite and non-positive sizes and widths rejected; a table row taller than a page together with its header (`RowTooTall`); non-8-bit JPEG | Text and table font size at least 1; at most 256 columns; at most 10000 pages; at most 256 MiB of page content plus image data; JPEG at most 100 Mpx | | A font file at most 16 MiB; at most 64 fonts and 256 MiB of font files per document; used font files and the embedded subsets count toward the 256 MiB cap |
+| JPEG | 8-bit baseline or progressive gray/RGB, embedded unchanged | Frame header length checked, an SOS marker required; second or unsupported frame headers and short segments rejected | | |
+| Layout | | | A table header moves to the next page with its first row, so it is no longer drawn alone at the bottom of a page and repeated above that row | Text in an added font wraps by that font's advances; tables still use Helvetica |
+| Fonts | The four built-in faces, WinAnsi, not embedded | | | `add_font` embeds a TrueType subset with a `ToUnicode` map: `pdfgen_doc_add_font` in the C ABI and a `CustomFont` handle in each wrapper; fonts whose `OS/2` `fsType` forbids embedding, subsetting or outlines are rejected |
+| Memory | | Wrapping stops at what a page can hold, so a huge cell no longer allocates every line first; image bytes count toward the cap; a tiny image keeps a valid matrix | The content cap is checked after every line of a table cell, so one huge cell can pass it by about a line instead of a whole cell | |
+| Native library lookup | | Python and Node use the `target/release` default only in a source checkout; `PDFGEN_LIB` is made absolute in Python, Node and Java; .NET loads from the assembly directory only | Python and Node use the default only for the real `<repo>/python/pdfgen` and `<repo>/node/src` layouts; a vendored copy anywhere else needs `PDFGEN_LIB` | |
+| Handles and I/O | Go and Java no longer free a handle during a native call | Native handles guarded against copy and close races; Python `save()` keeps an existing file when the render fails; hostile `bytes`, `Uint8Array` or `Array` subclasses can no longer desync a length; .NET throws `ArgumentNullException` for a null row | | A font code from `pdfgen_doc_add_font` is unique in the process, so another document rejects it with `PDFGEN_ERR_ARG` |
+| Dependency policy | | `cargo deny check` (licenses, advisories, bans, sources) in CI | | No new dependency: the TrueType parser is written in this repository, because `ttf-parser` fails `cargo deny` (RUSTSEC-2026-0192, unmaintained) |
+| CI | | | Node tests on 24 and 26; checkouts do not persist the token; `tools/gen_fontdata.py --check` runs | |
 
 ## Prerequisites
 
