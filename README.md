@@ -39,11 +39,12 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
   Python (3.10 and 3.13), Java and Go (1.24 and stable) on pushes to `main` and on pull requests.
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.5.0`.
+  `go get github.com/patcsy88/pdfgen/go@v0.6.0`.
 
 ### Release history
 
-The latest release is [v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) (2026-11-29). Earlier ones are
+The latest release is [v0.6.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.6.0) (2026-11-30). Earlier ones are
+[v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) (2026-11-29),
 [v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) (2026-11-29),
 [v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) (2026-11-29),
 [v0.2.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.2) (2026-11-28),
@@ -61,7 +62,11 @@ except that a rendered page's content never passes the content cap, where v0.3.0
 v0.5.0 adds document metadata (see [Metadata](#metadata)); it is a minor release because the public Rust API gained
 `Metadata`, `Timestamp`, `Document::set_metadata` and `Error::BadMetadata` (a `match` on `Error` that lists every
 variant must add an arm). A document that sets no metadata renders byte for byte as in v0.4.0.
-`git log v0.5.0..HEAD` lists anything pushed to `main` since.
+v0.6.0 adds headers, footers and page numbers (see [Headers, footers and page numbers](#headers-footers-and-page-numbers));
+it is a minor release because the public Rust API gained `Band`, `HeaderFooter`, `Document::set_header_footer` and
+`Error::BadHeaderFooter` (a `match` on `Error` that lists every variant must add an arm). A document that sets no
+header or footer text renders byte for byte as in v0.5.0.
+`git log v0.6.0..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
 |---|---|---|---|---|
@@ -388,7 +393,7 @@ doc.set_metadata(meta)?;
 
 ### Headers, footers and page numbers
 
-Up to three one-line texts (left, centre, right) in a header band and three in a footer band, drawn inside the
+Since v0.6.0 a page can carry up to three one-line texts (left, centre, right) in a header band and three in a footer band, drawn inside the
 50 pt margin: the header baseline is 30 pt below the top edge, the footer baseline 30 pt above the bottom edge. The
 body text area does not change, and a document that sets no text renders as before. A text is at most 1024 bytes
 of UTF-8 with no control character except TAB (drawn as a space), and may hold `{page}` (the page number),

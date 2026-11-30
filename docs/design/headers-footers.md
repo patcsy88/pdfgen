@@ -1,6 +1,6 @@
 # Design note: headers, footers and page numbers
 
-Status: implemented in the Rust core, the C ABI and all five wrappers, not yet released. The open questions are answered by the proposals in "Decisions", adopted under the owner's instruction "continue with all the roadmap items"; the owner can overrule any of them. Written against v0.5.0 (`core/src/lib.rs`, `ffi/src/lib.rs`).
+Status: implemented in v0.6.0 (written against v0.5.0: `core/src/lib.rs`, `ffi/src/lib.rs`). The open questions are answered by the proposals in "Decisions", adopted under the owner's instruction "continue with all the roadmap items"; the owner can overrule any of them.
 Roadmap item: P1, "Headers, footers and page numbering" (see `ROADMAP.md`).
 
 ## Problem
