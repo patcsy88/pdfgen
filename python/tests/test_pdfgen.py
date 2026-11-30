@@ -20,7 +20,18 @@ from pathlib import Path
 from unittest import mock
 
 import pdfgen
-from pdfgen import CustomFont, Font, Limit, MetadataField, PdfDocument, PdfError, PdfTable, native_version
+from pdfgen import (
+    Band,
+    CustomFont,
+    Font,
+    Limit,
+    MetadataField,
+    PageSlot,
+    PdfDocument,
+    PdfError,
+    PdfTable,
+    native_version,
+)
 from pdfgen import _native
 
 OUT = Path(__file__).resolve().parents[1] / "test-output"
@@ -750,6 +761,146 @@ class MetadataTests(unittest.TestCase):
             lambda: doc.set_metadata(MetadataField.TITLE, "x"),
             lambda: doc.set_created(datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)),
             lambda: doc.set_modified(None),
+        ):
+            with self.assertRaisesRegex(ValueError, "closed"):
+                call()
+
+
+class HeaderFooterTests(unittest.TestCase):
+    @staticmethod
+    def three_pages(doc: PdfDocument, name: str) -> str:
+        doc.add_text("first").add_page_break().add_text("second").add_page_break().add_text("third")
+        return qdf(checked(name, doc.render()))
+
+    def test_ids_match_the_c_abi(self):
+        self.assertEqual([int(s) for s in PageSlot], list(range(6)))
+        self.assertEqual([int(b) for b in Band], [0, 1])
+        self.assertEqual(PageSlot.FOOTER_RIGHT, 5)
+        self.assertIs(pdfgen.PageSlot, PageSlot)
+        self.assertIs(pdfgen.Band, Band)
+        self.assertIn("PageSlot", pdfgen.__all__)
+        self.assertIn("Band", pdfgen.__all__)
+
+    def test_placeholders_style_and_numbering_are_rendered(self):
+        with PdfDocument() as doc:
+            self.assertIs(doc.set_page_text(PageSlot.HEADER_LEFT, "Report"), doc)
+            doc.set_page_text(PageSlot.FOOTER_CENTER, "Page {page} of {pages} {{x}}")
+            doc.set_page_text(int(PageSlot.FOOTER_RIGHT), "R")
+            self.assertIs(doc.set_page_band_style(Band.FOOTER, Font.COURIER_BOLD, 11), doc)
+            self.assertIs(doc.set_page_numbering(5, True), doc)
+            text = self.three_pages(doc, "header_footer.pdf")
+        # Page 1 is skipped but its number counts: the second page shows 6 of 7.
+        self.assertNotIn("(Page 5 of 7", text)
+        self.assertIn("/F4 11 Tf 248.00 30.00 Td (Page 6 of 7 {x}) Tj", text)
+        self.assertIn("(Page 7 of 7 {x}) Tj", text)
+        self.assertEqual(text.count("(Report) Tj"), 2)
+        self.assertEqual(text.count("(R) Tj"), 2)
+        self.assertIn("/F1 9 Tf 50.00 812.00 Td (Report) Tj", text)
+
+    def test_defaults_number_from_one_and_decorate_every_page(self):
+        with PdfDocument() as doc:
+            doc.set_page_text(PageSlot.FOOTER_LEFT, "{page}/{pages}")
+            doc.set_page_numbering(1, False)
+            text = self.three_pages(doc, "header_footer_defaults.pdf")
+        for page in ("1/3", "2/3", "3/3"):
+            self.assertIn(f"({page}) Tj", text)
+
+    def test_clearing_a_slot_with_none_and_empty(self):
+        with PdfDocument() as doc:
+            doc.set_page_text(PageSlot.HEADER_LEFT, "gone")
+            doc.set_page_text(PageSlot.HEADER_RIGHT, "also gone")
+            doc.set_page_text(PageSlot.HEADER_LEFT, None)
+            doc.set_page_text(PageSlot.HEADER_RIGHT, "")
+            text = self.three_pages(doc, "header_footer_cleared.pdf")
+        self.assertNotIn("gone", text)
+
+    def test_a_custom_font_can_style_a_band(self):
+        with PdfDocument() as doc:
+            font = doc.add_font(font_bytes())
+            doc.set_page_text(PageSlot.HEADER_CENTER, "AB")
+            self.assertIs(doc.set_page_band_style(Band.HEADER, font, 10), doc)
+            text = self.three_pages(doc, "header_footer_custom_font.pdf")
+        self.assertIn("/Type0", text)
+
+    def test_a_font_of_another_document_is_rejected_before_the_native_call(self):
+        with PdfDocument() as owner, PdfDocument() as other:
+            font = owner.add_font(font_bytes())
+            with self.assertRaisesRegex(ValueError, "different document"):
+                other.set_page_band_style(Band.HEADER, font, 10)
+
+    def test_rejected_values_raise_with_the_abi_error_code(self):
+        with PdfDocument() as doc:
+            doc.set_page_text(PageSlot.HEADER_LEFT, "Keep")
+            doc.set_page_band_style(Band.HEADER, Font.COURIER, 12)
+            doc.set_page_numbering(3, False)
+            calls = (
+                ("slot", lambda: doc.set_page_text(99, "x")),
+                ("negative slot", lambda: doc.set_page_text(-1, "x")),
+                ("bad placeholder", lambda: doc.set_page_text(PageSlot.HEADER_LEFT, "{bad}")),
+                ("stray brace", lambda: doc.set_page_text(PageSlot.HEADER_LEFT, "a }")),
+                ("control", lambda: doc.set_page_text(PageSlot.HEADER_LEFT, "a\x01b")),
+                ("too long", lambda: doc.set_page_text(PageSlot.HEADER_LEFT, "a" * 1025)),
+                ("band", lambda: doc.set_page_band_style(7, Font.HELVETICA, 9)),
+                ("font", lambda: doc.set_page_band_style(Band.HEADER, 99, 9)),
+                ("size 0", lambda: doc.set_page_band_style(Band.HEADER, Font.HELVETICA, 0)),
+                ("size 20.5", lambda: doc.set_page_band_style(Band.HEADER, Font.HELVETICA, 20.5)),
+                ("size NaN", lambda: doc.set_page_band_style(Band.HEADER, Font.HELVETICA, float("nan"))),
+                ("first page number", lambda: doc.set_page_numbering(1_000_001, True)),
+            )
+            for name, call in calls:
+                with self.subTest(name), self.assertRaises(PdfError) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, -3)
+                self.assertTrue(str(cm.exception))
+            doc.set_page_text(PageSlot.HEADER_LEFT, "{page}")
+            doc.set_page_text(PageSlot.HEADER_LEFT, "a" * 1024)
+            doc.set_page_text(PageSlot.HEADER_LEFT, "Keep {page}")
+            doc.set_page_band_style(Band.HEADER, Font.HELVETICA, 20)
+            doc.set_page_band_style(Band.HEADER, Font.COURIER, 12)
+            doc.set_page_numbering(1_000_000, False)
+            doc.set_page_numbering(3, False)
+            doc.add_text("body")
+            text = qdf(checked("header_footer_rejected.pdf", doc.render()))
+        # The values from before the rejected calls are the ones drawn.
+        self.assertIn("/F3 12 Tf 50.00 812.00 Td (Keep 3) Tj", text)
+
+    def test_overlapping_slots_fail_render_with_the_core_error_code(self):
+        with PdfDocument() as doc:
+            doc.set_page_text(PageSlot.HEADER_LEFT, "L" * 60)
+            doc.set_page_text(PageSlot.HEADER_CENTER, "C" * 60)
+            doc.add_text("body")
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+
+    def test_argument_checks(self):
+        with PdfDocument() as doc:
+            with self.assertRaises(TypeError):
+                doc.set_page_text(PageSlot.HEADER_LEFT, 5)
+            with self.assertRaises(ValueError):
+                doc.set_page_text(PageSlot.HEADER_LEFT, "a\0b")
+            with self.assertRaises(ValueError):
+                doc.set_page_text(2**31, "x")
+            with self.assertRaises(ValueError):
+                doc.set_page_text(True, "x")
+            with self.assertRaises(ValueError):
+                doc.set_page_band_style(True, Font.HELVETICA, 9)
+            with self.assertRaises(ValueError):
+                doc.set_page_band_style(Band.HEADER, 2**31, 9)
+            with self.assertRaises(ValueError):
+                doc.set_page_numbering(-1, False)
+            with self.assertRaises(ValueError):
+                doc.set_page_numbering(2**32, False)
+            with self.assertRaises(ValueError):
+                doc.set_page_numbering(True, False)
+
+    def test_closed_document_raises(self):
+        doc = PdfDocument()
+        doc.close()
+        for call in (
+            lambda: doc.set_page_text(PageSlot.HEADER_LEFT, "x"),
+            lambda: doc.set_page_band_style(Band.HEADER, Font.HELVETICA, 9),
+            lambda: doc.set_page_numbering(1, False),
         ):
             with self.assertRaisesRegex(ValueError, "closed"):
                 call()

@@ -150,6 +150,11 @@ pub enum Error {
     /// LF and CR or with U+FFFE or U+FFFF, a language that is not a BCP 47 shape, or an impossible [`Timestamp`]
     /// or date string.
     BadMetadata(String),
+    /// A value passed to `Document::set_header_footer` is not valid: a slot that is empty (use `None`), over
+    /// `MAX_HEADER_FOOTER_SLOT_BYTES` (1024) bytes, with a control character (C0, DEL or C1) other than TAB, or
+    /// with a `{` or `}` that is not `{page}`, `{pages}`, `{{` or `}}`; a size outside 1 to 20; a first page
+    /// number above `MAX_FIRST_PAGE_NUMBER` (1 000 000); or an added font this document does not hold.
+    BadHeaderFooter(String),
 }
 
 impl fmt::Display for Error {
@@ -164,6 +169,7 @@ impl fmt::Display for Error {
             Error::BadFont(m) => write!(f, "bad font: {m}"),
             Error::BadLimit(m) => write!(f, "bad limit: {m}"),
             Error::BadMetadata(m) => write!(f, "bad metadata: {m}"),
+            Error::BadHeaderFooter(m) => write!(f, "bad header/footer: {m}"),
         }
     }
 }
@@ -726,6 +732,191 @@ impl From<FontId> for FontRef {
     }
 }
 
+/// Most UTF-8 bytes of one slot of a [`Band`].
+pub const MAX_HEADER_FOOTER_SLOT_BYTES: usize = 1024;
+/// Highest `first_page_number` of a [`HeaderFooter`].
+pub const MAX_FIRST_PAGE_NUMBER: u32 = 1_000_000;
+/// Smallest and largest font size of a [`Band`].
+const BAND_SIZE_RANGE: std::ops::RangeInclusive<f32> = 1.0..=20.0;
+/// Distance of a header baseline from the top edge and of a footer baseline from the bottom edge.
+const BAND_OFFSET: f32 = 30.0;
+
+/// One band of a [`HeaderFooter`]: up to three one-line texts in one font and size.
+///
+/// A slot may hold the placeholders `{page}` (the page number: `first_page_number` plus the zero-based page
+/// index), `{pages}` (the number of the last page: `first_page_number` plus the page count minus 1), `{{` and
+/// `}}` (a literal `{` and `}`). Any other `{` or `}` is rejected by [`Document::set_header_footer`]. A slot is
+/// not empty (use `None`), at most [`MAX_HEADER_FOOTER_SLOT_BYTES`] bytes of UTF-8, and holds no control
+/// character (C0, DEL, C1) except TAB, which is drawn as a space. `size` is 1 to 20 points.
+///
+/// `Band` is `non_exhaustive`: build one from `Band::default()` (no text, Helvetica, 9 pt) and assign fields.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Band {
+    /// Text at the left margin (x = 50).
+    pub left: Option<String>,
+    /// Text centred on the page (x = 297.5).
+    pub center: Option<String>,
+    /// Text ending at the right margin (x = 545).
+    pub right: Option<String>,
+    /// The font of all three slots: a built-in face or a font added to the same document.
+    pub font: FontRef,
+    /// The font size in points, 1 to 20.
+    pub size: f32,
+}
+
+impl Default for Band {
+    fn default() -> Band {
+        Band { left: None, center: None, right: None, font: FontRef::Standard(Font::Helvetica), size: 9.0 }
+    }
+}
+
+impl Band {
+    fn slots(&self) -> [&Option<String>; 3] {
+        [&self.left, &self.center, &self.right]
+    }
+
+    fn has_text(&self) -> bool {
+        self.slots().iter().any(|s| s.is_some())
+    }
+}
+
+/// Headers, footers and page numbering of one [`Document`], set with [`Document::set_header_footer`].
+///
+/// The header baseline is 30 pt below the top edge and the footer baseline 30 pt above the bottom edge, inside
+/// the margin, so the body never moves. A document whose bands have no text renders exactly as without this
+/// feature. `render` fails with [`Error::BadDimension`] if the slots of a band overlap on any page or one slot
+/// is wider than the text width (495 pt).
+///
+/// `HeaderFooter` is `non_exhaustive`: build one from `HeaderFooter::default()` and assign the fields.
+///
+/// ```
+/// # use pdfgen_core::{Document, HeaderFooter};
+/// let mut hf = HeaderFooter::default();
+/// hf.header.left = Some("Quarterly report".into());
+/// hf.footer.center = Some("Page {page} of {pages}".into());
+/// let mut doc = Document::new();
+/// doc.set_header_footer(hf).unwrap();
+/// assert!(doc.render().unwrap().starts_with(b"%PDF-"));
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct HeaderFooter {
+    /// The band at the top of every page.
+    pub header: Band,
+    /// The band at the bottom of every page.
+    pub footer: Band,
+    /// The number `{page}` shows on the first page, at most [`MAX_FIRST_PAGE_NUMBER`]. Default 1.
+    pub first_page_number: u32,
+    /// Leave the first page without header and footer (its number still counts).
+    pub skip_first_page: bool,
+}
+
+impl Default for HeaderFooter {
+    fn default() -> HeaderFooter {
+        HeaderFooter { header: Band::default(), footer: Band::default(), first_page_number: 1, skip_first_page: false }
+    }
+}
+
+/// A parsed slot text.
+enum Part {
+    Lit(String),
+    Page,
+    Pages,
+}
+
+/// Splits a slot into literals and placeholders. TAB becomes a space. Fails with a message on a stray brace.
+fn parse_template(s: &str) -> Result<Vec<Part>, String> {
+    let mut parts = Vec::new();
+    let mut lit = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\t' => lit.push(' '),
+            '{' if it.peek() == Some(&'{') => {
+                it.next();
+                lit.push('{');
+            }
+            '}' if it.peek() == Some(&'}') => {
+                it.next();
+                lit.push('}');
+            }
+            '{' => {
+                let mut name = String::new();
+                loop {
+                    match it.next() {
+                        Some('}') => break,
+                        Some(n) if n != '{' => name.push(n),
+                        _ => return Err(format!("{s:?} has a '{{' that is not {{page}}, {{pages}} or {{{{")),
+                    }
+                }
+                let part = match name.as_str() {
+                    "page" => Part::Page,
+                    "pages" => Part::Pages,
+                    _ => return Err(format!("{s:?} has the unknown placeholder {{{name}}}")),
+                };
+                if !lit.is_empty() {
+                    parts.push(Part::Lit(std::mem::take(&mut lit)));
+                }
+                parts.push(part);
+            }
+            '}' => return Err(format!("{s:?} has a '}}' that is not {{{{ or }}}}")),
+            c => lit.push(c),
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(Part::Lit(lit));
+    }
+    Ok(parts)
+}
+
+fn expand_template(parts: &[Part], page: u64, pages: u64) -> String {
+    let mut s = String::new();
+    for p in parts {
+        match p {
+            Part::Lit(l) => s.push_str(l),
+            Part::Page => s.push_str(&page.to_string()),
+            Part::Pages => s.push_str(&pages.to_string()),
+        }
+    }
+    s
+}
+
+impl HeaderFooter {
+    fn check(&self, doc: &Document) -> Result<(), Error> {
+        let bad = |m: String| Err(Error::BadHeaderFooter(m));
+        if self.first_page_number > MAX_FIRST_PAGE_NUMBER {
+            return bad(format!("first_page_number {} is more than {MAX_FIRST_PAGE_NUMBER}", self.first_page_number));
+        }
+        for (name, band) in [("header", &self.header), ("footer", &self.footer)] {
+            if !BAND_SIZE_RANGE.contains(&band.size) {
+                return bad(format!("{name} size must be between 1 and 20, got {}", band.size));
+            }
+            if let FontRef::Custom(id) = band.font {
+                if doc.font_index(id).is_err() {
+                    return bad(format!("{name} font does not belong to this document"));
+                }
+            }
+            for (slot, text) in ["left", "center", "right"].into_iter().zip(band.slots()) {
+                let Some(s) = text else { continue };
+                if s.is_empty() {
+                    return bad(format!("{name} {slot} text is empty (use None)"));
+                }
+                if s.len() > MAX_HEADER_FOOTER_SLOT_BYTES {
+                    return bad(format!("{name} {slot} text is {} bytes, more than {MAX_HEADER_FOOTER_SLOT_BYTES}", s.len()));
+                }
+                if let Some(c) = s.chars().find(|&c| c.is_control() && c != '\t') {
+                    return bad(format!("{name} {slot} text holds the character U+{:04X}", c as u32));
+                }
+                if let Err(m) = parse_template(s) {
+                    return bad(format!("{name} {slot} text {m}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A validated TrueType font file kept for embedding.
 #[derive(Clone)]
 struct CustomFont {
@@ -750,6 +941,7 @@ pub struct Document {
     fonts: Vec<CustomFont>,
     limits: Limits,
     metadata: Metadata,
+    header_footer: HeaderFooter,
 }
 
 impl Document {
@@ -863,6 +1055,23 @@ impl Document {
         Ok(())
     }
 
+    /// The headers and footers `render` draws; no text unless changed with [`Document::set_header_footer`].
+    pub fn header_footer(&self) -> &HeaderFooter {
+        &self.header_footer
+    }
+
+    /// Replaces the headers, footers and page numbering of this document. Everything is checked first (see
+    /// [`HeaderFooter`]), including that an added font belongs to this document.
+    ///
+    /// Fails with [`Error::BadHeaderFooter`], leaving the old value, if anything is invalid. Setting
+    /// `HeaderFooter::default()` removes them. `render` can still fail with [`Error::BadDimension`] if slots
+    /// overlap or are too wide, or with [`Error::TooLarge`].
+    pub fn set_header_footer(&mut self, hf: HeaderFooter) -> Result<(), Error> {
+        hf.check(self)?;
+        self.header_footer = hf;
+        Ok(())
+    }
+
     pub fn add_table(&mut self, table: Table) -> &mut Self {
         self.add(Block::Table(table))
     }
@@ -932,6 +1141,16 @@ impl Document {
                 Block::Image { image, width } => lay.image(image, *width)?,
                 Block::PageBreak => lay.new_page()?,
             }
+        }
+        let hf = &self.header_footer;
+        if hf.header.has_text() || hf.footer.has_text() {
+            let face = |b: &Band| -> Result<Face, Error> {
+                Ok(match b.font {
+                    FontRef::Standard(f) => Face::Std(f),
+                    FontRef::Custom(id) => Face::Custom(self.font_index(id)?),
+                })
+            };
+            lay.decorate(hf, [face(&hf.header)?, face(&hf.footer)?])?;
         }
         lay.finish()
     }
@@ -1099,7 +1318,12 @@ impl<'a> Layout<'a> {
         self.pages.last_mut().unwrap()
     }
 
-    fn put_text(&mut self, x: f32, y: f32, font: Font, size: f32, s: &str) -> Result<(), Error> {
+    fn last(&self) -> usize {
+        self.pages.len() - 1
+    }
+
+    /// Writes `s` in built-in `font` to page `page`.
+    fn put_text(&mut self, page: usize, x: f32, y: f32, font: Font, size: f32, s: &str) -> Result<(), Error> {
         const TAIL: &[u8] = b") Tj ET\n";
         let head = format!("BT /F{} {} Tf {:.2} {:.2} Td (", font.index() + 1, size, x, y);
         // Exact output length, so the cap is checked before a byte is written.
@@ -1113,7 +1337,10 @@ impl<'a> Layout<'a> {
             .sum();
         let total = head.len() + body + TAIL.len();
         self.room(total)?;
-        let c = &mut self.cur().content;
+        if page + 1 < self.pages.len() {
+            self.done_bytes += total;
+        }
+        let c = &mut self.pages[page].content;
         c.reserve(total);
         c.extend_from_slice(head.as_bytes());
         for ch in s.chars() {
@@ -1132,13 +1359,16 @@ impl<'a> Layout<'a> {
     }
 
     /// Writes `s` in added font `i` as two-byte glyph ids (Identity-H) and records the glyphs it uses.
-    fn put_custom(&mut self, x: f32, y: f32, i: usize, size: f32, s: &str) -> Result<(), Error> {
+    fn put_custom(&mut self, page: usize, x: f32, y: f32, i: usize, size: f32, s: &str) -> Result<(), Error> {
         const TAIL: &[u8] = b"> Tj ET\n";
         let head = format!("BT /F{} {} Tf {:.2} {:.2} Td <", CUSTOM_FONT_FIRST + i, size, x, y);
         // Every character is four hex digits, so the output length is known before anything is written.
         let total = head.len() + 4 * s.chars().count() + TAIL.len();
         self.room(total)?;
-        let c = &mut self.pages.last_mut().unwrap().content;
+        if page + 1 < self.pages.len() {
+            self.done_bytes += total;
+        }
+        let c = &mut self.pages[page].content;
         c.reserve(total);
         c.extend_from_slice(head.as_bytes());
         let f = &mut self.fonts[i];
@@ -1190,8 +1420,8 @@ impl<'a> Layout<'a> {
             self.y -= lh;
             let y = self.y + size * 0.2;
             match face {
-                Face::Std(font) => self.put_text(MARGIN, y, font, size, &line)?,
-                Face::Custom(i) => self.put_custom(MARGIN, y, i, size, &line)?,
+                Face::Std(font) => self.put_text(self.last(), MARGIN, y, font, size, &line)?,
+                Face::Custom(i) => self.put_custom(self.last(), MARGIN, y, i, size, &line)?,
             }
             self.check_size()?;
         }
@@ -1260,7 +1490,7 @@ impl<'a> Layout<'a> {
             self.append(op.as_bytes())?;
             for (n, line) in lines.iter().enumerate() {
                 let y = top - CELL_PAD - (n as f32 + 1.0) * lh + size * 0.2 + (lh - size) / 2.0;
-                self.put_text(x + CELL_PAD, y, font, size, line)?;
+                self.put_text(self.last(), x + CELL_PAD, y, font, size, line)?;
                 // Checked per line: a cell holds up to hundreds of lines of ~0.5 MB each, and the cap must stop
                 // the writing before the whole cell is in memory.
                 self.check_size()?;
@@ -1301,6 +1531,68 @@ impl<'a> Layout<'a> {
         self.append(op.as_bytes())?;
         self.y = y - 8.0;
         self.check_size()
+    }
+
+    /// Draws the headers and footers on every page (the only place that does), after the last block. `faces`
+    /// are the header and footer fonts. Appends go through `room`, so the content cap holds.
+    fn decorate(&mut self, hf: &HeaderFooter, faces: [Face; 2]) -> Result<(), Error> {
+        let pages = self.pages.len();
+        let last_no = u64::from(hf.first_page_number) + pages as u64 - 1;
+        let text_w = PAGE_W - 2.0 * MARGIN;
+        let bands = [("header", &hf.header, faces[0], PAGE_H - BAND_OFFSET), ("footer", &hf.footer, faces[1], BAND_OFFSET)];
+        let parsed = bands.map(|(_, b, _, _)| {
+            b.slots().map(|s| s.as_deref().map(|t| parse_template(t).expect("slot text is checked by set_header_footer")))
+        });
+        // A font is marked used only if some page is drawn: with one page and `skip_first_page` nothing is.
+        if (hf.skip_first_page as usize) < pages {
+            for (_, b, face, _) in &bands {
+                if let (true, Face::Custom(i)) = (b.has_text(), face) {
+                    self.use_font(*i);
+                }
+            }
+        }
+        self.check_size()?;
+        for page in hf.skip_first_page as usize..pages {
+            let no = u64::from(hf.first_page_number) + page as u64;
+            for ((name, band, face, y), slots) in bands.iter().zip(&parsed) {
+                // (x, width, text) of each present slot, left to right.
+                let mut placed: Vec<(f32, f32, String)> = Vec::with_capacity(3);
+                for (k, parts) in slots.iter().enumerate() {
+                    let Some(parts) = parts else { continue };
+                    let s = expand_template(parts, no, last_no);
+                    let w = match *face {
+                        Face::Std(f) => f.text_width(&s, band.size),
+                        Face::Custom(i) => {
+                            let g = &mut self.fonts[i].glyphs;
+                            s.chars().map(|c| u64::from(g.glyph(c).1.max(1))).sum::<u64>() as f32 * band.size / 1000.0
+                        }
+                    };
+                    if w > text_w {
+                        return Err(Error::BadDimension(format!(
+                            "{name} text on page {} is {w} pt wide, more than the {text_w} pt text width",
+                            page + 1
+                        )));
+                    }
+                    let x = match k {
+                        0 => MARGIN,
+                        1 => PAGE_W / 2.0 - w / 2.0,
+                        _ => PAGE_W - MARGIN - w,
+                    };
+                    placed.push((x, w, s));
+                }
+                if placed.windows(2).any(|p| p[1].0 < p[0].0 + p[0].1) {
+                    return Err(Error::BadDimension(format!("{name} texts overlap on page {}", page + 1)));
+                }
+                for (x, _, s) in &placed {
+                    match *face {
+                        Face::Std(f) => self.put_text(page, *x, *y, f, band.size, s)?,
+                        Face::Custom(i) => self.put_custom(page, *x, *y, i, band.size, s)?,
+                    }
+                    self.check_size()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn finish(self) -> Result<Vec<u8>, Error> {
@@ -1584,14 +1876,14 @@ mod tests {
         let cap = 4096;
         let huge = "x".repeat(1 << 20);
         let mut lay = capped(cap);
-        assert!(matches!(lay.put_text(MARGIN, 100.0, Font::Helvetica, 12.0, &huge), Err(Error::TooLarge(_))));
+        assert!(matches!(lay.put_text(0, MARGIN, 100.0, Font::Helvetica, 12.0, &huge), Err(Error::TooLarge(_))));
         assert_eq!(lay.cur().content.len(), 0);
         assert!(lay.cur().content.capacity() < cap, "no room was reserved for the rejected line");
 
         let mut lay = capped(cap);
-        lay.put_text(MARGIN, 100.0, Font::Helvetica, 12.0, "short").unwrap();
+        lay.put_text(0, MARGIN, 100.0, Font::Helvetica, 12.0, "short").unwrap();
         let before = lay.cur().content.len();
-        assert!(matches!(lay.put_text(MARGIN, 100.0, Font::Helvetica, 12.0, &huge), Err(Error::TooLarge(_))));
+        assert!(matches!(lay.put_text(0, MARGIN, 100.0, Font::Helvetica, 12.0, &huge), Err(Error::TooLarge(_))));
         assert_eq!(lay.cur().content.len(), before);
         assert!(lay.content_total() <= cap);
     }
@@ -1605,10 +1897,10 @@ mod tests {
         let expected = format!("BT /F{} 10 Tf {:.2} 100.00 Td (a \\(b\\) \\351 \\\\ ?) Tj ET\n", Font::Courier.index() + 1, MARGIN);
         let n = expected.len();
         let mut lay = capped(n);
-        lay.put_text(MARGIN, 100.0, Font::Courier, 10.0, TEXT).unwrap();
+        lay.put_text(0, MARGIN, 100.0, Font::Courier, 10.0, TEXT).unwrap();
         assert_eq!(lay.cur().content, expected.as_bytes());
         let mut lay = capped(n - 1);
-        assert!(matches!(lay.put_text(MARGIN, 100.0, Font::Courier, 10.0, TEXT), Err(Error::TooLarge(_))));
+        assert!(matches!(lay.put_text(0, MARGIN, 100.0, Font::Courier, 10.0, TEXT), Err(Error::TooLarge(_))));
         assert_eq!(lay.cur().content.len(), 0);
     }
 
@@ -1635,13 +1927,13 @@ mod tests {
         let n = prefix.len() + 4 * chars + "> Tj ET\n".len();
 
         let mut lay = layout(n);
-        lay.put_custom(MARGIN, 100.0, 0, 10.0, TEXT).unwrap();
+        lay.put_custom(0, MARGIN, 100.0, 0, 10.0, TEXT).unwrap();
         let written = lay.cur().content.clone();
         assert_eq!(written.len(), n);
         assert!(written.starts_with(prefix.as_bytes()) && written.ends_with(b"> Tj ET\n"));
 
         let mut lay = layout(n - 1);
-        assert!(matches!(lay.put_custom(MARGIN, 100.0, 0, 10.0, TEXT), Err(Error::TooLarge(_))));
+        assert!(matches!(lay.put_custom(0, MARGIN, 100.0, 0, 10.0, TEXT), Err(Error::TooLarge(_))));
         assert_eq!(lay.cur().content.len(), 0);
     }
 }

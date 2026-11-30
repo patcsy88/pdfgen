@@ -25,6 +25,9 @@ int32_t pdfgen_doc_add_text(PdfgenDoc* doc, char* text, int32_t font, float size
 int32_t pdfgen_doc_add_font(PdfgenDoc* doc, uint8_t* data, size_t len, int32_t* out_font);
 int32_t pdfgen_doc_set_limit(PdfgenDoc* doc, int32_t limit, size_t value);
 int32_t pdfgen_doc_set_metadata(PdfgenDoc* doc, int32_t field, char* value);
+int32_t pdfgen_doc_set_page_text(PdfgenDoc* doc, int32_t slot, char* text);
+int32_t pdfgen_doc_set_page_band_style(PdfgenDoc* doc, int32_t band, int32_t font, float size);
+int32_t pdfgen_doc_set_page_numbering(PdfgenDoc* doc, uint32_t first_page_number, int32_t skip_first_page);
 int32_t pdfgen_doc_get_limit(PdfgenDoc* doc, int32_t limit, size_t* out_value);
 int32_t pdfgen_doc_add_page_break(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_image_raw(PdfgenDoc* doc, uint32_t width, uint32_t height, uint32_t channels,
@@ -107,6 +110,37 @@ const (
 	// MetadataModified is the modification date, in the same form as MetadataCreated.
 	// Document.SetModified takes a time.Time instead.
 	MetadataModified
+)
+
+// PageSlot selects one header or footer text for Document.SetPageText. The values match the C ABI
+// PDFGEN_SLOT_* ids. Left text starts at x = 50, right text ends at x = 545 and centre text is centred on
+// the page; a header baseline is 30 pt from the top edge and a footer baseline 30 pt from the bottom edge.
+type PageSlot int32
+
+const (
+	// PageSlotHeaderLeft is the left text of the header.
+	PageSlotHeaderLeft PageSlot = iota
+	// PageSlotHeaderCenter is the centred text of the header.
+	PageSlotHeaderCenter
+	// PageSlotHeaderRight is the right text of the header.
+	PageSlotHeaderRight
+	// PageSlotFooterLeft is the left text of the footer.
+	PageSlotFooterLeft
+	// PageSlotFooterCenter is the centred text of the footer.
+	PageSlotFooterCenter
+	// PageSlotFooterRight is the right text of the footer.
+	PageSlotFooterRight
+)
+
+// Band selects the header or the footer for Document.SetPageBandStyle. The values match the C ABI
+// PDFGEN_BAND_* ids.
+type Band int32
+
+const (
+	// BandHeader is the header band at the top of every page.
+	BandHeader Band = iota
+	// BandFooter is the footer band at the bottom of every page.
+	BandFooter
 )
 
 // Error codes reported by the native library.
@@ -430,6 +464,70 @@ func (d *Document) SetCreated(t time.Time) error {
 // time.Time.
 func (d *Document) SetModified(t time.Time) error {
 	return d.SetMetadata(MetadataModified, formatDate(t))
+}
+
+// SetPageText sets the text of one header or footer slot, or clears the slot when text is the empty string.
+// A text is at most 1024 bytes of UTF-8 without control characters other than TAB (drawn as a space). It
+// may hold {page} (the page number), {pages} (the number of the last page: the first page number plus the
+// page count minus 1), {{ and }} (a literal { and }); any other { or } is rejected. Nothing is set by
+// default, and a document whose slots are all empty renders as without this call.
+//
+// There is no getter. Set the text before Render. An unknown slot or a rejected text is a *Error with code
+// -3, invalid UTF-8 is a *Error with code -2, and the old text stays. A text that contains a NUL character
+// is rejected before any native call with a plain error (not a *Error), like the other argument checks
+// made in Go, and the old text stays. Render fails with a *Error with code -4 if the slots of a band
+// overlap on some page or one is wider than 495 pt.
+func (d *Document) SetPageText(slot PageSlot, text string) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(text, "page text")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t { return C.pdfgen_doc_set_page_text(h, C.int32_t(slot), c) })
+	})
+}
+
+// SetPageBandStyle sets the font and size in points (1 to 20) of the header or the footer. The default is
+// Helvetica at 9 pt. An unknown band or a size outside 1 to 20 (or NaN) is a *Error with code -3, and the
+// old style stays. Use SetPageBandStyleWithFont for a font from Document.AddFont.
+func (d *Document) SetPageBandStyle(band Band, font Font, size float32) error {
+	return d.setPageBandStyle(band, int32(font), size)
+}
+
+// SetPageBandStyleWithFont is SetPageBandStyle with a font from Document.AddFont. A font from another
+// Document is rejected before any native call.
+func (d *Document) SetPageBandStyleWithFont(band Band, font *CustomFont, size float32) error {
+	if font == nil {
+		return errors.New("pdfgen: font must not be nil")
+	}
+	if d == nil || font.s != d.s {
+		return errors.New("pdfgen: font belongs to a different document")
+	}
+	return d.setPageBandStyle(band, font.code, size)
+}
+
+func (d *Document) setPageBandStyle(band Band, font int32, size float32) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_set_page_band_style(h, C.int32_t(band), C.int32_t(font), C.float(size))
+		})
+	})
+}
+
+// SetPageNumbering sets the number {page} shows on the first page (default 1, at most 1000000) and, if
+// skipFirstPage is true, leaves the first page without header and footer (its number still counts). A
+// firstPageNumber above 1000000 is a *Error with code -3, and the old values stay.
+func (d *Document) SetPageNumbering(firstPageNumber uint32, skipFirstPage bool) error {
+	skip := C.int32_t(0)
+	if skipFirstPage {
+		skip = 1
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_set_page_numbering(h, C.uint32_t(firstPageNumber), skip)
+		})
+	})
 }
 
 // formatDate returns t as "YYYY-MM-DDTHH:MM:SS" plus "Z" or "+HH:MM" / "-HH:MM" (no fraction), or "" for the

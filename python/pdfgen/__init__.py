@@ -14,10 +14,12 @@ from collections.abc import Iterable
 from . import _native as _n
 
 __all__ = [
+    "Band",
     "CustomFont",
     "Font",
     "Limit",
     "MetadataField",
+    "PageSlot",
     "PdfDocument",
     "PdfError",
     "PdfTable",
@@ -25,6 +27,8 @@ __all__ = [
 ]
 
 MetadataField = _n.MetadataField
+PageSlot = _n.PageSlot
+Band = _n.Band
 
 _ERR_ARG = -3
 _ERR_CORE = -4
@@ -113,6 +117,12 @@ def _limit_id(limit: int) -> int:
     if not isinstance(limit, int) or isinstance(limit, bool) or not -(2**31) <= limit < 2**31:
         raise ValueError("limit must be a Limit or an integer that fits in a C int")
     return int(limit)
+
+
+def _enum_id(value: int, what: str, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not -(2**31) <= value < 2**31:
+        raise ValueError(f"{name} must be a {what} or an integer that fits in a C int")
+    return int(value)
 
 
 def _iso(when: datetime.datetime | None, name: str) -> str | None:
@@ -266,11 +276,7 @@ class PdfDocument(_Handle):
             raise PdfError(_ERR_CORE, "pdfgen_doc_new returned null")
         super().__init__(handle)
 
-    def add_text(self, text: str, font: int | CustomFont = Font.HELVETICA, size: float = 12.0) -> PdfDocument:
-        """Adds wrapped text in a built-in `Font` (or its int code) or a `CustomFont` from `add_font`.
-
-        A `CustomFont` made by another document raises ValueError: font codes are per document.
-        """
+    def _font_code(self, font: int | CustomFont) -> int:
         if isinstance(font, CustomFont):
             if font.document is not self:
                 raise ValueError("font belongs to a different document")
@@ -279,6 +285,14 @@ class PdfDocument(_Handle):
             code = int(font)
         if not -(2**31) <= code < 2**31:
             raise ValueError("font code does not fit in a C int")
+        return code
+
+    def add_text(self, text: str, font: int | CustomFont = Font.HELVETICA, size: float = 12.0) -> PdfDocument:
+        """Adds wrapped text in a built-in `Font` (or its int code) or a `CustomFont` from `add_font`.
+
+        A `CustomFont` made by another document raises ValueError: font codes are per document.
+        """
+        code = self._font_code(font)
         with self._use() as h:
             _check(_n.doc_add_text(h, _utf8(text, "text"), code, size))
         return self
@@ -341,11 +355,10 @@ class PdfDocument(_Handle):
         is neither str nor None, or that contains NUL, raises TypeError / ValueError. There is no getter.
         Set metadata before `render`; nothing is written for a document that sets none.
         """
-        if not isinstance(field, int) or isinstance(field, bool) or not -(2**31) <= field < 2**31:
-            raise ValueError("field must be a MetadataField or an integer that fits in a C int")
+        field_id = _enum_id(field, "MetadataField", "field")
         data = None if value is None else _utf8(value, "value")
         with self._use() as h:
-            _check(_n.doc_set_metadata(h, int(field), data))
+            _check(_n.doc_set_metadata(h, field_id, data))
         return self
 
     def set_created(self, when: datetime.datetime | None) -> PdfDocument:
@@ -359,6 +372,51 @@ class PdfDocument(_Handle):
     def set_modified(self, when: datetime.datetime | None) -> PdfDocument:
         """Sets the modification date; same rules as `set_created`."""
         return self.set_metadata(MetadataField.MODIFIED, _iso(when, "when"))
+
+    def set_page_text(self, slot: PageSlot | int, text: str | None) -> PdfDocument:
+        """Sets the text of one header or footer slot, or clears it when `text` is None or "".
+
+        `text` is one line of UTF-8, at most 1024 bytes, with no control character except TAB (drawn as a
+        space). It may hold `{page}` (the page number), `{pages}` (the number of the last page: the first page
+        number plus the page count minus 1), and `{{` and `}}` for a literal `{` and `}`; any other brace is
+        rejected. Left text starts at x = 50, right text ends at x = 545, centre text is centred on the page.
+
+        A rejected text or unknown slot raises PdfError (code -3) and keeps the old text. A `text` that is
+        neither str nor None, or that contains NUL, raises TypeError / ValueError. `render` raises PdfError
+        (code -4) if the slots of a band overlap on some page or one is wider than 495 pt. Nothing is drawn
+        for a document whose slots are all empty.
+        """
+        slot_id = _enum_id(slot, "PageSlot", "slot")
+        data = None if text is None else _utf8(text, "text")
+        with self._use() as h:
+            _check(_n.doc_set_page_text(h, slot_id, data))
+        return self
+
+    def set_page_band_style(self, band: Band | int, font: int | CustomFont, size: float) -> PdfDocument:
+        """Sets the font and size of the header or footer band (default Helvetica, 9 pt).
+
+        `font` is a built-in `Font` (or its int code) or a `CustomFont` from `add_font`, as for `add_text`;
+        a `CustomFont` made by another document raises ValueError. `size` is 1 to 20 points. An unknown band,
+        an unknown font code or a size outside that range (NaN included) raises PdfError (code -3) and keeps
+        the old style.
+        """
+        band_id = _enum_id(band, "Band", "band")
+        code = self._font_code(font)
+        with self._use() as h:
+            _check(_n.doc_set_page_band_style(h, band_id, code, size))
+        return self
+
+    def set_page_numbering(self, first_page_number: int, skip_first_page: bool) -> PdfDocument:
+        """Sets the number `{page}` shows on the first page (default 1, at most 1000000) and, if
+        `skip_first_page`, leaves the first page without header and footer (its number still counts).
+
+        A `first_page_number` above 1000000 raises PdfError (code -3) and keeps the old values; one that is
+        negative, not an int (bool included) or above 4294967295 raises ValueError.
+        """
+        first = _uint32(first_page_number, "first_page_number")
+        with self._use() as h:
+            _check(_n.doc_set_page_numbering(h, first, 1 if skip_first_page else 0))
+        return self
 
     def add_raw_image(
         self, width: int, height: int, channels: int, pixels: bytes | bytearray | memoryview, width_pt: float

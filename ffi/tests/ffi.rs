@@ -463,3 +463,115 @@ fn metadata_through_the_c_abi() {
         pdfgen_doc_free(doc);
     }
 }
+
+/// The PDF with its streams uncompressed (`qpdf --qdf`), as text.
+fn qdf_text(name: &str, bytes: &[u8]) -> String {
+    let p = qpdf_check(&format!("{name}.pdf"), bytes);
+    let out = p.with_extension("qdf");
+    let r = Command::new("qpdf").args(["--qdf", "--object-streams=disable", p.to_str().unwrap(), out.to_str().unwrap()]).output().unwrap();
+    assert!(r.status.code().is_some_and(|c| c <= 3), "{}", String::from_utf8_lossy(&r.stderr));
+    String::from_utf8_lossy(&std::fs::read(&out).unwrap()).into_owned()
+}
+
+#[test]
+fn headers_and_footers_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let t = cs("body");
+        assert_eq!(pdfgen_doc_add_text(doc, t.as_ptr(), 0, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_page_break(doc), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(doc, t.as_ptr(), 0, 12.0), PDFGEN_OK);
+        let plain = render(doc);
+
+        // Nothing set, everything set to its default or cleared: unchanged output.
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_CENTER, ptr::null()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 0, 9.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_numbering(doc, 1, 0), PDFGEN_OK);
+        assert_eq!(render(doc), plain);
+
+        // Set: the footer of each page holds its number.
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_CENTER, cs("Page {page} of {pages}").as_ptr()), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_HEADER_LEFT, cs("Title").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 2, 10.0), PDFGEN_OK);
+        let with = render(doc);
+        let text = qdf_text("ffi_header_footer", &with);
+        assert!(text.contains("(Page 1 of 2) Tj"), "{text}");
+        assert!(text.contains("(Page 2 of 2) Tj"));
+        assert_eq!(text.matches("(Title) Tj").count(), 2);
+        assert!(text.contains("/F3 10 Tf"), "footer font is Courier at 10 pt");
+
+        // Numbering: start at 5, skip the first page.
+        assert_eq!(pdfgen_doc_set_page_numbering(doc, 5, 1), PDFGEN_OK);
+        let text = qdf_text("ffi_header_footer_numbering", &render(doc));
+        assert!(!text.contains("Page 5 of 6"));
+        assert!(text.contains("(Page 6 of 6) Tj"));
+        assert_eq!(text.matches("(Title) Tj").count(), 1);
+
+        // Clearing with NULL and "" restores the plain output.
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_CENTER, ptr::null()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_HEADER_LEFT, cs("").as_ptr()), PDFGEN_OK);
+        assert_eq!(render(doc), {
+            // Style and numbering stay, but draw nothing.
+            plain.clone()
+        });
+
+        // Errors keep the old value.
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_RIGHT, cs("{page}").as_ptr()), PDFGEN_OK);
+        let kept = render(doc);
+        for slot in [-1, 6, 99] {
+            assert_eq!(pdfgen_doc_set_page_text(doc, slot, cs("x").as_ptr()), PDFGEN_ERR_ARG, "slot {slot}");
+        }
+        // The slot is checked before the text: a bad slot with invalid UTF-8 is an argument error.
+        let invalid = [0xffu8, 0];
+        assert_eq!(pdfgen_doc_set_page_text(doc, 6, invalid.as_ptr().cast()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_RIGHT, invalid.as_ptr().cast()), PDFGEN_ERR_UTF8);
+        for bad in ["{pag}", "{", "}", "a\nb", "a\u{1}b", "x".repeat(1025).as_str()] {
+            assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_RIGHT, cs(bad).as_ptr()), PDFGEN_ERR_ARG, "{bad:?}");
+            assert!(last_error().contains("bad header/footer"), "{}", last_error());
+        }
+        assert_eq!(pdfgen_doc_set_page_text(ptr::null_mut(), PDFGEN_SLOT_FOOTER_RIGHT, cs("x").as_ptr()), PDFGEN_ERR_NULL);
+
+        // Style: unknown band, unknown font code, size out of range.
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, 2, 0, 9.0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, -1, 0, 9.0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_HEADER, 4, 9.0), PDFGEN_ERR_ARG);
+        assert!(last_error().contains("font code out of range"), "{}", last_error());
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_HEADER, -1, 9.0), PDFGEN_ERR_ARG);
+        for size in [0.9f32, 20.1, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 0, size), PDFGEN_ERR_ARG, "size {size}");
+            assert!(last_error().contains("bad header/footer"), "{}", last_error());
+        }
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 0, 1.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 0, 20.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_band_style(ptr::null_mut(), PDFGEN_BAND_FOOTER, 0, 9.0), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 2, 10.0), PDFGEN_OK);
+
+        // Numbering: the cap, with the old values kept.
+        assert_eq!(pdfgen_doc_set_page_numbering(doc, 1_000_000, 0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_numbering(doc, 1_000_001, 1), PDFGEN_ERR_ARG);
+        assert!(last_error().contains("bad header/footer"), "{}", last_error());
+        assert_eq!(pdfgen_doc_set_page_numbering(ptr::null_mut(), 1, 0), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_set_page_numbering(doc, 5, 1), PDFGEN_OK);
+        assert_eq!(render(doc), kept);
+
+        // A font from add_font: accepted for a band of this document, rejected for another.
+        let other = pdfgen_doc_new();
+        let mut code = 0;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_band_style(other, PDFGEN_BAND_HEADER, code, 9.0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_HEADER, code, 9.0), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_HEADER_CENTER, cs("{page}").as_ptr()), PDFGEN_OK);
+        let bytes = render(doc);
+        qpdf_check("ffi_header_font.pdf", &bytes);
+        assert!(bytes.windows(7).any(|w| w == b"/Type0 "), "the header font is embedded");
+        pdfgen_doc_free(other);
+
+        // A render failure stays a core error: two slots that collide.
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 0, 20.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_LEFT, cs(&"W".repeat(30)).as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_RIGHT, cs(&"W".repeat(30)).as_ptr()), PDFGEN_OK);
+        let (mut d, mut l) = (ptr::null_mut(), 0usize);
+        assert_eq!(pdfgen_doc_render(doc, &mut d, &mut l), PDFGEN_ERR_CORE);
+        pdfgen_doc_free(doc);
+    }
+}

@@ -57,6 +57,36 @@ public enum PdfMetadataField
 }
 
 /// <summary>
+/// The six places for header and footer text, settable with <see cref="PdfDocument.SetPageText"/>. Values match
+/// the C ABI <c>PDFGEN_SLOT_*</c> ids. A header text sits on a baseline 30 pt from the top edge, a footer text
+/// 30 pt from the bottom edge; left text starts at x = 50, right text ends at x = 545, centre text is centred.
+/// </summary>
+public enum PdfPageSlot
+{
+    /// <summary>Left of the header.</summary>
+    HeaderLeft = 0,
+    /// <summary>Centre of the header.</summary>
+    HeaderCenter = 1,
+    /// <summary>Right of the header.</summary>
+    HeaderRight = 2,
+    /// <summary>Left of the footer.</summary>
+    FooterLeft = 3,
+    /// <summary>Centre of the footer.</summary>
+    FooterCenter = 4,
+    /// <summary>Right of the footer.</summary>
+    FooterRight = 5,
+}
+
+/// <summary>The two bands of <see cref="PdfPageSlot"/>, styled with <see cref="PdfDocument.SetPageBandStyle(PdfBand, PdfFont, float)"/>. Values match the C ABI <c>PDFGEN_BAND_*</c> ids.</summary>
+public enum PdfBand
+{
+    /// <summary>The header band.</summary>
+    Header = 0,
+    /// <summary>The footer band.</summary>
+    Footer = 1,
+}
+
+/// <summary>
 /// A TrueType font added with <see cref="PdfDocument.AddFont"/>. It is valid for that document only; using it
 /// with another document throws <see cref="ArgumentException"/>, and using it after its document is disposed
 /// throws <see cref="ObjectDisposedException"/>.
@@ -254,6 +284,75 @@ public sealed class PdfDocument : IDisposable
             var p = Marshal.StringToCoTaskMemUTF8(value);
             try { Interop.Check(Native.pdfgen_doc_set_metadata(h, (int)field, p)); }
             finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the text of one header or footer slot, or clears it when <paramref name="text"/> is <c>null</c> or
+    /// empty. A text is at most 1024 bytes of UTF-8, has no control character except TAB (drawn as a space), and
+    /// may hold <c>{page}</c> (the page number), <c>{pages}</c> (the number of the last page), <c>{{</c> and
+    /// <c>}}</c> (a literal brace); any other brace is rejected. There is no getter. A document whose slots are
+    /// all empty renders as before; <see cref="Render"/> throws <see cref="PdfException"/> if the slots of a band
+    /// overlap on some page or one is wider than 495 pt. An unknown slot or a rejected text throws
+    /// <see cref="PdfException"/> (code -3) and keeps the old text. A text containing a NUL character throws
+    /// <see cref="ArgumentException"/>.
+    /// </summary>
+    public PdfDocument SetPageText(PdfPageSlot slot, string? text)
+    {
+        if (text is not null) Interop.NoNul(text, nameof(text));
+        lock (_gate)
+        {
+            var h = Handle;
+            // Null gives a null pointer, which clears the slot like an empty string.
+            var p = Marshal.StringToCoTaskMemUTF8(text);
+            try { Interop.Check(Native.pdfgen_doc_set_page_text(h, (int)slot, p)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the font and size of a band (default Helvetica, 9 pt). The size is 1 to 20 points. An unknown band
+    /// or a size outside 1 to 20 (or NaN) throws <see cref="PdfException"/> (code -3) and keeps the old style.
+    /// </summary>
+    public PdfDocument SetPageBandStyle(PdfBand band, PdfFont font, float size) =>
+        SetBandStyle(band, (int)font, size);
+
+    /// <summary>
+    /// Sets the font, from <see cref="AddFont"/>, and size of a band. Throws <see cref="ArgumentException"/> if
+    /// the font belongs to another document; otherwise as <see cref="SetPageBandStyle(PdfBand, PdfFont, float)"/>.
+    /// </summary>
+    public PdfDocument SetPageBandStyle(PdfBand band, PdfCustomFont font, float size)
+    {
+        ArgumentNullException.ThrowIfNull(font);
+        if (!ReferenceEquals(font.Owner, this))
+            throw new ArgumentException("font belongs to another document", nameof(font));
+        return SetBandStyle(band, font.Code, size);
+    }
+
+    private PdfDocument SetBandStyle(PdfBand band, int font, float size)
+    {
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_set_page_band_style(Handle, (int)band, font, size));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the number <c>{page}</c> shows on the first page (default 1, at most 1000000) and, if
+    /// <paramref name="skipFirstPage"/> is true, leaves the first page without header and footer (its number
+    /// still counts). A number above 1000000 throws <see cref="PdfException"/> (code -3) and keeps the old values.
+    /// </summary>
+    public PdfDocument SetPageNumbering(uint firstPageNumber, bool skipFirstPage)
+    {
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_set_page_numbering(Handle, firstPageNumber, skipFirstPage ? 1 : 0));
             GC.KeepAlive(this);
         }
         return this;

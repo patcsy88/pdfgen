@@ -8,7 +8,7 @@
 //! - Strings are NUL-terminated UTF-8.
 //! - Panics never cross the boundary; they become `PDFGEN_ERR_PANIC`.
 
-use pdfgen_core::{Block, Document, Error, Font, FontId, FontRef, Image, Table, Timestamp};
+use pdfgen_core::{Block, Document, Error, Font, FontId, FontRef, HeaderFooter, Image, Table, Timestamp};
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -39,6 +39,18 @@ pub const PDFGEN_META_PRODUCER: i32 = 5;
 pub const PDFGEN_META_LANGUAGE: i32 = 6;
 pub const PDFGEN_META_CREATED: i32 = 7;
 pub const PDFGEN_META_MODIFIED: i32 = 8;
+
+/// Slot ids for `pdfgen_doc_set_page_text`.
+pub const PDFGEN_SLOT_HEADER_LEFT: i32 = 0;
+pub const PDFGEN_SLOT_HEADER_CENTER: i32 = 1;
+pub const PDFGEN_SLOT_HEADER_RIGHT: i32 = 2;
+pub const PDFGEN_SLOT_FOOTER_LEFT: i32 = 3;
+pub const PDFGEN_SLOT_FOOTER_CENTER: i32 = 4;
+pub const PDFGEN_SLOT_FOOTER_RIGHT: i32 = 5;
+
+/// Band ids for `pdfgen_doc_set_page_band_style`.
+pub const PDFGEN_BAND_HEADER: i32 = 0;
+pub const PDFGEN_BAND_FOOTER: i32 = 1;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -304,6 +316,82 @@ pub unsafe extern "C" fn pdfgen_doc_set_metadata(doc: *mut PdfgenDoc, field: i32
             Err(e @ Error::BadMetadata(_)) => fail(PDFGEN_ERR_ARG, &e.to_string()),
             Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
         }
+    })
+}
+
+/// Applies `change` to a copy of the document's header and footer and sets it, keeping the old value if core
+/// rejects it.
+fn update_header_footer(doc: &mut PdfgenDoc, change: impl FnOnce(&mut HeaderFooter)) -> i32 {
+    let mut hf = doc.0.header_footer().clone();
+    change(&mut hf);
+    match doc.0.set_header_footer(hf) {
+        Ok(()) => PDFGEN_OK,
+        Err(e @ Error::BadHeaderFooter(_)) => fail(PDFGEN_ERR_ARG, &e.to_string()),
+        Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+    }
+}
+
+/// Sets or clears the text of one header or footer slot. `slot` is a `PDFGEN_SLOT_*` id; `text` is
+/// NUL-terminated UTF-8 with the placeholders `{page}`, `{pages}`, `{{` and `}}`, or NULL or "" to clear the
+/// slot. A rejected text leaves the old one unchanged.
+///
+/// # Safety
+/// `doc` valid handle; `text` NULL or a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_set_page_text(doc: *mut PdfgenDoc, slot: i32, text: *const c_char) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        if !(PDFGEN_SLOT_HEADER_LEFT..=PDFGEN_SLOT_FOOTER_RIGHT).contains(&slot) {
+            return fail(PDFGEN_ERR_ARG, "unknown page text slot id");
+        }
+        let text = if text.is_null() { "" } else { tri!(cstr(text)) };
+        let text = if text.is_empty() { None } else { Some(text.to_owned()) };
+        update_header_footer(doc, |hf| {
+            let band = if slot < PDFGEN_SLOT_FOOTER_LEFT { &mut hf.header } else { &mut hf.footer };
+            match slot % 3 {
+                0 => band.left = text,
+                1 => band.center = text,
+                _ => band.right = text,
+            }
+        })
+    })
+}
+
+/// Sets the font and size of the header or the footer. `band` is a `PDFGEN_BAND_*` id; `font` is a built-in
+/// code or a code from `pdfgen_doc_add_font` for this document, as for `pdfgen_doc_add_text`. A rejected
+/// value leaves the old style unchanged.
+///
+/// # Safety
+/// `doc` valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_set_page_band_style(doc: *mut PdfgenDoc, band: i32, font: i32, size: f32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        if !(PDFGEN_BAND_HEADER..=PDFGEN_BAND_FOOTER).contains(&band) {
+            return fail(PDFGEN_ERR_ARG, "unknown page band id");
+        }
+        let font = tri!(font_from(doc, font));
+        update_header_footer(doc, |hf| {
+            let b = if band == PDFGEN_BAND_HEADER { &mut hf.header } else { &mut hf.footer };
+            b.font = font;
+            b.size = size;
+        })
+    })
+}
+
+/// Sets the number `{page}` shows on the first page and whether the first page is left without header and
+/// footer (nonzero `skip_first_page`). A number above 1 000 000 is rejected and the old values stay.
+///
+/// # Safety
+/// `doc` valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_set_page_numbering(doc: *mut PdfgenDoc, first_page_number: u32, skip_first_page: i32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        update_header_footer(doc, |hf| {
+            hf.first_page_number = first_page_number;
+            hf.skip_first_page = skip_first_page != 0;
+        })
     })
 }
 

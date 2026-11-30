@@ -56,6 +56,9 @@ final class Native {
     private final MethodHandle docAddFont;
     private final MethodHandle docSetLimit;
     private final MethodHandle docGetLimit;
+    private final MethodHandle docSetPageText;
+    private final MethodHandle docSetPageBandStyle;
+    private final MethodHandle docSetPageNumbering;
     private final MethodHandle docSetMetadata;
     private final MethodHandle docAddPageBreak;
     private final MethodHandle docAddImageRaw;
@@ -89,6 +92,12 @@ final class Native {
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
         docSetMetadata = handle("pdfgen_doc_set_metadata",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
+        docSetPageText = handle("pdfgen_doc_set_page_text",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
+        docSetPageBandStyle = handle("pdfgen_doc_set_page_band_style",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_FLOAT));
+        docSetPageNumbering = handle("pdfgen_doc_set_page_numbering",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT));
         docAddPageBreak = handle("pdfgen_doc_add_page_break", FunctionDescriptor.of(JAVA_INT, ADDRESS));
         docAddImageRaw = handle("pdfgen_doc_add_image_raw", FunctionDescriptor.of(
                 JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_LONG, JAVA_FLOAT));
@@ -146,6 +155,30 @@ final class Native {
     MemorySegment docNew() {
         try {
             return (MemorySegment) docNew.invokeExact();
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docSetPageText(MemorySegment doc, int slot, MemorySegment text) {
+        try {
+            return (int) docSetPageText.invokeExact(doc, slot, text);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docSetPageBandStyle(MemorySegment doc, int band, int font, float size) {
+        try {
+            return (int) docSetPageBandStyle.invokeExact(doc, band, font, size);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docSetPageNumbering(MemorySegment doc, int firstPageNumber, int skipFirstPage) {
+        try {
+            return (int) docSetPageNumbering.invokeExact(doc, firstPageNumber, skipFirstPage);
         } catch (Throwable t) {
             throw rethrow(t);
         }

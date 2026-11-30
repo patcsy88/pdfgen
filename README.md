@@ -386,6 +386,42 @@ meta.created = Some(Timestamp::parse("2026-11-29T14:45:26+08:00")?);
 doc.set_metadata(meta)?;
 ```
 
+### Headers, footers and page numbers
+
+Up to three one-line texts (left, centre, right) in a header band and three in a footer band, drawn inside the
+50 pt margin: the header baseline is 30 pt below the top edge, the footer baseline 30 pt above the bottom edge. The
+body text area does not change, and a document that sets no text renders as before. A text is at most 1024 bytes
+of UTF-8 with no control character except TAB (drawn as a space), and may hold `{page}` (the page number),
+`{pages}` (the number of the last page: first page number plus the page count minus 1), `{{` and `}}` (a literal
+`{` and `}`); any other `{` or `}` is rejected. Each band has one font (a built-in face or an added font of the same
+document, default Helvetica) and one size (1 to 20 pt, default 9). `render` fails if the slots of a band overlap on
+some page or one is wider than 495 pt. Page numbering can start above 1 (up to 1000000), and the first page can be
+left without header and footer; its number still counts.
+
+A rejected value is error code `-3` through the C ABI (`-2` for invalid UTF-8, `-1` for a NULL document) and the old
+value stays; an overlap found by `render` is code `-4`. In the C ABI and the wrappers, NULL or `""` clears a slot.
+There is no getter in the C ABI or the wrappers; Rust has `Document::header_footer()`.
+
+| Where | Texts | Band font and size | Numbering |
+|---|---|---|---|
+| Rust | `Document::set_header_footer(HeaderFooter)`: fields `header` and `footer` (`Band` with `left`, `center`, `right`) | `Band::font`, `Band::size` | `HeaderFooter::first_page_number`, `skip_first_page` |
+| C ABI | `pdfgen_doc_set_page_text(doc, slot, text)`; `PDFGEN_SLOT_HEADER_LEFT`, `_HEADER_CENTER`, `_HEADER_RIGHT`, `_FOOTER_LEFT`, `_FOOTER_CENTER`, `_FOOTER_RIGHT` (0 to 5) | `pdfgen_doc_set_page_band_style(doc, band, font, size)`; `PDFGEN_BAND_HEADER`, `PDFGEN_BAND_FOOTER` | `pdfgen_doc_set_page_numbering(doc, first_page_number, skip_first_page)` |
+| .NET | `SetPageText(PdfPageSlot, string?)` | `SetPageBandStyle(PdfBand, PdfFont or PdfCustomFont, float)` | `SetPageNumbering(uint, bool)` |
+| Node.js | `setPageText(PageSlot, text)` | `setPageBandStyle(Band, font, size)` | `setPageNumbering(firstPageNumber, skipFirstPage)` |
+| Python | `set_page_text(PageSlot, text)` | `set_page_band_style(Band, font, size)` | `set_page_numbering(first_page_number, skip_first_page)` |
+| Java | `setPageText(PageSlot, String)` | `setPageBandStyle(PageBand, Font or CustomFont, float)` | `setPageNumbering(long, boolean)` |
+| Go | `SetPageText(PageSlot, string)` | `SetPageBandStyle(Band, Font, float32)`, `SetPageBandStyleWithFont(Band, *CustomFont, float32)` | `SetPageNumbering(uint32, bool)` |
+
+```rust
+use pdfgen_core::HeaderFooter;
+
+let mut hf = HeaderFooter::default();
+hf.header.left = Some("Quarterly report".into());
+hf.footer.center = Some("Page {page} of {pages}".into());
+hf.skip_first_page = true;
+doc.set_header_footer(hf)?;
+```
+
 ## Use from .NET
 
 ```csharp

@@ -118,6 +118,94 @@ public final class PdfDocument extends NativeHandle {
         return setMetadata(MetadataField.MODIFIED, iso8601(modified));
     }
 
+    /**
+     * Sets, or clears, the text of one header or footer slot. Call it before {@link #render()}; a document whose slots
+     * are all empty renders without header and footer. {@code null} or an empty string clears the slot.
+     *
+     * <p>A text is at most 1024 bytes of UTF-8 and has no control character other than TAB (drawn as a space). It may
+     * hold {@code {page}} (the page number), {@code {pages}} (the number of the last page: first page number plus the
+     * page count minus 1), {@code {{} and {@code }}} (a literal brace); any other brace is rejected.
+     * {@link #render()} throws {@link PdfException} with code -4 if the slots of a band overlap on some page or one is
+     * wider than 495 pt.
+     *
+     * @throws NullPointerException if {@code slot} is null
+     * @throws IllegalArgumentException if {@code text} contains a NUL character
+     * @throws PdfException with code -3 if the text is rejected; the old text is kept
+     */
+    public PdfDocument setPageText(PageSlot slot, String text) {
+        if (slot == null) {
+            throw new NullPointerException("slot must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            // NULL clears, like "".
+            MemorySegment c = text == null ? MemorySegment.NULL : utf8(arena, text, "text");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docSetPageText(h.handle, slot.id, c));
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Sets the built-in font and size of the header or footer band (default Helvetica, 9 pt).
+     *
+     * @param size 1 to 20 points
+     * @throws NullPointerException if {@code band} or {@code font} is null
+     * @throws PdfException with code -3 if the size is outside 1 to 20 or NaN; the old style is kept
+     */
+    public PdfDocument setPageBandStyle(PageBand band, Font font, float size) {
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        return setPageBandStyle(band, font.code, size);
+    }
+
+    /**
+     * Sets a font from {@link #addFont(byte[])} and a size for the header or footer band. The font must belong to this
+     * document, otherwise {@link IllegalArgumentException} is thrown before anything is changed.
+     *
+     * @param size 1 to 20 points
+     * @throws NullPointerException if {@code band} or {@code font} is null
+     * @throws PdfException with code -3 if the size is outside 1 to 20 or NaN; the old style is kept
+     */
+    public PdfDocument setPageBandStyle(PageBand band, CustomFont font, float size) {
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        if (font.owner() != this) {
+            throw new IllegalArgumentException("font belongs to a different PdfDocument");
+        }
+        return setPageBandStyle(band, font.code(), size);
+    }
+
+    private PdfDocument setPageBandStyle(PageBand band, int fontCode, float size) {
+        if (band == null) {
+            throw new NullPointerException("band must not be null");
+        }
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docSetPageBandStyle(h.handle, band.id, fontCode, size));
+        }
+        return this;
+    }
+
+    /**
+     * Sets the number {@code {page}} shows on the first page (default 1) and whether the first page is left without
+     * header and footer (its number still counts).
+     *
+     * @param firstPageNumber 0 to 1000000
+     * @throws IllegalArgumentException if {@code firstPageNumber} is negative or does not fit in 32 bits
+     * @throws PdfException with code -3 if {@code firstPageNumber} is above 1000000; the old values are kept
+     */
+    public PdfDocument setPageNumbering(long firstPageNumber, boolean skipFirstPage) {
+        if (firstPageNumber < 0 || firstPageNumber > 0xFFFF_FFFFL) {
+            throw new IllegalArgumentException("firstPageNumber must be between 0 and 4294967295");
+        }
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docSetPageNumbering(h.handle, (int) firstPageNumber, skipFirstPage ? 1 : 0));
+        }
+        return this;
+    }
+
     /** {@code YYYY-MM-DDTHH:MM:SS} plus {@code Z} or {@code +HH:MM}, truncated to the second; null stays null. */
     private static String iso8601(OffsetDateTime t) {
         if (t == null) {

@@ -657,4 +657,90 @@ public class PdfTests
         Assert.Throws<ObjectDisposedException>(() => doc.SetCreated(DateTimeOffset.UnixEpoch));
         Assert.Throws<ObjectDisposedException>(() => doc.SetModified(null));
     }
+
+    private static string QdfText(string pdfPath)
+    {
+        var qdf = Path.ChangeExtension(pdfPath, ".qdf");
+        var (exit, output) = Qpdf("--qdf", "--object-streams=disable", pdfPath, qdf);
+        Assert.True(exit == 0, $"qpdf --qdf exited {exit}:\n{output}");
+        return File.ReadAllText(qdf, Encoding.Latin1);
+    }
+
+    [Fact]
+    public void HeaderAndFooterTextBandStyleAndNumberingRenderAndValidate()
+    {
+        using var doc = new PdfDocument();
+        doc.AddText("page one").AddPageBreak().AddText("page two").AddPageBreak().AddText("page three");
+        Assert.Same(doc, doc.SetPageText(PdfPageSlot.HeaderLeft, "Quarterly Report"));
+        doc.SetPageText(PdfPageSlot.FooterCenter, "Page {page} of {pages}")
+           .SetPageText(PdfPageSlot.FooterRight, "{{literal}}");
+        Assert.Same(doc, doc.SetPageBandStyle(PdfBand.Footer, PdfFont.Courier, 8f));
+        doc.SetPageBandStyle(PdfBand.Header, PdfFont.HelveticaBold, 10f);
+        Assert.Same(doc, doc.SetPageNumbering(5, true));
+
+        var pdf = doc.Render();
+        var path = CheckValid("dotnet_header_footer.pdf", pdf);
+        Assert.Equal(3, PageCount(path));
+        var text = QdfText(path);
+        Assert.Contains("(Page 6 of 7)", text);
+        Assert.Contains("(Page 7 of 7)", text);
+        Assert.DoesNotContain("(Page 5 of 7)", text);
+        Assert.Equal(2, text.Split("(Quarterly Report)").Length - 1);
+        Assert.Contains("({literal})", text);
+        Assert.Equal(pdf, doc.Render());
+    }
+
+    [Fact]
+    public void NullAndEmptyClearPageTextAndDefaultsRenderAsBefore()
+    {
+        using var reference = new PdfDocument();
+        reference.AddText("body");
+        using var doc = new PdfDocument();
+        doc.AddText("body");
+        doc.SetPageText(PdfPageSlot.HeaderCenter, "x").SetPageText(PdfPageSlot.FooterLeft, "y");
+        doc.SetPageText(PdfPageSlot.HeaderCenter, null).SetPageText(PdfPageSlot.FooterLeft, "");
+        Assert.Equal(reference.Render(), doc.Render());
+    }
+
+    [Fact]
+    public void RejectedPageSettingsThrowWithTheAbiCodeAndKeepOldValues()
+    {
+        using var doc = new PdfDocument();
+        doc.AddText("body").SetPageText(PdfPageSlot.FooterLeft, "keep");
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageText((PdfPageSlot)6, "x")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageText((PdfPageSlot)(-1), "x")).Code);
+        var bad = Assert.Throws<PdfException>(() => doc.SetPageText(PdfPageSlot.FooterLeft, "{bad}"));
+        Assert.Equal(-3, bad.Code);
+        Assert.NotEmpty(bad.Message);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageText(PdfPageSlot.FooterLeft, "a\u0001b")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageBandStyle(PdfBand.Footer, PdfFont.Helvetica, 0f)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageBandStyle(PdfBand.Footer, PdfFont.Helvetica, 20.5f)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageBandStyle(PdfBand.Footer, PdfFont.Helvetica, float.NaN)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageBandStyle((PdfBand)2, PdfFont.Helvetica, 9f)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageBandStyle(PdfBand.Header, (PdfFont)77, 9f)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPageNumbering(1_000_001, false)).Code);
+        Assert.Throws<ArgumentException>(() => doc.SetPageText(PdfPageSlot.FooterLeft, "a\0b"));
+        doc.SetPageNumbering(1_000_000, false);
+        CheckValid("dotnet_header_footer_keep.pdf", doc.Render());
+    }
+
+    [Fact]
+    public void BandStyleRejectsAFontFromAnotherDocument()
+    {
+        using var a = new PdfDocument();
+        using var b = new PdfDocument();
+        var font = b.AddFont(FixtureFont());
+        Assert.Throws<ArgumentException>(() => a.SetPageBandStyle(PdfBand.Header, font, 9f));
+        Assert.Throws<ArgumentNullException>(() => a.SetPageBandStyle(PdfBand.Header, (PdfCustomFont)null!, 9f));
+    }
+
+    [Fact]
+    public void PageSettingsOnADisposedDocumentThrow()
+    {
+        var doc = new PdfDocument();
+        doc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => doc.SetPageText(PdfPageSlot.HeaderLeft, "x"));
+        Assert.Throws<ObjectDisposedException>(() => doc.SetPageBandStyle(PdfBand.Header, PdfFont.Courier, 9f));
+        Assert.Throws<ObjectDisposedException>(() => doc.SetPageNumbering(1, false));
+    }
 }

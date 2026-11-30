@@ -137,6 +137,43 @@ int32_t pdfgen_doc_get_limit(const PdfgenDoc *doc, int32_t limit, size_t *out_va
  * pdfgen_last_error()). */
 int32_t pdfgen_doc_set_metadata(PdfgenDoc *doc, int32_t field, const char *value);
 
+/* Slot ids for pdfgen_doc_set_page_text(): up to three one-line texts in a header band (at the top, baseline
+ * 30 pt from the top edge) and three in a footer band (baseline 30 pt from the bottom edge). Left text starts
+ * at x = 50, right text ends at x = 545, centre text is centred on the page. Nothing is set by default. */
+#define PDFGEN_SLOT_HEADER_LEFT   0
+#define PDFGEN_SLOT_HEADER_CENTER 1
+#define PDFGEN_SLOT_HEADER_RIGHT  2
+#define PDFGEN_SLOT_FOOTER_LEFT   3
+#define PDFGEN_SLOT_FOOTER_CENTER 4
+#define PDFGEN_SLOT_FOOTER_RIGHT  5
+
+/* Band ids for pdfgen_doc_set_page_band_style(). */
+#define PDFGEN_BAND_HEADER 0
+#define PDFGEN_BAND_FOOTER 1
+
+/* Sets or clears the text of one slot. slot is a PDFGEN_SLOT_* id; text is NUL-terminated UTF-8, and NULL or ""
+ * clears the slot. A text is at most 1024 bytes, has no control character (C0, DEL, C1) except TAB (drawn as a
+ * space), and may hold {page} (the page number), {pages} (the number of the last page: first page number plus
+ * the page count minus 1), {{ and }} (a literal { and }); any other { or } is rejected. A document whose
+ * slots are all empty renders as before. pdfgen_doc_render() fails with PDFGEN_ERR_CORE if the slots of a
+ * band overlap on some page or one is wider than 495 pt.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); an unknown slot id (PDFGEN_ERR_ARG); invalid UTF-8 (PDFGEN_ERR_UTF8); a
+ * text the rules above reject (PDFGEN_ERR_ARG; the old text stays and the message is in
+ * pdfgen_last_error()). */
+int32_t pdfgen_doc_set_page_text(PdfgenDoc *doc, int32_t slot, const char *text);
+
+/* Sets the font and size of one band (default Helvetica, 9 pt). band is a PDFGEN_BAND_* id; font is 0 to 3 or
+ * a code from pdfgen_doc_add_font() for this document, as for pdfgen_doc_add_text(); size is 1 to 20 points.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); an unknown band id, an unknown font code or a size outside 1 to 20 or
+ * NaN (PDFGEN_ERR_ARG; the old style stays). */
+int32_t pdfgen_doc_set_page_band_style(PdfgenDoc *doc, int32_t band, int32_t font, float size);
+
+/* Sets the number {page} shows on the first page (default 1, at most 1000000) and, if skip_first_page is
+ * nonzero, leaves the first page without header and footer (its number still counts).
+ * Errors: NULL doc (PDFGEN_ERR_NULL); a first_page_number above 1000000 (PDFGEN_ERR_ARG; the old values
+ * stay). */
+int32_t pdfgen_doc_set_page_numbering(PdfgenDoc *doc, uint32_t first_page_number, int32_t skip_first_page);
+
 /* Starts a new page. */
 int32_t pdfgen_doc_add_page_break(PdfgenDoc *doc);
 

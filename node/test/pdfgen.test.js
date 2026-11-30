@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Font, Limit, MetadataField, PdfDocument, PdfError, PdfTable } from '../src/index.js';
+import { Band, Font, Limit, MetadataField, PageSlot, PdfDocument, PdfError, PdfTable } from '../src/index.js';
 
 const outDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'test-output');
 
@@ -798,6 +798,157 @@ describe('metadata', () => {
     assert.throws(() => doc.setMetadata(MetadataField.Title, 'x'), /disposed/);
     assert.throws(() => doc.setCreated(new Date()), /disposed/);
     assert.throws(() => doc.setModified(null), /disposed/);
+  });
+});
+
+describe('page headers and footers', () => {
+  const argError = (e) => e instanceof PdfError && e.code === -3;
+  const coreError = (e) => e instanceof PdfError && e.code === -4;
+  const withDoc = (fn) => {
+    const doc = new PdfDocument();
+    try {
+      doc.addText('page one').addPageBreak().addText('page two').addPageBreak().addText('page three');
+      fn(doc);
+    } finally {
+      doc.dispose();
+    }
+  };
+
+  it('freezes PageSlot and Band with the C ABI ids', () => {
+    assert.ok(Object.isFrozen(PageSlot));
+    assert.deepEqual(Object.values(PageSlot), [0, 1, 2, 3, 4, 5]);
+    assert.deepEqual(Object.keys(PageSlot), [
+      'HeaderLeft', 'HeaderCenter', 'HeaderRight', 'FooterLeft', 'FooterCenter', 'FooterRight',
+    ]);
+    assert.ok(Object.isFrozen(Band));
+    assert.deepEqual(Band, { Header: 0, Footer: 1 });
+  });
+
+  it('draws texts with {page} and {pages} on every page', () => {
+    withDoc((doc) => {
+      assert.strictEqual(doc.setPageText(PageSlot.HeaderLeft, 'Annual {{report}}'), doc);
+      doc.setPageText(PageSlot.FooterCenter, 'Page {page} of {pages}');
+      doc.setPageText(PageSlot.FooterRight, 'Tëst ✓');
+      const path = checked('page_text.pdf', doc.render());
+      assert.equal(pageCount(path), 3);
+      const t = qdf(path);
+      for (const s of ['(Annual {report}) Tj', '(Page 1 of 3) Tj', '(Page 2 of 3) Tj', '(Page 3 of 3) Tj']) {
+        assert.ok(t.includes(s), s);
+      }
+      assert.equal(t.split('(Annual {report}) Tj').length - 1, 3);
+    });
+  });
+
+  it('applies a band style, numbering and skipping the first page', () => {
+    withDoc((doc) => {
+      doc.setPageText(PageSlot.HeaderRight, 'H {page}');
+      doc.setPageText(PageSlot.FooterCenter, '{page} / {pages}');
+      assert.strictEqual(doc.setPageBandStyle(Band.Footer, Font.Courier, 12), doc);
+      assert.strictEqual(doc.setPageBandStyle(Band.Header, Font.HelveticaBold, 7.5), doc);
+      assert.strictEqual(doc.setPageNumbering(5, true), doc);
+      const path = checked('page_numbering.pdf', doc.render());
+      assert.equal(pageCount(path), 3);
+      const t = qdf(path);
+      assert.ok(!t.includes('(5 / 7) Tj'));
+      assert.ok(!t.includes('(H 5) Tj'));
+      for (const s of ['(6 / 7) Tj', '(7 / 7) Tj', '(H 6) Tj', '(H 7) Tj']) assert.ok(t.includes(s), s);
+      assert.ok(t.includes('/BaseFont /Courier'));
+      assert.ok(t.includes('/BaseFont /Helvetica-Bold'));
+    });
+  });
+
+  it('accepts a CustomFont for a band and rejects one from another document', () => {
+    const ttf = loadFixtureFont();
+    const other = new PdfDocument();
+    try {
+      const foreign = other.addFont(ttf);
+      withDoc((doc) => {
+        const own = doc.addFont(ttf);
+        doc.setPageText(PageSlot.FooterLeft, 'Page {page}');
+        assert.strictEqual(doc.setPageBandStyle(Band.Footer, own, 10), doc);
+        assert.throws(() => doc.setPageBandStyle(Band.Footer, foreign, 10), TypeError);
+        checked('page_custom_font.pdf', doc.render());
+      });
+    } finally {
+      other.dispose();
+    }
+  });
+
+  it('clears a slot with null, undefined and the empty string', () => {
+    for (const clear of [null, undefined, '']) {
+      withDoc((doc) => {
+        doc.setPageText(PageSlot.HeaderLeft, 'Gone Header');
+        doc.setPageText(PageSlot.FooterLeft, 'Kept Footer');
+        assert.strictEqual(doc.setPageText(PageSlot.HeaderLeft, clear), doc);
+        const t = qdf(checked('page_clear_one.pdf', doc.render()));
+        assert.ok(!t.includes('Gone Header'));
+        assert.ok(t.includes('(Kept Footer) Tj'));
+        doc.setPageText(PageSlot.FooterLeft, clear);
+        const bare = qdf(checked('page_clear_all.pdf', doc.render()));
+        assert.ok(!bare.includes('Kept Footer'));
+      });
+    }
+  });
+
+  it('rejects a bad slot, band, text, size or number with code -3 and keeps the old value', () => {
+    withDoc((doc) => {
+      doc.setPageText(PageSlot.FooterCenter, 'Old {page}');
+      doc.setPageBandStyle(Band.Footer, Font.Courier, 10);
+      doc.setPageNumbering(3, false);
+      assert.throws(() => doc.setPageText(99, 'x'), argError);
+      assert.throws(() => doc.setPageText(-1, 'x'), argError);
+      assert.throws(() => doc.setPageText(PageSlot.FooterCenter, '{bad}'), argError);
+      assert.throws(() => doc.setPageText(PageSlot.FooterCenter, 'a { b'), argError);
+      assert.throws(() => doc.setPageText(PageSlot.FooterCenter, 'tab\u0001ctl'), argError);
+      assert.throws(() => doc.setPageText(PageSlot.FooterCenter, 'x'.repeat(1025)), argError);
+      assert.throws(() => doc.setPageBandStyle(7, Font.Courier, 10), argError);
+      assert.throws(() => doc.setPageBandStyle(Band.Footer, 99, 10), argError);
+      assert.throws(() => doc.setPageBandStyle(Band.Footer, Font.Courier, 0), argError);
+      assert.throws(() => doc.setPageBandStyle(Band.Footer, Font.Courier, 0.9), argError);
+      assert.throws(() => doc.setPageBandStyle(Band.Footer, Font.Courier, 20.5), argError);
+      assert.throws(() => doc.setPageBandStyle(Band.Footer, Font.Courier, Number.NaN), argError);
+      assert.throws(() => doc.setPageNumbering(1000001, false), argError);
+      doc.setPageNumbering(1000000, false);
+      doc.setPageNumbering(3, false);
+      const t = qdf(checked('page_rejected.pdf', doc.render()));
+      assert.ok(t.includes('(Old 3) Tj'));
+      assert.ok(t.includes('(Old 5) Tj'));
+      assert.ok(t.includes('/BaseFont /Courier'));
+    });
+  });
+
+  it('fails render with code -4 when the slots of a band overlap', () => {
+    withDoc((doc) => {
+      doc.setPageText(PageSlot.HeaderLeft, 'x'.repeat(400));
+      doc.setPageText(PageSlot.HeaderCenter, 'y'.repeat(400));
+      assert.throws(() => doc.render(), coreError);
+    });
+  });
+
+  it('checks argument types before calling native', () => {
+    withDoc((doc) => {
+      for (const bad of [1.5, Number.NaN, '1', 2 ** 31, 1n]) {
+        assert.throws(() => doc.setPageText(bad, 'x'), RangeError, String(bad));
+        assert.throws(() => doc.setPageBandStyle(bad, Font.Helvetica, 9), RangeError, String(bad));
+      }
+      assert.throws(() => doc.setPageText(PageSlot.HeaderLeft, 5), TypeError);
+      assert.throws(() => doc.setPageText(PageSlot.HeaderLeft, 'a\0b'), TypeError);
+      for (const bad of [-1, 1.5, Number.NaN, 2 ** 32, '1']) {
+        assert.throws(() => doc.setPageNumbering(bad, false), RangeError, String(bad));
+      }
+      for (const bad of [0, 1, 'true', null, undefined]) {
+        assert.throws(() => doc.setPageNumbering(1, bad), TypeError, String(bad));
+      }
+      checked('page_types.pdf', doc.render());
+    });
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.setPageText(PageSlot.HeaderLeft, 'x'), /disposed/);
+    assert.throws(() => doc.setPageBandStyle(Band.Header, Font.Helvetica, 9), /disposed/);
+    assert.throws(() => doc.setPageNumbering(1, false), /disposed/);
   });
 });
 

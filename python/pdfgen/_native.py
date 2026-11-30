@@ -73,6 +73,24 @@ class MetadataField(enum.IntEnum):
     MODIFIED = 8
 
 
+class PageSlot(enum.IntEnum):
+    """Header and footer text slots; values match the PDFGEN_SLOT_* constants of the C ABI."""
+
+    HEADER_LEFT = 0
+    HEADER_CENTER = 1
+    HEADER_RIGHT = 2
+    FOOTER_LEFT = 3
+    FOOTER_CENTER = 4
+    FOOTER_RIGHT = 5
+
+
+class Band(enum.IntEnum):
+    """Header and footer bands; values match the PDFGEN_BAND_* constants of the C ABI."""
+
+    HEADER = 0
+    FOOTER = 1
+
+
 _p = C.c_void_p
 
 last_error = _declare("pdfgen_last_error", C.c_char_p)
@@ -90,6 +108,11 @@ doc_add_image_jpeg = _declare("pdfgen_doc_add_image_jpeg", C.c_int, _p, _p, C.c_
 doc_set_limit = _declare("pdfgen_doc_set_limit", C.c_int32, _p, C.c_int32, C.c_size_t)
 doc_get_limit = _declare("pdfgen_doc_get_limit", C.c_int32, _p, C.c_int32, C.POINTER(C.c_size_t))
 doc_set_metadata = _declare("pdfgen_doc_set_metadata", C.c_int32, _p, C.c_int32, C.c_char_p)
+doc_set_page_text = _declare("pdfgen_doc_set_page_text", C.c_int32, _p, C.c_int32, C.c_char_p)
+doc_set_page_band_style = _declare(
+    "pdfgen_doc_set_page_band_style", C.c_int32, _p, C.c_int32, C.c_int32, C.c_float
+)
+doc_set_page_numbering = _declare("pdfgen_doc_set_page_numbering", C.c_int32, _p, C.c_uint32, C.c_int32)
 
 table_new = _declare("pdfgen_table_new", _p, _p, C.c_size_t, C.c_float)
 table_free = _declare("pdfgen_table_free", None, _p)

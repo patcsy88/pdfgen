@@ -42,6 +42,26 @@ export const MetadataField = Object.freeze({
   Modified: 8,
 });
 
+/**
+ * Header and footer text slots for `PdfDocument.setPageText`. Values match the C ABI `PDFGEN_SLOT_*` ids. A header
+ * text has its baseline 30 pt from the top edge and a footer text 30 pt from the bottom edge; left text starts at
+ * x = 50, right text ends at x = 545 and centre text is centred on the page.
+ */
+export const PageSlot = Object.freeze({
+  HeaderLeft: 0,
+  HeaderCenter: 1,
+  HeaderRight: 2,
+  FooterLeft: 3,
+  FooterCenter: 4,
+  FooterRight: 5,
+});
+
+/** The header and footer bands for `PdfDocument.setPageBandStyle`. Values match the C ABI `PDFGEN_BAND_*` ids. */
+export const Band = Object.freeze({
+  Header: 0,
+  Footer: 1,
+});
+
 const pad = (v, width) => String(v).padStart(width, '0');
 
 /** Raised when the native library reports an error. `code` is the negative PDFGEN_ERR_* value. */
@@ -308,6 +328,64 @@ export class PdfDocument {
         `T${pad(date.getUTCHours(), 2)}:${pad(date.getUTCMinutes(), 2)}:${pad(date.getUTCSeconds(), 2)}Z`;
     }
     check(n.pdfgen_doc_set_metadata(h, field, text));
+    return this;
+  }
+
+  /**
+   * Sets or clears the text of one header or footer slot; `slot` is a `PageSlot` value. `text` is a string; `null`,
+   * `undefined` or the empty string clears the slot. A text is at most 1024 bytes of UTF-8, may not contain control
+   * characters other than TAB (drawn as a space), and may hold `{page}` (the page number), `{pages}` (the number
+   * of the last page: first page number plus the page count minus 1), `{{` and `}}` (a literal `{` and `}`); any
+   * other `{` or `}` is rejected. A document whose slots are all empty renders as before. There is no getter.
+   * A `slot` that is not an int32 integer, or a `text` that is not a string, throws before any native call. A
+   * rejected slot or text throws a `PdfError` with code -3 and keeps the old text. `render` fails with a
+   * `PdfError` (code -4) if the slots of a band overlap on some page or one is wider than 495 pt.
+   * @param {number} slot
+   * @param {string | null | undefined} text
+   */
+  setPageText(slot, text) {
+    const h = this.#h;
+    requireInt32(slot, 'slot');
+    const value = text === null || text === undefined ? null : requireString(text, 'text');
+    check(n.pdfgen_doc_set_page_text(h, slot, value));
+    return this;
+  }
+
+  /**
+   * Sets the font and size of one band (default Helvetica, 9 pt); `band` is a `Band` value. `font` is a `Font`
+   * value or a `CustomFont` returned by `addFont` on this same document, as for `addText`; a `CustomFont` from
+   * another document throws a TypeError. `size` is 1 to 20 points. A `band` that is not an int32 integer throws a
+   * `RangeError` before any native call. An unknown band or font code, or a size outside 1 to 20 (or NaN), throws
+   * a `PdfError` with code -3 and keeps the old style.
+   * @param {number} band
+   * @param {number | CustomFont} font
+   * @param {number} size
+   */
+  setPageBandStyle(band, font, size) {
+    const h = this.#h;
+    requireInt32(band, 'band');
+    if (font instanceof CustomFont) {
+      if (font.document !== this) throw new TypeError('font belongs to a different PdfDocument');
+      font = font.code;
+    }
+    check(n.pdfgen_doc_set_page_band_style(h, band, font, size));
+    return this;
+  }
+
+  /**
+   * Sets the number `{page}` shows on the first page (default 1, at most 1000000) and, if `skipFirstPage` is true,
+   * leaves the first page without header and footer (its number still counts). A `firstPageNumber` that is not an
+   * integer from 0 to 4294967295 throws a `RangeError`, and a `skipFirstPage` that is not a boolean throws a
+   * `TypeError`, before any native call. A `firstPageNumber` above 1000000 throws a `PdfError` with code -3 and
+   * keeps the old values.
+   * @param {number} firstPageNumber
+   * @param {boolean} skipFirstPage
+   */
+  setPageNumbering(firstPageNumber, skipFirstPage) {
+    const h = this.#h;
+    requireNonNegativeInt(firstPageNumber, 'firstPageNumber');
+    if (typeof skipFirstPage !== 'boolean') throw new TypeError('skipFirstPage must be a boolean');
+    check(n.pdfgen_doc_set_page_numbering(h, firstPageNumber, skipFirstPage ? 1 : 0));
     return this;
   }
 
