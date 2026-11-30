@@ -12,6 +12,9 @@ pub mod content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::{HashMap, HashSet};
 
+/// The value a `null` array element is checked as.
+static NULL: Object = Object::Null;
+
 const PDF_VERSION: f64 = 2.0;
 const STD14: [&str; 14] = [
     "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Helvetica", "Helvetica-Bold",
@@ -39,8 +42,17 @@ struct Model {
 }
 
 impl Model {
+    /// Rows `0*`, `1*`, ... of an array model are one repeating group: index `i` follows row `(i % n)*`.
+    fn group_len(&self) -> usize {
+        self.rows.iter().filter(|r| r.key.strip_suffix('*').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))).count()
+    }
+
     fn row(&self, key: &str) -> Option<&Row> {
-        self.rows.iter().find(|r| r.key == key).or_else(|| self.rows.iter().find(|r| r.key == "*"))
+        let group = match (key.parse::<usize>(), self.group_len()) {
+            (Ok(i), n) if n > 0 => self.rows.iter().find(|r| r.key == format!("{}*", i % n)),
+            _ => None,
+        };
+        group.or_else(|| self.rows.iter().find(|r| r.key == key)).or_else(|| self.rows.iter().find(|r| r.key == "*"))
     }
 }
 
@@ -160,13 +172,15 @@ fn tokenize(s: &str) -> Vec<&str> {
         }
         // A spaced " - " is subtraction; otherwise '-' belongs to a number.
         let minus = b[i] == b'-' && i > 0 && b[i - 1] == b' ' && b.get(i + 1) == Some(&b' ');
-        if minus || b"(),<>+*".contains(&b[i]) {
+        // A `*` right after `::` is a wildcard path segment (`AP::N::*`), not multiplication.
+        let wildcard = b[i] == b'*' && s[..i].ends_with("::");
+        if !wildcard && (minus || b"(),<>+*".contains(&b[i])) {
             out.push(&s[i..i + 1]);
             i += 1;
             continue;
         }
         let st = i;
-        while i < b.len() && !b" (),<>=!&|+*".contains(&b[i]) {
+        while i < b.len() && (!b" (),<>=!&|+*".contains(&b[i]) || (b[i] == b'*' && s[..i].ends_with("::"))) {
             i += 1;
         }
         if i == st {
@@ -315,6 +329,13 @@ impl<'a> Cx<'a> {
     }
 
     fn get(&self, o: &'a Object, seg: &str) -> Option<&'a Object> {
+        if seg == "*" {
+            // A wildcard segment (`AP::N::*`) names any entry that is present.
+            return match o {
+                Object::Array(a) => a.iter().find_map(|x| self.deref(x)),
+                o => dict_of(o)?.iter().find_map(|(_, x)| self.deref(x)),
+            };
+        }
         if let Object::Array(a) = o {
             return a.get(seg.parse::<usize>().ok()?).and_then(|x| self.deref(x));
         }
@@ -426,6 +447,11 @@ impl<'a> Cx<'a> {
             ("fn:IsPDFVersion", 2) => V::B(false),
             // No extensions are declared, so extension-only rules never apply.
             ("fn:Extension", 1 | 2) => V::B(false),
+            // `fn:Ignore(cond)` only says when a value is not checked; nothing else is required of it.
+            ("fn:Ignore", 1) => {
+                self.ev(&args[0])?;
+                V::B(true)
+            }
             ("fn:IsPresent", 1) => match &args[0] {
                 E::Atom(a) if !a.starts_with('@') => V::B(self.resolve(a).is_some()),
                 cond => self.ev(cond)?,
@@ -621,7 +647,13 @@ impl<'a> Walker<'a> {
                 errs.push(format!("{p}: key not defined in {m}"));
                 continue;
             };
-            let Some(val) = self.deref(raw) else { continue }; // null == absent (7.3.7)
+            // A `null` array element is a value of type `null` and is checked as one; a `null` dictionary entry
+            // reads as absent (7.3.7).
+            let val = match self.deref(raw) {
+                Some(v) => v,
+                None if matches!((obj, raw), (Object::Array(_), Object::Null)) => &NULL,
+                None => continue,
+            };
             if !since_version(&row.since).is_some_and(|v| v <= PDF_VERSION) {
                 errs.push(format!("{p}: not in PDF 2.0 (SinceVersion `{}` in {m})", row.since));
                 continue;
@@ -690,12 +722,19 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        let group = model.group_len();
+        let group_required = model.rows.iter().any(|r| r.key.ends_with('*') && r.key.len() > 1 && r.required == "TRUE");
+        if group > 0 && (entries.len() % group != 0 || (entries.is_empty() && group_required)) {
+            errs.push(format!("{path}: {} entries is not a multiple of the {group} the repeating group of {m} holds", entries.len()));
+        }
         let c = cx(None);
         for row in &model.rows {
-            if row.key == "*" || !since_version(&row.since).is_some_and(|v| v <= PDF_VERSION) {
+            if row.key == "*" || row.key.ends_with('*') && row.key.len() > 1 || !since_version(&row.since).is_some_and(|v| v <= PDF_VERSION) {
                 continue;
             }
-            if c.resolve(&row.key).is_some()
+            // A `null` array element is present: it only reads as absent through `resolve`.
+            if (matches!(obj, Object::Array(a) if row.key.parse::<usize>().is_ok_and(|i| i < a.len())))
+                || c.resolve(&row.key).is_some()
                 || (row.inheritable && parents.iter().any(|p| dict_of(p).is_some_and(|d| d.has(row.key.as_bytes()))))
             {
                 continue;

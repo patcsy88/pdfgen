@@ -8,7 +8,7 @@
 //! - Strings are NUL-terminated UTF-8.
 //! - Panics never cross the boundary; they become `PDFGEN_ERR_PANIC`.
 
-use pdfgen_core::{Block, Document, Error, Font, FontId, FontRef, HeaderFooter, Image, Table, Timestamp};
+use pdfgen_core::{Block, Document, Error, Font, FontId, FontRef, HeaderFooter, Image, Link, Table, Timestamp, MAX_BOOKMARK_LEVEL};
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -51,6 +51,8 @@ pub const PDFGEN_SLOT_FOOTER_RIGHT: i32 = 5;
 /// Band ids for `pdfgen_doc_set_page_band_style`.
 pub const PDFGEN_BAND_HEADER: i32 = 0;
 pub const PDFGEN_BAND_FOOTER: i32 = 1;
+pub const PDFGEN_LINK_URI: i32 = 0;
+pub const PDFGEN_LINK_ANCHOR: i32 = 1;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -403,6 +405,63 @@ pub unsafe extern "C" fn pdfgen_doc_add_page_break(doc: *mut PdfgenDoc) -> i32 {
         let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
         doc.0.add_page_break();
         PDFGEN_OK
+    })
+}
+
+/// Names the place of the next content (the top of its first line, row or image) so a link can point at it.
+/// The name is checked by `pdfgen_doc_render`.
+///
+/// # Safety
+/// `doc` valid handle; `name` valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_add_anchor(doc: *mut PdfgenDoc, name: *const c_char) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let name = tri!(cstr(name));
+        doc.0.add_anchor(name);
+        PDFGEN_OK
+    })
+}
+
+/// Adds a bookmark for the place of the next content. `level` is 1 to `MAX_BOOKMARK_LEVEL`; its order against
+/// the other bookmarks and the title are checked by `pdfgen_doc_render`.
+///
+/// # Safety
+/// `doc` valid handle; `title` valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_add_bookmark(doc: *mut PdfgenDoc, title: *const c_char, level: i32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let title = tri!(cstr(title));
+        let level = match u8::try_from(level) {
+            Ok(l) if (1..=MAX_BOOKMARK_LEVEL).contains(&l) => l,
+            _ => return fail(PDFGEN_ERR_ARG, "bookmark level must be 1 to 8"),
+        };
+        doc.0.add_bookmark(title, level);
+        PDFGEN_OK
+    })
+}
+
+/// Makes the most recently added text or image block a link. `kind` is a `PDFGEN_LINK_*` id and `target` the
+/// address or anchor name. A rejected link leaves the document unchanged.
+///
+/// # Safety
+/// `doc` valid handle; `target` valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_link_last(doc: *mut PdfgenDoc, kind: i32, target: *const c_char) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let target = tri!(cstr(target));
+        let link = match kind {
+            PDFGEN_LINK_URI => Link::Uri(target.to_owned()),
+            PDFGEN_LINK_ANCHOR => Link::Anchor(target.to_owned()),
+            _ => return fail(PDFGEN_ERR_ARG, "unknown link kind id"),
+        };
+        match doc.0.link_last(link) {
+            Ok(()) => PDFGEN_OK,
+            Err(e @ Error::BadLink(_)) => fail(PDFGEN_ERR_ARG, &e.to_string()),
+            Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+        }
     })
 }
 

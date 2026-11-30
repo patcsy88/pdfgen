@@ -725,6 +725,86 @@ public class PdfTests
     }
 
     [Fact]
+    public void LinksAnchorsAndBookmarksRender()
+    {
+        using var doc = new PdfDocument();
+        Assert.Same(doc, doc.AddAnchor("top"));
+        Assert.Same(doc, doc.AddBookmark("Chapter One", 1));
+        doc.AddText("Visit the site");
+        Assert.Same(doc, doc.LinkLastToUri("https://example.org/a"));
+        doc.AddBookmark("Section", 2).AddPageBreak().AddAnchor("end").AddText("Back to top");
+        Assert.Same(doc, doc.LinkLastToAnchor("top"));
+        doc.AddText("Jump to end");
+        doc.LinkLastToAnchor("end");
+
+        var pdf = doc.Render();
+        CheckValid("dotnet_links_bookmarks.pdf", pdf);
+        var text = PdfText(pdf);
+        Assert.Contains("/Subtype /Link", text);
+        Assert.Contains("https://example.org/a", text);
+        Assert.Contains("/Title (Chapter One)", text);
+        Assert.Contains("/Outlines", text);
+        Assert.Equal(pdf, doc.Render());
+    }
+
+    [Fact]
+    public void RejectedLinksAndBookmarksThrowAtTheCallOrAtRender()
+    {
+        using var doc = new PdfDocument();
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.LinkLastToUri("https://example.org")).Code);
+        doc.AddText("body");
+        var js = Assert.Throws<PdfException>(() => doc.LinkLastToUri("javascript:alert(1)"));
+        Assert.Equal(-3, js.Code);
+        Assert.NotEmpty(js.Message);
+        doc.LinkLastToUri("http://example.org");
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.LinkLastToUri("http://example.org/2")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddBookmark("t", 0)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddBookmark("t", 9)).Code);
+        Assert.Throws<ArgumentNullException>(() => doc.AddAnchor(null!));
+        Assert.Throws<ArgumentNullException>(() => doc.AddBookmark(null!, 1));
+        Assert.Throws<ArgumentNullException>(() => doc.LinkLastToUri(null!));
+        Assert.Throws<ArgumentNullException>(() => doc.LinkLastToAnchor(null!));
+        Assert.Throws<ArgumentException>(() => doc.AddAnchor("a\0b"));
+        doc.Render();
+
+        using var missing = new PdfDocument();
+        missing.AddText("x").LinkLastToAnchor("nowhere");
+        Assert.Equal(-4, Assert.Throws<PdfException>(() => missing.Render()).Code);
+
+        using var level2 = new PdfDocument();
+        level2.AddBookmark("Deep", 2).AddText("x");
+        Assert.Equal(-4, Assert.Throws<PdfException>(() => level2.Render()).Code);
+    }
+
+    [Fact]
+    public void DocumentWithoutLinksRendersAsBefore()
+    {
+        using var doc = new PdfDocument();
+        doc.AddText("plain").AddPageBreak().AddText("text");
+        var before = doc.Render();
+        Assert.Throws<PdfException>(() => doc.LinkLastToUri("javascript:alert(1)"));
+        Assert.Throws<PdfException>(() => doc.AddBookmark("t", 0));
+        Assert.Throws<PdfException>(() => doc.AddBookmark("t", 9));
+        var after = doc.Render();
+        Assert.Equal(before, after);
+        var text = PdfText(after);
+        Assert.DoesNotContain("/Outlines", text);
+        Assert.DoesNotContain("/Annots", text);
+        Assert.DoesNotContain("/Subtype /Link", text);
+    }
+
+    [Fact]
+    public void LinksAndBookmarksOnADisposedDocumentThrow()
+    {
+        var doc = new PdfDocument();
+        doc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => doc.AddAnchor("a"));
+        Assert.Throws<ObjectDisposedException>(() => doc.AddBookmark("t", 1));
+        Assert.Throws<ObjectDisposedException>(() => doc.LinkLastToUri("https://example.org"));
+        Assert.Throws<ObjectDisposedException>(() => doc.LinkLastToAnchor("a"));
+    }
+
+    [Fact]
     public void BandStyleRejectsAFontFromAnotherDocument()
     {
         using var a = new PdfDocument();

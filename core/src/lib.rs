@@ -155,6 +155,15 @@ pub enum Error {
     /// with a `{` or `}` that is not `{page}`, `{pages}`, `{{` or `}}`; a size outside 1 to 20; a first page
     /// number above `MAX_FIRST_PAGE_NUMBER` (1 000 000); or an added font this document does not hold.
     BadHeaderFooter(String),
+    /// A [`Link`] is not valid: a `link_last` target that is not a printable-ASCII `http`, `https` or `mailto`
+    /// URI of 1 to `MAX_URI_BYTES` (2048) bytes or an anchor name of 1 to `MAX_ANCHOR_NAME_BYTES` (64) bytes of
+    /// `A-Z a-z 0-9 . _ -`; no block, or no text or image block, to link; a block that is already a link. `render`
+    /// returns it too for a bad or repeated anchor name and for a link to an anchor that is never added.
+    BadLink(String),
+    /// A bookmark is not valid, found by `render`: an empty title, a title over `MAX_BOOKMARK_TITLE_BYTES` (1024)
+    /// bytes or with a control character other than TAB, LF and CR, a level outside 1 to 8, or a level more than
+    /// one deeper than the bookmark before it (the first is 1).
+    BadBookmark(String),
 }
 
 impl fmt::Display for Error {
@@ -170,6 +179,8 @@ impl fmt::Display for Error {
             Error::BadLimit(m) => write!(f, "bad limit: {m}"),
             Error::BadMetadata(m) => write!(f, "bad metadata: {m}"),
             Error::BadHeaderFooter(m) => write!(f, "bad header/footer: {m}"),
+            Error::BadLink(m) => write!(f, "bad link: {m}"),
+            Error::BadBookmark(m) => write!(f, "bad bookmark: {m}"),
         }
     }
 }
@@ -702,6 +713,79 @@ pub enum Block {
     /// `width` in points; height follows the aspect ratio.
     Image { image: Image, width: f32 },
     PageBreak,
+    /// Names the place of the next content (the top of its first line, row or image) for [`Link::Anchor`].
+    /// Add it before the block it names. See [`Document::add_anchor`].
+    Anchor { name: String },
+    /// A bookmark for the place of the next content, nested by `level` (1 to 8). See [`Document::add_bookmark`].
+    Bookmark { title: String, level: u8 },
+}
+
+/// Most bytes of a [`Link::Uri`].
+pub const MAX_URI_BYTES: usize = 2048;
+/// Most bytes of an anchor name.
+pub const MAX_ANCHOR_NAME_BYTES: usize = 64;
+/// Most bytes of a bookmark title.
+pub const MAX_BOOKMARK_TITLE_BYTES: usize = 1024;
+/// Deepest bookmark level; the first level is 1.
+pub const MAX_BOOKMARK_LEVEL: u8 = 8;
+
+/// The target of a link made with [`Document::link_last`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Link {
+    /// An external address: 1 to [`MAX_URI_BYTES`] bytes of printable ASCII (percent-encode a space or a
+    /// non-ASCII character) with the scheme `http`, `https` or `mailto` and something after the `:`.
+    Uri(String),
+    /// An anchor of this document by name, added with [`Document::add_anchor`] before or after the link.
+    Anchor(String),
+}
+
+impl Link {
+    fn check(&self) -> Result<(), Error> {
+        match self {
+            Link::Uri(u) => check_uri(u),
+            Link::Anchor(n) => check_anchor_name(n),
+        }
+    }
+}
+
+fn check_uri(u: &str) -> Result<(), Error> {
+    let bad = |m: String| Err(Error::BadLink(format!("uri {m}")));
+    if u.is_empty() || u.len() > MAX_URI_BYTES {
+        return bad(format!("is {} bytes, not 1 to {MAX_URI_BYTES}", u.len()));
+    }
+    if let Some(b) = u.bytes().find(|b| !(0x21..=0x7e).contains(b)) {
+        return bad(format!("holds the byte 0x{b:02X}; use printable ASCII and percent-encode the rest"));
+    }
+    let Some((scheme, rest)) = u.split_once(':') else { return bad("has no scheme".into()) };
+    if !["http", "https", "mailto"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+        return bad(format!("scheme {scheme:?} is not http, https or mailto"));
+    }
+    if rest.is_empty() {
+        return bad("has nothing after the scheme".into());
+    }
+    Ok(())
+}
+
+fn check_anchor_name(n: &str) -> Result<(), Error> {
+    if n.is_empty() || n.len() > MAX_ANCHOR_NAME_BYTES || !n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return Err(Error::BadLink(format!("anchor name {n:?} is not 1 to {MAX_ANCHOR_NAME_BYTES} bytes of A-Z a-z 0-9 . _ -")));
+    }
+    Ok(())
+}
+
+fn check_bookmark_title(n: usize, t: &str) -> Result<(), Error> {
+    let bad = |m: String| Err(Error::BadBookmark(format!("bookmark {n}: title {m}")));
+    if t.is_empty() {
+        return bad("is empty".into());
+    }
+    if t.len() > MAX_BOOKMARK_TITLE_BYTES {
+        return bad(format!("is {} bytes, more than {MAX_BOOKMARK_TITLE_BYTES}", t.len()));
+    }
+    if let Some(c) = t.chars().find(|&c| (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{fffe}' || c == '\u{ffff}') {
+        return bad(format!("holds the character U+{:04X}", c as u32));
+    }
+    Ok(())
 }
 
 /// Handle to a font added with [`Document::add_font`]. It is valid for the document that added the font and
@@ -942,6 +1026,8 @@ pub struct Document {
     limits: Limits,
     metadata: Metadata,
     header_footer: HeaderFooter,
+    /// `(block index, link)`, ascending by index.
+    links: Vec<(usize, Link)>,
 }
 
 impl Document {
@@ -1084,6 +1170,75 @@ impl Document {
         self.add(Block::PageBreak)
     }
 
+    /// Names the place of the next content (the top of the next text line, table or image) as an anchor for
+    /// [`Link::Anchor`]. Add it before the block it names. The name is checked by `render`.
+    pub fn add_anchor(&mut self, name: &str) -> &mut Self {
+        self.add(Block::Anchor { name: name.to_string() })
+    }
+
+    /// Adds a bookmark for the place of the next content (as [`Document::add_anchor`]). `level` is 1 to 8: the
+    /// first bookmark is level 1 and each next one is at most one level deeper than the one before. The title
+    /// and level are checked by `render`.
+    pub fn add_bookmark(&mut self, title: &str, level: u8) -> &mut Self {
+        self.add(Block::Bookmark { title: title.to_string(), level })
+    }
+
+    /// Makes the most recently added block a link to `link`: the whole text block or image is clickable. Fails
+    /// with [`Error::BadLink`], leaving the document unchanged, if `link` is not valid, there is no block, the
+    /// last block is not text or an image, or it is already a link. A link to an anchor is resolved by `render`.
+    pub fn link_last(&mut self, link: Link) -> Result<(), Error> {
+        link.check()?;
+        let Some(i) = self.blocks.len().checked_sub(1) else {
+            return Err(Error::BadLink("there is no block to link".into()));
+        };
+        if !matches!(self.blocks[i], Block::Text { .. } | Block::FontText { .. } | Block::Image { .. }) {
+            return Err(Error::BadLink("the last block is not text or an image".into()));
+        }
+        if self.links.last().is_some_and(|(b, _)| *b == i) {
+            return Err(Error::BadLink("the last block is already a link".into()));
+        }
+        self.links.push((i, link));
+        Ok(())
+    }
+
+    /// Checks anchors, links to anchors and bookmarks before layout.
+    fn check_nav(&self) -> Result<(), Error> {
+        let mut names = BTreeSet::new();
+        let (mut n, mut prev) = (0usize, 0u8);
+        for b in &self.blocks {
+            match b {
+                Block::Anchor { name } => {
+                    check_anchor_name(name)?;
+                    if !names.insert(name.as_str()) {
+                        return Err(Error::BadLink(format!("anchor {name:?} is added twice")));
+                    }
+                }
+                Block::Bookmark { title, level } => {
+                    n += 1;
+                    check_bookmark_title(n, title)?;
+                    if !(1..=MAX_BOOKMARK_LEVEL).contains(level) {
+                        return Err(Error::BadBookmark(format!("bookmark {n}: level {level} is not 1 to {MAX_BOOKMARK_LEVEL}")));
+                    }
+                    if *level > prev + 1 {
+                        return Err(Error::BadBookmark(format!(
+                            "bookmark {n}: level {level} follows level {prev}; a level is at most one deeper than the one before (the first is 1)"
+                        )));
+                    }
+                    prev = *level;
+                }
+                _ => {}
+            }
+        }
+        for (_, l) in &self.links {
+            if let Link::Anchor(name) = l {
+                if !names.contains(name.as_str()) {
+                    return Err(Error::BadLink(format!("no anchor named {name:?}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Index into `self.fonts` for `id`, or [`Error::BadFont`] if this document does not hold that font.
     fn font_index(&self, id: FontId) -> Result<usize, Error> {
         match self.fonts.get(id.index as usize) {
@@ -1113,7 +1268,11 @@ impl Document {
     ///
     /// Fails with [`Error::BadFont`] if a text block uses a [`FontId`] from another document, or if a used
     /// font's glyph data is malformed in a way only subsetting can see.
+    ///
+    /// Fails with [`Error::BadLink`] or [`Error::BadBookmark`] before any layout for an anchor or bookmark that
+    /// is not valid, an anchor name added twice, or a link to an anchor that was never added.
     pub fn render(&self) -> Result<Vec<u8>, Error> {
+        self.check_nav()?;
         for b in &self.blocks {
             match b {
                 Block::Text { size, .. } => check_dim("text size", *size, MIN_FONT_SIZE, MAX_TEXT_SIZE)?,
@@ -1124,6 +1283,7 @@ impl Document {
                 Block::Table(t) => check_table_dims(t, self.limits.max_columns)?,
                 Block::Image { width, .. } => check_dim("image width", *width, 0.0, f32::MAX)?,
                 Block::PageBreak => {}
+                Block::Anchor { .. } | Block::Bookmark { .. } => {}
             }
         }
         let fonts = self
@@ -1133,15 +1293,26 @@ impl Document {
             .collect::<Result<Vec<_>, Error>>()?;
         let mut lay = Layout::new(fonts, self.limits);
         lay.metadata = if self.metadata.is_empty() { None } else { Some(&self.metadata) };
-        for b in &self.blocks {
+        let mut next_link = 0;
+        for (i, b) in self.blocks.iter().enumerate() {
+            if let Some((_, l)) = self.links.get(next_link).filter(|(at, _)| *at == i) {
+                lay.links.push(l);
+                lay.active = Some(lay.links.len() - 1);
+                next_link += 1;
+            }
             match b {
                 Block::Text { text, font, size } => lay.text(text, Face::Std(*font), *size)?,
                 Block::FontText { text, font, size } => lay.text(text, Face::Custom(self.font_index(*font)?), *size)?,
                 Block::Table(t) => lay.table(t)?,
                 Block::Image { image, width } => lay.image(image, *width)?,
                 Block::PageBreak => lay.new_page()?,
+                Block::Anchor { name } => lay.mark(MarkKind::Anchor(name))?,
+                Block::Bookmark { title, level } => lay.mark(MarkKind::Bookmark { title, level: *level })?,
             }
+            lay.active = None;
         }
+        let (page, top) = (lay.last(), lay.y);
+        lay.place_marks(page, top);
         let hf = &self.header_footer;
         if hf.header.has_text() || hf.footer.has_text() {
             let face = |b: &Band| -> Result<Face, Error> {
@@ -1236,6 +1407,30 @@ struct FontRt<'a> {
     unicode: BTreeMap<u16, char>,
 }
 
+/// What a marker block names.
+#[derive(Clone, Copy)]
+enum MarkKind<'a> {
+    Anchor(&'a str),
+    Bookmark { title: &'a str, level: u8 },
+}
+
+/// An anchor or bookmark and, once content follows it, its `(page index, top y)`.
+struct Mark<'a> {
+    kind: MarkKind<'a>,
+    place: (usize, f32),
+}
+
+/// One clickable rectangle of a linked block (a text line or an image) on one page.
+struct Quad {
+    /// Index into `Layout::links`.
+    link: usize,
+    page: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
 struct Layout<'a> {
     pages: Vec<PageBuf>,
     /// Content bytes of every page but the last.
@@ -1250,6 +1445,15 @@ struct Layout<'a> {
     limits: Limits,
     /// Set by `render` when the document has any metadata.
     metadata: Option<&'a Metadata>,
+    /// Anchors and bookmarks in document order; the first `marks_placed` have a place.
+    marks: Vec<Mark<'a>>,
+    marks_placed: usize,
+    /// The links of the linked blocks laid out so far, and the one being laid out.
+    links: Vec<&'a Link>,
+    active: Option<usize>,
+    quads: Vec<Quad>,
+    /// Bytes charged for annotations and bookmarks; counted against `limits.max_content_bytes`.
+    nav_bytes: usize,
 }
 
 impl<'a> Layout<'a> {
@@ -1264,6 +1468,12 @@ impl<'a> Layout<'a> {
             font_bytes: 0,
             limits,
             metadata: None,
+            marks: Vec::new(),
+            marks_placed: 0,
+            links: Vec::new(),
+            active: None,
+            quads: Vec::new(),
+            nav_bytes: 0,
         }
     }
 
@@ -1283,7 +1493,7 @@ impl<'a> Layout<'a> {
 
     /// Bytes counted against `limits.max_content_bytes` so far: page content, image data and font files used.
     fn content_total(&self) -> usize {
-        self.done_bytes + self.pages.last().map_or(0, |p| p.content.len()) + self.image_bytes + self.font_bytes
+        self.done_bytes + self.pages.last().map_or(0, |p| p.content.len()) + self.image_bytes + self.font_bytes + self.nav_bytes
     }
 
     fn too_large(&self) -> Error {
@@ -1320,6 +1530,40 @@ impl<'a> Layout<'a> {
 
     fn last(&self) -> usize {
         self.pages.len() - 1
+    }
+
+    /// Adds an anchor or bookmark; its place is set by the next content. A bookmark is charged to the cap.
+    fn mark(&mut self, kind: MarkKind<'a>) -> Result<(), Error> {
+        if let MarkKind::Bookmark { title, .. } = kind {
+            self.nav_bytes += 192 + pdf_text_string(title).len();
+            self.check_size()?;
+        }
+        self.marks.push(Mark { kind, place: (0, 0.0) });
+        Ok(())
+    }
+
+    /// Gives every marker without a place the top of the content about to be put on `page`.
+    fn place_marks(&mut self, page: usize, top: f32) {
+        for m in &mut self.marks[self.marks_placed..] {
+            m.place = (page, top);
+        }
+        self.marks_placed = self.marks.len();
+    }
+
+    /// Records a clickable rectangle for the linked block being laid out, if there is one, and charges it to the
+    /// cap (the caller checks the size).
+    fn quad(&mut self, page: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let Some(link) = self.active else { return };
+        let first_on_page = self.quads.last().map_or(true, |q| q.link != link || q.page != page);
+        self.nav_bytes += 96;
+        if first_on_page {
+            self.nav_bytes += 192
+                + match self.links[link] {
+                    Link::Uri(u) => pdf_text_string(u).len(),
+                    Link::Anchor(_) => 0,
+                };
+        }
+        self.quads.push(Quad { link, page, x0, y0, x1, y1 });
     }
 
     /// Writes `s` in built-in `font` to page `page`.
@@ -1417,11 +1661,27 @@ impl<'a> Layout<'a> {
             if self.y - lh < MARGIN && !self.at_top() {
                 self.new_page()?;
             }
+            let top = self.y;
+            if self.marks_placed < self.marks.len() {
+                self.place_marks(self.last(), top);
+            }
             self.y -= lh;
             let y = self.y + size * 0.2;
             match face {
                 Face::Std(font) => self.put_text(self.last(), MARGIN, y, font, size, &line)?,
                 Face::Custom(i) => self.put_custom(self.last(), MARGIN, y, i, size, &line)?,
+            }
+            if self.active.is_some() {
+                let w = match face {
+                    Face::Std(font) => font.text_width(&line, size),
+                    Face::Custom(i) => {
+                        let g = &mut self.fonts[i].glyphs;
+                        line.chars().map(|c| u64::from(g.glyph(c).1.max(1))).sum::<u64>() as f32 * size / 1000.0
+                    }
+                };
+                if w > 0.0 {
+                    self.quad(self.last(), MARGIN, self.y, MARGIN + w, top);
+                }
             }
             self.check_size()?;
         }
@@ -1478,6 +1738,9 @@ impl<'a> Layout<'a> {
 
     fn draw_row(&mut self, cells: &[Vec<String>], font: Font, size: f32, h: f32, widths: &[f32], shade: bool) -> Result<(), Error> {
         let top = self.y;
+        if self.marks_placed < self.marks.len() {
+            self.place_marks(self.last(), top);
+        }
         let lh = size * LEADING;
         let mut x = MARGIN;
         for (i, lines) in cells.iter().enumerate() {
@@ -1516,6 +1779,9 @@ impl<'a> Layout<'a> {
         if self.y - h < MARGIN && !self.at_top() {
             self.new_page()?;
         }
+        if self.marks_placed < self.marks.len() {
+            self.place_marks(self.last(), self.y);
+        }
         // Every block owns its own `Image`, so a pointer-identity lookup never hits: one XObject per block.
         self.images.push(img);
         self.image_bytes += match &img.data {
@@ -1529,6 +1795,7 @@ impl<'a> Layout<'a> {
         let side = |v: f32| if v >= 0.01 { format!("{v:.2}") } else { format!("{v}") };
         let op = format!("q {} 0 0 {} {:.2} {:.2} cm /Im{} Do Q\n", side(w), side(h), MARGIN, y, idx + 1);
         self.append(op.as_bytes())?;
+        self.quad(self.last(), MARGIN, y, MARGIN + w, y + h);
         self.y = y - 8.0;
         self.check_size()
     }
@@ -1614,6 +1881,34 @@ impl<'a> Layout<'a> {
             if let Some(l) = &m.language {
                 catalog.push_str(&format!(" /Lang {}", pdf_text_string(l)));
             }
+        }
+        // Annotations, then the outline root and its items, are numbered after the XMP stream.
+        let nav_first = next_id + has_dates as usize + self.metadata.is_some() as usize;
+        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+        for (k, q) in self.quads.iter().enumerate() {
+            match groups.last_mut() {
+                Some(g) if self.quads[g.start].link == q.link && self.quads[g.start].page == q.page => g.end = k + 1,
+                _ => groups.push(k..k + 1),
+            }
+        }
+        let mut page_annots: Vec<String> = Vec::new();
+        if !groups.is_empty() {
+            page_annots.resize(self.pages.len(), String::new());
+            for (k, g) in groups.iter().enumerate() {
+                page_annots[self.quads[g.start].page].push_str(&format!("{} 0 R ", nav_first + k));
+            }
+        }
+        let bookmarks: Vec<(&str, (usize, f32), u8)> = self
+            .marks
+            .iter()
+            .filter_map(|m| match m.kind {
+                MarkKind::Bookmark { title, level } => Some((title, m.place, level)),
+                MarkKind::Anchor(_) => None,
+            })
+            .collect();
+        let outline_root = nav_first + groups.len();
+        if !bookmarks.is_empty() {
+            catalog.push_str(&format!(" /Outlines {outline_root} 0 R /PageMode /UseOutlines"));
         }
         catalog.push_str(" >>");
         w.obj(1, catalog.into_bytes());
@@ -1709,11 +2004,15 @@ impl<'a> Layout<'a> {
             let data = deflate(&p.content);
             w.stream(cid, format!("<< /Filter /FlateDecode /Length {} >>", data.len()), data);
             let xo: String = p.images.iter().map(|&k| format!("/Im{} {} 0 R ", k + 1, first_image + k)).collect();
+            let annots = match page_annots.get(i) {
+                Some(s) if !s.is_empty() => format!(" /Annots [{}]", s.trim_end()),
+                _ => String::new(),
+            };
             w.obj(
                 cid + 1,
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << /Font << {}>> /XObject << {}>> >> >>",
-                    PAGE_W, PAGE_H, cid, fonts, xo
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << /Font << {}>> /XObject << {}>> >>{} >>",
+                    PAGE_W, PAGE_H, cid, fonts, xo, annots
                 )
                 .into_bytes(),
             );
@@ -1732,6 +2031,105 @@ impl<'a> Layout<'a> {
             }
             let xmp = m.xmp().into_bytes();
             w.stream(xmp_id, format!("<< /Type /Metadata /Subtype /XML /Length {} >>", xmp.len()), xmp);
+        }
+        let dest = |(page, y): (usize, f32)| format!("[{} 0 R /XYZ 0 {:.2} null]", first_page + 2 * page + 1, y);
+        if !groups.is_empty() {
+            let anchors: BTreeMap<&str, (usize, f32)> = self
+                .marks
+                .iter()
+                .filter_map(|m| match m.kind {
+                    MarkKind::Anchor(n) => Some((n, m.place)),
+                    MarkKind::Bookmark { .. } => None,
+                })
+                .collect();
+            for (k, g) in groups.iter().enumerate() {
+                let qs = &self.quads[g.clone()];
+                let (x0, y0, x1, y1) = qs.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, q| (a.0.min(q.x0), a.1.min(q.y0), a.2.max(q.x1), a.3.max(q.y1)));
+                let points: String = qs
+                    .iter()
+                    .map(|q| format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} ", q.x0, q.y1, q.x1, q.y1, q.x0, q.y0, q.x1, q.y0))
+                    .collect();
+                let target = match self.links[qs[0].link] {
+                    Link::Uri(u) => format!("/A << /S /URI /URI {} >>", pdf_text_string(u)),
+                    Link::Anchor(n) => format!("/Dest {}", dest(anchors[n.as_str()])),
+                };
+                w.obj(
+                    nav_first + k,
+                    format!(
+                        "<< /Type /Annot /Subtype /Link /Rect [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] /QuadPoints [{}] /Border [0 0 0] {target} >>",
+                        points.trim_end()
+                    )
+                    .into_bytes(),
+                );
+            }
+        }
+        if !bookmarks.is_empty() {
+            // Every item with children is open, so an item's /Count is its number of descendants.
+            #[derive(Clone, Default)]
+            struct Node {
+                parent: Option<usize>,
+                first: Option<usize>,
+                last: Option<usize>,
+                prev: Option<usize>,
+                next: Option<usize>,
+                count: usize,
+            }
+            let mut nodes = vec![Node::default(); bookmarks.len()];
+            let (mut root_first, mut root_last) = (None, None);
+            let mut stack: Vec<usize> = Vec::new();
+            for (i, (_, _, level)) in bookmarks.iter().enumerate() {
+                // `check_nav` made every level at most one deeper than the one before, so the stack is deep enough.
+                stack.truncate(usize::from(*level) - 1);
+                for &a in &stack {
+                    nodes[a].count += 1;
+                }
+                let parent = stack.last().copied();
+                let prev = match parent {
+                    Some(p) => nodes[p].last,
+                    None => root_last,
+                };
+                nodes[i].parent = parent;
+                nodes[i].prev = prev;
+                if let Some(pv) = prev {
+                    nodes[pv].next = Some(i);
+                }
+                match parent {
+                    Some(p) => {
+                        nodes[p].first.get_or_insert(i);
+                        nodes[p].last = Some(i);
+                    }
+                    None => {
+                        root_first.get_or_insert(i);
+                        root_last = Some(i);
+                    }
+                }
+                stack.push(i);
+            }
+            let id = |j: usize| outline_root + 1 + j;
+            w.obj(
+                outline_root,
+                format!(
+                    "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {} >>",
+                    id(root_first.unwrap()),
+                    id(root_last.unwrap()),
+                    bookmarks.len()
+                )
+                .into_bytes(),
+            );
+            for (i, (title, place, _)) in bookmarks.iter().enumerate() {
+                let n = &nodes[i];
+                let mut d = format!("<< /Title {} /Parent {} 0 R", pdf_text_string(title), n.parent.map_or(outline_root, id));
+                for (key, v) in [("Prev", n.prev), ("Next", n.next)] {
+                    if let Some(j) = v {
+                        d.push_str(&format!(" /{key} {} 0 R", id(j)));
+                    }
+                }
+                if let (Some(f), Some(l)) = (n.first, n.last) {
+                    d.push_str(&format!(" /First {} 0 R /Last {} 0 R /Count {}", id(f), id(l), n.count));
+                }
+                d.push_str(&format!(" /Dest {} >>", dest(*place)));
+                w.obj(id(i), d.into_bytes());
+            }
         }
         Ok(w.finish(info_id))
     }

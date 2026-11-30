@@ -7,3 +7,8 @@ dictionary); like the others they are the unmodified files from the same commit,
 https://raw.githubusercontent.com/pdf-association/arlington-pdf-model/cdc485e4238c55bbd6204f6fda31997245d54b71/tsv/latest/.
 The models they link to for keys this crate never writes (e.g. filters, decode parameters, file
 specifications, ArrayOfStringsText) are not included, as for Stream.tsv.
+ArrayOfAnnots.tsv, AnnotLink.tsv, ActionURI.tsv, ArrayOfQuadPoints.tsv, ArrayOf_4AnnotBorderCharacteristics.tsv,
+DestXYZArray.tsv, Outline.tsv and OutlineItem.tsv were added for hyperlinks and bookmarks (link annotations, the
+URI action, the destination array and the outline tree); like the others they are the unmodified files from the
+same commit. The other annotation, action and destination models that these link to are not included: the
+candidate lists name subtypes this crate never writes, and the test harness needs only one candidate to be present.

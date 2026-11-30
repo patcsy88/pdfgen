@@ -174,6 +174,34 @@ int32_t pdfgen_doc_set_page_band_style(PdfgenDoc *doc, int32_t band, int32_t fon
  * stay). */
 int32_t pdfgen_doc_set_page_numbering(PdfgenDoc *doc, uint32_t first_page_number, int32_t skip_first_page);
 
+/* Link kinds for pdfgen_doc_link_last(). */
+#define PDFGEN_LINK_URI    0
+#define PDFGEN_LINK_ANCHOR 1
+
+/* Names the place of the next content (the top of its first line, a table's first row or an image) so a link
+ * can point at it. Add it before the block it names. name is 1 to 64 bytes of A-Z a-z 0-9 . _ -, unique in the
+ * document. The name is checked by pdfgen_doc_render(), which fails with PDFGEN_ERR_CORE for a bad or repeated
+ * name.
+ * Errors: NULL doc or name (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8). */
+int32_t pdfgen_doc_add_anchor(PdfgenDoc *doc, const char *name);
+
+/* Adds a bookmark, an entry of the outline a viewer shows, for the place of the next content. level is 1 to
+ * 8: the first bookmark is level 1 and each next one is at most one deeper than the one before. title is
+ * 1 to 1024 bytes of UTF-8 without control characters other than TAB, LF and CR. The title and the level order
+ * are checked by pdfgen_doc_render(), which fails with PDFGEN_ERR_CORE.
+ * Errors: NULL doc or title (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); a level outside 1 to 8
+ * (PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_add_bookmark(PdfgenDoc *doc, const char *title, int32_t level);
+
+/* Makes the most recently added text or image block a link: all of it is clickable. kind is a PDFGEN_LINK_*
+ * id. For PDFGEN_LINK_URI, target is 1 to 2048 bytes of printable ASCII (percent-encode a space or a
+ * non-ASCII character) with the scheme http, https or mailto. For PDFGEN_LINK_ANCHOR it is the name of an
+ * anchor, added before or after the block; pdfgen_doc_render() fails with PDFGEN_ERR_CORE if there is none.
+ * Errors: NULL doc or target (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); an unknown kind, a rejected
+ * target, no block, a last block that is not text or an image, or one that is already a link (PDFGEN_ERR_ARG;
+ * the document is unchanged and the message is in pdfgen_last_error()). */
+int32_t pdfgen_doc_link_last(PdfgenDoc *doc, int32_t kind, const char *target);
+
 /* Starts a new page. */
 int32_t pdfgen_doc_add_page_break(PdfgenDoc *doc);
 

@@ -575,3 +575,82 @@ fn headers_and_footers_through_the_c_abi() {
         pdfgen_doc_free(doc);
     }
 }
+
+#[test]
+fn links_and_bookmarks_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let t = cs("body");
+        let plain = {
+            assert_eq!(pdfgen_doc_add_text(doc, t.as_ptr(), 0, 12.0), PDFGEN_OK);
+            render(doc)
+        };
+
+        // Link the text, name a place on page 2, bookmark it, and link to it from page 2.
+        assert_eq!(pdfgen_doc_link_last(doc, PDFGEN_LINK_URI, cs("https://example.com/x").as_ptr()), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_add_page_break(doc), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_anchor(doc, cs("second").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_bookmark(doc, cs("Second page").as_ptr(), 1), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(doc, t.as_ptr(), 0, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(doc, cs("jump").as_ptr(), 0, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_link_last(doc, PDFGEN_LINK_ANCHOR, cs("second").as_ptr()), PDFGEN_OK, "{}", last_error());
+        let bytes = render(doc);
+        assert_ne!(bytes, plain);
+        let text = qdf_text("ffi_links", &bytes);
+        assert!(text.contains("/Subtype /Link"), "{text}");
+        assert!(text.contains("/URI (https://example.com/x)"));
+        assert!(text.contains("/Title (Second page)"));
+        assert!(text.contains("/PageMode /UseOutlines"));
+        assert_eq!(text.matches("/Subtype /Link").count(), 2);
+
+        // Rejected links leave the document unchanged and say why.
+        let kept = render(doc);
+        assert_eq!(pdfgen_doc_link_last(doc, PDFGEN_LINK_URI, cs("http://again").as_ptr()), PDFGEN_ERR_ARG, "already a link");
+        assert!(last_error().contains("bad link"), "{}", last_error());
+        assert_eq!(pdfgen_doc_link_last(doc, 2, cs("http://a").as_ptr()), PDFGEN_ERR_ARG, "unknown kind");
+        assert_eq!(pdfgen_doc_link_last(doc, -1, cs("http://a").as_ptr()), PDFGEN_ERR_ARG);
+        assert_eq!(render(doc), kept);
+        let fresh = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_link_last(fresh, PDFGEN_LINK_URI, cs("http://a").as_ptr()), PDFGEN_ERR_ARG, "no block");
+        assert_eq!(pdfgen_doc_add_text(fresh, t.as_ptr(), 0, 12.0), PDFGEN_OK);
+        for bad in ["javascript:alert(1)", "example.com", "http:", "http://a b", "http://caf\u{e9}", ""] {
+            assert_eq!(pdfgen_doc_link_last(fresh, PDFGEN_LINK_URI, cs(bad).as_ptr()), PDFGEN_ERR_ARG, "{bad:?}");
+        }
+        assert_eq!(pdfgen_doc_link_last(fresh, PDFGEN_LINK_ANCHOR, cs("bad name").as_ptr()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_page_break(fresh), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_link_last(fresh, PDFGEN_LINK_URI, cs("http://a").as_ptr()), PDFGEN_ERR_ARG, "page break");
+
+        // Argument errors.
+        let invalid = [0xffu8, 0];
+        assert_eq!(pdfgen_doc_add_anchor(ptr::null_mut(), cs("a").as_ptr()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_anchor(fresh, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_anchor(fresh, invalid.as_ptr().cast()), PDFGEN_ERR_UTF8);
+        assert_eq!(pdfgen_doc_add_bookmark(ptr::null_mut(), cs("a").as_ptr(), 1), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_bookmark(fresh, ptr::null(), 1), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_bookmark(fresh, invalid.as_ptr().cast(), 1), PDFGEN_ERR_UTF8);
+        for level in [-1, 0, 9, 256, i32::MAX] {
+            assert_eq!(pdfgen_doc_add_bookmark(fresh, cs("a").as_ptr(), level), PDFGEN_ERR_ARG, "level {level}");
+        }
+        assert_eq!(pdfgen_doc_link_last(ptr::null_mut(), PDFGEN_LINK_URI, cs("http://a").as_ptr()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_link_last(fresh, PDFGEN_LINK_URI, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_link_last(fresh, PDFGEN_LINK_URI, invalid.as_ptr().cast()), PDFGEN_ERR_UTF8);
+
+        // What only render can see fails render with the core error.
+        let broken = |build: &dyn Fn(*mut PdfgenDoc)| {
+            let d = pdfgen_doc_new();
+            build(d);
+            let mut data = ptr::null_mut();
+            let mut len = 0usize;
+            let rc = pdfgen_doc_render(d, &mut data, &mut len);
+            pdfgen_doc_free(d);
+            rc
+        };
+        assert_eq!(broken(&|d| { pdfgen_doc_add_anchor(d, cs("a").as_ptr()); pdfgen_doc_add_anchor(d, cs("a").as_ptr()); }), PDFGEN_ERR_CORE, "duplicate anchor");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_text(d, t.as_ptr(), 0, 12.0); pdfgen_doc_link_last(d, PDFGEN_LINK_ANCHOR, cs("nowhere").as_ptr()); }), PDFGEN_ERR_CORE, "missing anchor");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_bookmark(d, cs("a").as_ptr(), 2); }), PDFGEN_ERR_CORE, "first bookmark level 2");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_bookmark(d, cs("").as_ptr(), 1); }), PDFGEN_ERR_CORE, "empty title");
+
+        pdfgen_doc_free(fresh);
+        pdfgen_doc_free(doc);
+    }
+}

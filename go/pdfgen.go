@@ -38,6 +38,9 @@ void pdfgen_table_free(PdfgenTable* t);
 int32_t pdfgen_table_set_header(PdfgenTable* t, char** cells, size_t n);
 int32_t pdfgen_table_add_row(PdfgenTable* t, char** cells, size_t n);
 int32_t pdfgen_doc_add_table(PdfgenDoc* doc, PdfgenTable* t);
+int32_t pdfgen_doc_add_anchor(PdfgenDoc* doc, char* name);
+int32_t pdfgen_doc_add_bookmark(PdfgenDoc* doc, char* title, int32_t level);
+int32_t pdfgen_doc_link_last(PdfgenDoc* doc, int32_t kind, char* target);
 int32_t pdfgen_doc_render(PdfgenDoc* doc, uint8_t** out_data, size_t* out_len);
 void pdfgen_buffer_free(uint8_t* data, size_t len);
 */
@@ -584,6 +587,67 @@ func (d *Document) AddTable(t *Table) error {
 		return t.use(func(th *C.PdfgenTable) error {
 			return call(func() C.int32_t { return C.pdfgen_doc_add_table(dh, th) })
 		})
+	})
+}
+
+// AddAnchor adds a named destination at the place of the next content, for LinkLastToAnchor. The name
+// rules (a name is checked when the document is rendered) are those of the core: Render fails with a
+// *Error with code -4 for a bad or duplicate name. Invalid UTF-8 is a *Error with code -2. A name that
+// contains a NUL character is rejected before any native call with a plain error (not a *Error).
+func (d *Document) AddAnchor(name string) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(name, "anchor name")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t { return C.pdfgen_doc_add_anchor(h, c) })
+	})
+}
+
+// AddBookmark adds an entry of the outline a viewer shows, for the place of the next content. level is 1
+// to 8: the first bookmark is level 1 and each next one is at most one deeper than the one before. A level
+// outside 1 to 8 is a *Error with code -3 and nothing is added. The title (1 to 1024 bytes of UTF-8
+// without control characters other than TAB, LF and CR) and the level order are checked by Render, which
+// fails with a *Error with code -4. A title that contains a NUL character is rejected before any native
+// call with a plain error (not a *Error).
+func (d *Document) AddBookmark(title string, level int) error {
+	if level < math.MinInt32 || level > math.MaxInt32 {
+		return &Error{Code: errArg, Message: "bookmark level must be 1 to 8"}
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(title, "bookmark title")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t { return C.pdfgen_doc_add_bookmark(h, c, C.int32_t(level)) })
+	})
+}
+
+// LinkLastToURI makes the most recently added text or image block a link to uri: all of it is clickable.
+// uri is 1 to 2048 bytes of printable ASCII (percent-encode a space or a non-ASCII character) with an
+// allowed scheme. A rejected uri, no block, a last block that is not text or an image, or one that is
+// already a link is a *Error with code -3 whose message says why; the document is unchanged.
+func (d *Document) LinkLastToURI(uri string) error {
+	return d.linkLast(0, uri, "uri")
+}
+
+// LinkLastToAnchor makes the most recently added text or image block a link to the anchor name, added
+// with AddAnchor before or after the block; Render fails with a *Error with code -4 if there is none. The
+// errors of LinkLastToURI apply.
+func (d *Document) LinkLastToAnchor(name string) error {
+	return d.linkLast(1, name, "anchor name")
+}
+
+func (d *Document) linkLast(kind int32, target, what string) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(target, what)
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t { return C.pdfgen_doc_link_last(h, C.int32_t(kind), c) })
 	})
 }
 

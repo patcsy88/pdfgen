@@ -47,6 +47,14 @@ internal static partial class Native
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_add_page_break(IntPtr doc);
 
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_add_anchor(IntPtr doc, IntPtr utf8Name);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_bookmark(IntPtr doc, IntPtr utf8Title, int level);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_link_last(IntPtr doc, int kind, IntPtr utf8Target);
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int pdfgen_doc_add_image_raw(
         IntPtr doc, uint width, uint height, uint channels, byte[] data, UIntPtr len, float widthPt);

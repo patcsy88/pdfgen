@@ -248,6 +248,8 @@ fn random_documents_render_to_valid_pdfs_or_documented_errors() {
                     Error::BadLimit(_) => "BadLimit",
                     Error::BadMetadata(_) => "BadMetadata",
                     Error::BadHeaderFooter(_) => "BadHeaderFooter",
+                    Error::BadLink(_) => "BadLink",
+                    Error::BadBookmark(_) => "BadBookmark",
                 }).or_default() += 1;
             }
             Ok(Ok(bytes)) => {

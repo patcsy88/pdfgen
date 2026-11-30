@@ -206,6 +206,78 @@ public final class PdfDocument extends NativeHandle {
         return this;
     }
 
+    /**
+     * Names the place of the next content as a target for {@link #linkLastToAnchor(String)}. The name rules are
+     * checked when the document is rendered.
+     *
+     * @throws NullPointerException if {@code name} is null
+     * @throws IllegalArgumentException if {@code name} contains a NUL character
+     */
+    public PdfDocument addAnchor(String name) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment c = utf8(arena, name, "name");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddAnchor(h.handle, c));
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Adds a bookmark, an entry of the outline a viewer shows, for the place of the next content. The first bookmark
+     * is level 1 and each next one is at most one level deeper than the one before; the title and this order are
+     * checked when the document is rendered ({@link PdfException} with code -4).
+     *
+     * @param level 1 to 8
+     * @throws NullPointerException if {@code title} is null
+     * @throws IllegalArgumentException if {@code title} contains a NUL character
+     * @throws PdfException with code -3 if {@code level} is outside 1 to 8
+     */
+    public PdfDocument addBookmark(String title, int level) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment c = utf8(arena, title, "title");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddBookmark(h.handle, c, level));
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Makes the most recently added text or image block a link to an external URI. A block takes one link.
+     *
+     * @throws NullPointerException if {@code uri} is null
+     * @throws IllegalArgumentException if {@code uri} contains a NUL character
+     * @throws PdfException with code -3 if there is no block, the block is already linked or the URI is rejected
+     *     (for example a {@code javascript:} URI)
+     */
+    public PdfDocument linkLastToUri(String uri) {
+        return linkLast(Native.LINK_URI, uri, "uri");
+    }
+
+    /**
+     * Makes the most recently added text or image block a link to an anchor added with {@link #addAnchor(String)},
+     * before or after the block. {@link #render()} throws {@link PdfException} with code -4 if there is no such
+     * anchor.
+     *
+     * @throws NullPointerException if {@code name} is null
+     * @throws IllegalArgumentException if {@code name} contains a NUL character
+     * @throws PdfException with code -3 if there is no block or the block is already linked
+     */
+    public PdfDocument linkLastToAnchor(String name) {
+        return linkLast(Native.LINK_ANCHOR, name, "name");
+    }
+
+    private PdfDocument linkLast(int kind, String target, String what) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment c = utf8(arena, target, what);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docLinkLast(h.handle, kind, c));
+            }
+        }
+        return this;
+    }
+
     /** {@code YYYY-MM-DDTHH:MM:SS} plus {@code Z} or {@code +HH:MM}, truncated to the second; null stays null. */
     private static String iso8601(OffsetDateTime t) {
         if (t == null) {

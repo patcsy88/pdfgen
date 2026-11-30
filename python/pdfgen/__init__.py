@@ -418,6 +418,50 @@ class PdfDocument(_Handle):
             _check(_n.doc_set_page_numbering(h, first, 1 if skip_first_page else 0))
         return self
 
+    def add_anchor(self, name: str) -> PdfDocument:
+        """Names the current position, as a target for `link_last_to_anchor`.
+
+        The name rules (and duplicates) are checked by `render`, which raises PdfError (code -4) for a bad
+        one. A `name` that is not str, or that contains NUL, raises TypeError / ValueError.
+        """
+        data = _utf8(name, "name")
+        with self._use() as h:
+            _check(_n.doc_add_anchor(h, data))
+        return self
+
+    def add_bookmark(self, title: str, level: int) -> PdfDocument:
+        """Adds an outline entry pointing at the current position, nested at `level` 1 to 8.
+
+        A `level` outside 1..8 raises PdfError (code -3) at once. The title and the level order (the first
+        bookmark must be level 1, a level may rise by one at a time) are checked by `render`, which raises
+        PdfError (code -4). A `title` that is not str, or that contains NUL, raises TypeError / ValueError.
+        """
+        data = _utf8(title, "title")
+        level_id = _enum_id(level, "level", "level")
+        with self._use() as h:
+            _check(_n.doc_add_bookmark(h, data, level_id))
+        return self
+
+    def link_last_to_uri(self, uri: str) -> PdfDocument:
+        """Makes the most recently added text or image block a link to `uri`.
+
+        No such block, a block that already has a link, or a rejected `uri` raises PdfError (code -3).
+        """
+        data = _utf8(uri, "uri")
+        with self._use() as h:
+            _check(_n.doc_link_last(h, _n.LINK_URI, data))
+        return self
+
+    def link_last_to_anchor(self, name: str) -> PdfDocument:
+        """Makes the most recently added text or image block a link to the anchor `name`.
+
+        Errors as for `link_last_to_uri`; an anchor that does not exist makes `render` raise PdfError (code -4).
+        """
+        data = _utf8(name, "name")
+        with self._use() as h:
+            _check(_n.doc_link_last(h, _n.LINK_ANCHOR, data))
+        return self
+
     def add_raw_image(
         self, width: int, height: int, channels: int, pixels: bytes | bytearray | memoryview, width_pt: float
     ) -> PdfDocument:

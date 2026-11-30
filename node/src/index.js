@@ -352,6 +352,56 @@ export class PdfDocument {
   }
 
   /**
+   * Places a named anchor at the current position in the flow, a target for `linkLastToAnchor`. `name` must be a
+   * string without NUL, else a TypeError is thrown before any native call. The name rules are checked by `render`,
+   * which throws a `PdfError` (code -4) for an invalid or duplicate name or a link to an unknown anchor.
+   * @param {string} name
+   */
+  addAnchor(name) {
+    const h = this.#h;
+    check(n.pdfgen_doc_add_anchor(h, requireString(name, 'name')));
+    return this;
+  }
+
+  /**
+   * Adds a bookmark (outline entry) for the current position. `level` is 1 to 8; a level outside that range throws
+   * a `PdfError` with code -3, a `level` that is not an int32 integer a `RangeError`, and a `title` that is not a
+   * string without NUL a TypeError, all before the document changes. `render` throws a `PdfError` (code -4) for an
+   * invalid title or if the first bookmark is not level 1 or a level jumps by more than one.
+   * @param {string} title
+   * @param {number} level
+   */
+  addBookmark(title, level) {
+    const h = this.#h;
+    const t = requireString(title, 'title');
+    requireInt32(level, 'level');
+    check(n.pdfgen_doc_add_bookmark(h, t, level));
+    return this;
+  }
+
+  /**
+   * Makes the most recently added text or image block a link to the external `uri`. Throws a `PdfError` with code
+   * -3 if there is no such block, it is already linked, or the URI is rejected (for example a `javascript:` URI).
+   * @param {string} uri
+   */
+  linkLastToUri(uri) {
+    const h = this.#h;
+    check(n.pdfgen_doc_link_last(h, 0, requireString(uri, 'uri')));
+    return this;
+  }
+
+  /**
+   * Makes the most recently added text or image block a link to the anchor `name`, added with `addAnchor` before
+   * or after it. Errors as for `linkLastToUri`; an unknown anchor is reported by `render` (`PdfError`, code -4).
+   * @param {string} name
+   */
+  linkLastToAnchor(name) {
+    const h = this.#h;
+    check(n.pdfgen_doc_link_last(h, 1, requireString(name, 'name')));
+    return this;
+  }
+
+  /**
    * Sets the font and size of one band (default Helvetica, 9 pt); `band` is a `Band` value. `font` is a `Font`
    * value or a `CustomFont` returned by `addFont` on this same document, as for `addText`; a `CustomFont` from
    * another document throws a TypeError. `size` is 1 to 20 points. A `band` that is not an int32 integer throws a

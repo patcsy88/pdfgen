@@ -51,6 +51,9 @@ export const n = {
   pdfgen_doc_set_limit: lib.func('int pdfgen_doc_set_limit(void *doc, int limit, size_t value)'),
   pdfgen_doc_set_metadata: lib.func('int pdfgen_doc_set_metadata(void *doc, int field, const char *value)'),
   pdfgen_doc_set_page_text: lib.func('int pdfgen_doc_set_page_text(void *doc, int slot, const char *text)'),
+  pdfgen_doc_add_anchor: lib.func('int pdfgen_doc_add_anchor(void *doc, const char *name)'),
+  pdfgen_doc_add_bookmark: lib.func('int pdfgen_doc_add_bookmark(void *doc, const char *title, int level)'),
+  pdfgen_doc_link_last: lib.func('int pdfgen_doc_link_last(void *doc, int kind, const char *target)'),
   pdfgen_doc_set_page_band_style: lib.func('int pdfgen_doc_set_page_band_style(void *doc, int band, int font, float size)'),
   pdfgen_doc_set_page_numbering: lib.func(
     'int pdfgen_doc_set_page_numbering(void *doc, uint32_t first_page_number, int skip_first_page)',

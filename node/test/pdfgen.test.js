@@ -953,6 +953,97 @@ describe('page headers and footers', () => {
   });
 });
 
+describe('links and bookmarks', () => {
+  const argError = (e) => e instanceof PdfError && e.code === -3;
+  const coreError = (e) => e instanceof PdfError && e.code === -4;
+  const withDoc = (fn) => {
+    const doc = new PdfDocument();
+    try {
+      fn(doc);
+    } finally {
+      doc.dispose();
+    }
+  };
+
+  it('renders URI links, anchors, anchor links and bookmarks', () => {
+    withDoc((doc) => {
+      assert.strictEqual(doc.addBookmark('Chapter One', 1), doc);
+      assert.strictEqual(doc.addText('Visit the site'), doc);
+      assert.strictEqual(doc.linkLastToUri('https://example.com/a'), doc);
+      assert.strictEqual(doc.addAnchor('target'), doc);
+      doc.addBookmark('Section 1.1', 2).addPageBreak().addText('Jump back');
+      assert.strictEqual(doc.linkLastToAnchor('target'), doc);
+      const t = qdf(checked('links_bookmarks.pdf', doc.render()));
+      for (const s of ['/Subtype /Link', 'https://example.com/a', '/Title (Chapter One', '/Title (Section 1.1', '/Outlines']) {
+        assert.ok(t.includes(s), s);
+      }
+    });
+  });
+
+  it('rejects bad links and bookmark levels with code -3', () => {
+    withDoc((doc) => {
+      assert.throws(() => doc.linkLastToUri('https://example.com'), argError); // no block yet
+      doc.addText('x');
+      assert.throws(() => doc.linkLastToUri('javascript:alert(1)'), argError);
+      doc.linkLastToUri('https://example.com');
+      assert.throws(() => doc.linkLastToUri('https://example.org'), argError); // second link
+      assert.throws(() => doc.linkLastToAnchor('a'), argError);
+      assert.throws(() => doc.addBookmark('t', 0), argError);
+      assert.throws(() => doc.addBookmark('t', 9), argError);
+      checked('links_rejected.pdf', doc.render());
+    });
+  });
+
+  it('fails render with code -4 for an unknown anchor or a first bookmark of level 2', () => {
+    withDoc((doc) => {
+      doc.addText('x').linkLastToAnchor('missing');
+      assert.throws(() => doc.render(), coreError);
+    });
+    withDoc((doc) => {
+      doc.addBookmark('Deep', 2).addText('x');
+      assert.throws(() => doc.render(), coreError);
+    });
+  });
+
+  it('checks argument types before calling native', () => {
+    withDoc((doc) => {
+      doc.addText('x');
+      for (const bad of [null, undefined, 5]) {
+        assert.throws(() => doc.addAnchor(bad), TypeError);
+        assert.throws(() => doc.addBookmark(bad, 1), TypeError);
+        assert.throws(() => doc.linkLastToUri(bad), TypeError);
+        assert.throws(() => doc.linkLastToAnchor(bad), TypeError);
+      }
+      assert.throws(() => doc.addAnchor('a\0b'), TypeError);
+      for (const bad of [1.5, Number.NaN, '1', 2 ** 31, 1n]) {
+        assert.throws(() => doc.addBookmark('t', bad), RangeError, String(bad));
+      }
+      // The failed calls did not link the block: a valid link still works.
+      doc.linkLastToUri('https://example.com');
+      checked('links_types.pdf', doc.render());
+    });
+  });
+
+  it('renders byte-identically after only rejected link and bookmark calls', () => {
+    withDoc((doc) => {
+      doc.addText('plain').addPageBreak().addText('text');
+      const before = doc.render();
+      assert.throws(() => doc.linkLastToUri('javascript:alert(1)'), argError);
+      assert.throws(() => doc.addBookmark('t', 0), argError);
+      assert.ok(before.equals(doc.render()));
+    });
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.addAnchor('a'), /disposed/);
+    assert.throws(() => doc.addBookmark('t', 1), /disposed/);
+    assert.throws(() => doc.linkLastToUri('https://example.com'), /disposed/);
+    assert.throws(() => doc.linkLastToAnchor('a'), /disposed/);
+  });
+});
+
 function checkedBuf(name, pdf) {
   checked(name, pdf);
   return pdf;

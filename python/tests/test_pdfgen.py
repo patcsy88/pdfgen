@@ -908,6 +908,100 @@ class HeaderFooterTests(unittest.TestCase):
                 call()
 
 
+class LinkBookmarkTests(unittest.TestCase):
+    def test_links_anchors_and_bookmarks_are_rendered(self):
+        with PdfDocument() as doc:
+            self.assertIs(doc.add_text("Visit the site").link_last_to_uri("https://example.com/x"), doc)
+            self.assertIs(doc.add_bookmark("Intro chapter", 1), doc)
+            self.assertIs(doc.add_anchor("target"), doc)
+            doc.add_text("Target text").add_page_break()
+            doc.add_bookmark("Sub part", 2)
+            self.assertIs(doc.add_text("Go back").link_last_to_anchor("target"), doc)
+            text = qdf(checked("links_bookmarks.pdf", doc.render()))
+        self.assertIn("/Subtype /Link", text)
+        self.assertIn("https://example.com/x", text)
+        self.assertIn("/Title (Intro chapter", text)
+        self.assertIn("/Title (Sub part", text)
+        self.assertIn("/Outlines", text)
+
+    def test_a_document_without_them_renders_identically(self):
+        with PdfDocument() as doc:
+            doc.add_text("plain").add_page_break().add_text("text")
+            before = doc.render()
+            with self.assertRaises(PdfError):
+                doc.link_last_to_uri("javascript:alert(1)")
+            for level in (0, 9):
+                with self.assertRaises(PdfError):
+                    doc.add_bookmark("t", level)
+            after = doc.render()
+        self.assertEqual(after, before)
+        for needle in (b"/Outlines", b"/Annots", b"/Subtype /Link"):
+            self.assertNotIn(needle, before)
+
+    def test_rejected_calls_raise_with_the_abi_error_code(self):
+        with PdfDocument() as doc:
+            with self.assertRaises(PdfError) as cm:
+                doc.link_last_to_uri("https://example.com")  # no block yet
+            self.assertEqual(cm.exception.code, -3)
+            self.assertTrue(str(cm.exception))
+            doc.add_text("x")
+            with self.assertRaises(PdfError) as cm:
+                doc.link_last_to_uri("javascript:alert(1)")
+            self.assertEqual(cm.exception.code, -3)
+            self.assertTrue(str(cm.exception))
+            doc.link_last_to_uri("https://example.com")
+            with self.assertRaises(PdfError) as cm:
+                doc.link_last_to_anchor("a")  # second link on the same block
+            self.assertEqual(cm.exception.code, -3)
+            for level in (0, 9):
+                with self.subTest(level=level), self.assertRaises(PdfError) as cm:
+                    doc.add_bookmark("t", level)
+                self.assertEqual(cm.exception.code, -3)
+                self.assertTrue(str(cm.exception))
+
+    def test_render_time_errors_use_the_core_error_code(self):
+        with PdfDocument() as doc:
+            doc.add_text("x").link_last_to_anchor("missing")
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+        with PdfDocument() as doc:
+            doc.add_bookmark("Starts at two", 2).add_text("x")
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+
+    def test_argument_checks(self):
+        with PdfDocument() as doc:
+            doc.add_text("x")
+            for call in (
+                lambda: doc.add_anchor(None),
+                lambda: doc.add_bookmark(None, 1),
+                lambda: doc.link_last_to_uri(None),
+                lambda: doc.link_last_to_anchor(None),
+            ):
+                with self.assertRaises(TypeError):
+                    call()
+            with self.assertRaises(ValueError):
+                doc.add_anchor("a\0b")
+            with self.assertRaises(ValueError):
+                doc.add_bookmark("t", True)
+            with self.assertRaises(ValueError):
+                doc.add_bookmark("t", 2**31)
+
+    def test_closed_document_raises(self):
+        doc = PdfDocument()
+        doc.close()
+        for call in (
+            lambda: doc.add_anchor("a"),
+            lambda: doc.add_bookmark("t", 1),
+            lambda: doc.link_last_to_uri("https://example.com"),
+            lambda: doc.link_last_to_anchor("a"),
+        ):
+            with self.assertRaisesRegex(ValueError, "closed"):
+                call()
+
+
 class LibraryPathTests(unittest.TestCase):
     """The default library path is used only for the real checkout layout <repo>/python/pdfgen."""
 

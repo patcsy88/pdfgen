@@ -59,6 +59,11 @@ final class Native {
     private final MethodHandle docSetPageText;
     private final MethodHandle docSetPageBandStyle;
     private final MethodHandle docSetPageNumbering;
+    private final MethodHandle docAddAnchor;
+    private final MethodHandle docAddBookmark;
+    private final MethodHandle docLinkLast;
+    static final int LINK_URI = 0;
+    static final int LINK_ANCHOR = 1;
     private final MethodHandle docSetMetadata;
     private final MethodHandle docAddPageBreak;
     private final MethodHandle docAddImageRaw;
@@ -98,6 +103,11 @@ final class Native {
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_FLOAT));
         docSetPageNumbering = handle("pdfgen_doc_set_page_numbering",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT));
+        docAddAnchor = handle("pdfgen_doc_add_anchor", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        docAddBookmark = handle("pdfgen_doc_add_bookmark",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
+        docLinkLast = handle("pdfgen_doc_link_last",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
         docAddPageBreak = handle("pdfgen_doc_add_page_break", FunctionDescriptor.of(JAVA_INT, ADDRESS));
         docAddImageRaw = handle("pdfgen_doc_add_image_raw", FunctionDescriptor.of(
                 JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_LONG, JAVA_FLOAT));
@@ -179,6 +189,30 @@ final class Native {
     int docSetPageNumbering(MemorySegment doc, int firstPageNumber, int skipFirstPage) {
         try {
             return (int) docSetPageNumbering.invokeExact(doc, firstPageNumber, skipFirstPage);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddAnchor(MemorySegment doc, MemorySegment name) {
+        try {
+            return (int) docAddAnchor.invokeExact(doc, name);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddBookmark(MemorySegment doc, MemorySegment title, int level) {
+        try {
+            return (int) docAddBookmark.invokeExact(doc, title, level);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docLinkLast(MemorySegment doc, int kind, MemorySegment target) {
+        try {
+            return (int) docLinkLast.invokeExact(doc, kind, target);
         } catch (Throwable t) {
             throw rethrow(t);
         }

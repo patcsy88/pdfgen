@@ -402,6 +402,80 @@ public sealed class PdfDocument : IDisposable
     }
 
     /// <summary>
+    /// Names the place of the next content (the top of the next text block, table or image, or the current
+    /// position if none follows) so <see cref="LinkLastToAnchor"/> can point at it, forward or backward. Add the
+    /// anchor before the block it names. A name is 1 to 64 characters of <c>A-Z a-z 0-9 . _ -</c> and unique;
+    /// <see cref="Render"/> throws <see cref="PdfException"/> otherwise. A null name throws
+    /// <see cref="ArgumentNullException"/>; a name containing NUL throws <see cref="ArgumentException"/>.
+    /// </summary>
+    public PdfDocument AddAnchor(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        Interop.NoNul(name, nameof(name));
+        lock (_gate)
+        {
+            var h = Handle;
+            var p = Marshal.StringToCoTaskMemUTF8(name);
+            try { Interop.Check(Native.pdfgen_doc_add_anchor(h, p)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a bookmark for the place of the next content. The level is 1 to 8, else <see cref="PdfException"/>
+    /// (code -3) at once. The title (1 to 1024 bytes, no control character except TAB, LF, CR) and the level
+    /// order (the first bookmark is level 1; a level is at most one more than the previous) are checked by
+    /// <see cref="Render"/>, which throws <see cref="PdfException"/>. A null title throws
+    /// <see cref="ArgumentNullException"/>; a title containing NUL throws <see cref="ArgumentException"/>.
+    /// </summary>
+    public PdfDocument AddBookmark(string title, int level)
+    {
+        ArgumentNullException.ThrowIfNull(title);
+        Interop.NoNul(title, nameof(title));
+        lock (_gate)
+        {
+            var h = Handle;
+            var p = Marshal.StringToCoTaskMemUTF8(title);
+            try { Interop.Check(Native.pdfgen_doc_add_bookmark(h, p, level)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Makes the most recently added text or image block a link to an external address. The URI is 1 to 2048
+    /// printable ASCII bytes with scheme http, https or mailto. Throws <see cref="PdfException"/> (code -3) and
+    /// changes nothing if the URI is rejected, there is no such block or it is already a link. A null URI throws
+    /// <see cref="ArgumentNullException"/>; a URI containing NUL throws <see cref="ArgumentException"/>.
+    /// </summary>
+    public PdfDocument LinkLastToUri(string uri) => LinkLast(0, uri, nameof(uri));
+
+    /// <summary>
+    /// Makes the most recently added text or image block a link to an anchor of this document, added before or
+    /// after it with <see cref="AddAnchor"/>. A name that never appears is found only at <see cref="Render"/>,
+    /// which throws <see cref="PdfException"/>. Otherwise as <see cref="LinkLastToUri"/>.
+    /// </summary>
+    public PdfDocument LinkLastToAnchor(string name) => LinkLast(1, name, nameof(name));
+
+    private PdfDocument LinkLast(int kind, string target, string paramName)
+    {
+        ArgumentNullException.ThrowIfNull(target, paramName);
+        Interop.NoNul(target, paramName);
+        lock (_gate)
+        {
+            var h = Handle;
+            var p = Marshal.StringToCoTaskMemUTF8(target);
+            try { Interop.Check(Native.pdfgen_doc_link_last(h, kind, p)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
     /// Adds a font to embed from the bytes of a TrueType file (a single font with glyf outlines; not CFF/OpenType,
     /// a collection or a variable font). The bytes are copied. The returned handle is valid for this document
     /// only; pass it to <see cref="AddText(string, PdfCustomFont, float)"/>. Only the glyphs the document uses are

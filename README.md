@@ -39,11 +39,11 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
   Python (3.10 and 3.13), Java and Go (1.24 and stable) on pushes to `main` and on pull requests.
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.6.0`.
+  `go get github.com/patcsy88/pdfgen/go@v0.7.0`.
 
 ### Release history
 
-The latest release is [v0.6.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.6.0) (2026-11-30). Earlier ones are
+The latest release is [v0.7.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.0) (2026-12-01). Earlier ones are
 [v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) (2026-11-29),
 [v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) (2026-11-29),
 [v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) (2026-11-29),
@@ -62,11 +62,16 @@ except that a rendered page's content never passes the content cap, where v0.3.0
 v0.5.0 adds document metadata (see [Metadata](#metadata)); it is a minor release because the public Rust API gained
 `Metadata`, `Timestamp`, `Document::set_metadata` and `Error::BadMetadata` (a `match` on `Error` that lists every
 variant must add an arm). A document that sets no metadata renders byte for byte as in v0.4.0.
-v0.6.0 adds headers, footers and page numbers (see [Headers, footers and page numbers](#headers-footers-and-page-numbers));
-it is a minor release because the public Rust API gained `Band`, `HeaderFooter`, `Document::set_header_footer` and
-`Error::BadHeaderFooter` (a `match` on `Error` that lists every variant must add an arm). A document that sets no
-header or footer text renders byte for byte as in v0.5.0.
-`git log v0.6.0..HEAD` lists anything pushed to `main` since.
+Version 0.6.0 (headers, footers and page numbers, see [Headers, footers and page numbers](#headers-footers-and-page-numbers))
+was never tagged: CI failed on its release commit, because a test wrote a custom-font PDF into a wrapper's
+`test-output/`, which the Arlington check cannot validate. Its changes are in v0.7.0.
+v0.7.0 adds headers, footers and page numbers, and hyperlinks and bookmarks (see [Hyperlinks and bookmarks](#hyperlinks-and-bookmarks));
+it is a minor release because the public Rust API gained `Band`, `HeaderFooter`, `Document::set_header_footer`,
+`Link`, `Block::Anchor`, `Block::Bookmark`, `Document::add_anchor`, `add_bookmark`, `link_last`, `Error::BadHeaderFooter`,
+`Error::BadLink` and `Error::BadBookmark` (a `match` on `Error` or `Block` that lists every variant must add an arm).
+A document that uses none of this renders byte for byte as in v0.5.0. The vendored Arlington models gained the
+annotation, action, destination and outline models these use.
+`git log v0.7.0..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
 |---|---|---|---|---|
@@ -393,7 +398,7 @@ doc.set_metadata(meta)?;
 
 ### Headers, footers and page numbers
 
-Since v0.6.0 a page can carry up to three one-line texts (left, centre, right) in a header band and three in a footer band, drawn inside the
+Since v0.7.0 (built as 0.6.0, which was never tagged) a page can carry up to three one-line texts (left, centre, right) in a header band and three in a footer band, drawn inside the
 50 pt margin: the header baseline is 30 pt below the top edge, the footer baseline 30 pt above the bottom edge. The
 body text area does not change, and a document that sets no text renders as before. A text is at most 1024 bytes
 of UTF-8 with no control character except TAB (drawn as a space), and may hold `{page}` (the page number),
@@ -425,6 +430,54 @@ hf.header.left = Some("Quarterly report".into());
 hf.footer.center = Some("Page {page} of {pages}".into());
 hf.skip_first_page = true;
 doc.set_header_footer(hf)?;
+```
+
+### Hyperlinks and bookmarks
+
+Since v0.7.0. A text block or an image can be made a link, to
+an external address or to a named place in the same document, and a document can carry bookmarks, the outline a
+viewer shows beside the pages. A document that uses none of this renders as before.
+
+- **Anchors and bookmarks** are markers in the flow. Add one *before* the block it names: its place is the top of the
+  next thing laid out (the first line of the next text block, the first row of a table, the top of an image), on
+  whichever page that falls. An anchor name is 1 to 64 bytes of `A-Z a-z 0-9 . _ -` and unique. A bookmark has a
+  title (1 to 1024 bytes, no control character except TAB, LF and CR) and a level from 1 to 8: the first is level 1
+  and each next one is at most one deeper than the one before. A bad name, a repeated name, a bad title or a level
+  jump is found by `render`.
+- **Links** attach to the most recently added text or image block, which becomes clickable as a whole (there are no
+  links on part of a text, in table cells, headers or footers). A URI is 1 to 2048 bytes of printable ASCII
+  (percent-encode a space or a non-ASCII character) with the scheme `http`, `https` or `mailto`; `javascript:`,
+  `file:` and the rest are rejected. A link to an anchor may come before or after the anchor; `render` fails if there
+  is no such anchor. Nothing is drawn: a link has no colour or underline, so style the text yourself if it must look
+  clickable. Links carry no alternative text and are not tagged (PDF/UA).
+- **Bookmarks open the panel:** a document with bookmarks gets `/PageMode /UseOutlines`, and every bookmark with
+  children is open.
+- The annotations and bookmarks count against the content limit (`max_content_bytes`).
+
+A rejected link is error code `-3` through the C ABI (`-2` for invalid UTF-8, `-1` for a NULL pointer) and leaves the
+document unchanged; the problems only `render` can see are code `-4`. The bookmark level is checked at once through
+the C ABI and the wrappers (`-3`), and again by `render` in Rust.
+
+| Where | Anchor | Bookmark | Link to the last block |
+|---|---|---|---|
+| Rust | `add_anchor(name)` | `add_bookmark(title, level)` | `link_last(Link::Uri(..))`, `link_last(Link::Anchor(..))` |
+| C ABI | `pdfgen_doc_add_anchor(doc, name)` | `pdfgen_doc_add_bookmark(doc, title, level)` | `pdfgen_doc_link_last(doc, kind, target)`; `PDFGEN_LINK_URI`, `PDFGEN_LINK_ANCHOR` |
+| .NET | `AddAnchor(string)` | `AddBookmark(string, int)` | `LinkLastToUri(string)`, `LinkLastToAnchor(string)` |
+| Node.js | `addAnchor(name)` | `addBookmark(title, level)` | `linkLastToUri(uri)`, `linkLastToAnchor(name)` |
+| Python | `add_anchor(name)` | `add_bookmark(title, level)` | `link_last_to_uri(uri)`, `link_last_to_anchor(name)` |
+| Java | `addAnchor(String)` | `addBookmark(String, int)` | `linkLastToUri(String)`, `linkLastToAnchor(String)` |
+| Go | `AddAnchor(string)` | `AddBookmark(string, int)` | `LinkLastToURI(string)`, `LinkLastToAnchor(string)` |
+
+```rust
+use pdfgen_core::{Document, Font, Link};
+
+let mut doc = Document::new();
+doc.add_bookmark("Contents", 1).add_anchor("contents");
+doc.add_text("Contents", Font::HelveticaBold, 16.0);
+doc.add_text("Project home page", Font::Helvetica, 12.0);
+doc.link_last(Link::Uri("https://example.com/project".into()))?;
+doc.add_text("Back to the contents", Font::Helvetica, 12.0);
+doc.link_last(Link::Anchor("contents".into()))?;
 ```
 
 ## Use from .NET
@@ -693,6 +746,8 @@ constants that each wrapper declares for itself.
 | `pdfgen_doc_add_table(doc, t)` | copy the table into the document |
 | `pdfgen_doc_set_limit(doc, id, value)` / `pdfgen_doc_get_limit(doc, id, &value)` | lower or read one per-document limit (`PDFGEN_LIMIT_*`) |
 | `pdfgen_doc_set_metadata(doc, field, value)` | set or clear (NULL or `""`) one metadata field (`PDFGEN_META_*`); the dates are ISO 8601 strings |
+| `pdfgen_doc_add_anchor(doc, name)` / `pdfgen_doc_add_bookmark(doc, title, level)` | name a place; add an outline entry for the place of the next content |
+| `pdfgen_doc_link_last(doc, kind, target)` | make the last text or image block a link (`PDFGEN_LINK_URI`, `PDFGEN_LINK_ANCHOR`) |
 | `pdfgen_doc_render(doc, &data, &len)` / `pdfgen_buffer_free(data, len)` | produce the PDF bytes |
 
 ## Regenerating font data
