@@ -819,7 +819,9 @@ class HeaderFooterTests(unittest.TestCase):
             font = doc.add_font(font_bytes())
             doc.set_page_text(PageSlot.HEADER_CENTER, "AB")
             self.assertIs(doc.set_page_band_style(Band.HEADER, font, 10), doc)
-            text = self.three_pages(doc, "header_footer_custom_font.pdf")
+            doc.add_text("first").add_page_break().add_text("second")
+            # Type0 PDFs stay out of test-output/: the Arlington check cannot validate them yet.
+            text = check_outside_test_output(doc.render())
         self.assertIn("/Type0", text)
 
     def test_a_font_of_another_document_is_rejected_before_the_native_call(self):

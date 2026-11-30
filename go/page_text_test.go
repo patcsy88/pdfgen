@@ -177,8 +177,11 @@ func TestPageBandStyleWithCustomFont(t *testing.T) {
 	must(t, d.SetPageText(pdfgen.PageSlotFooterCenter, "{page}"))
 	must(t, d.SetPageBandStyle(pdfgen.BandFooter, pdfgen.Helvetica, 9))
 	must(t, d.SetPageBandStyleWithFont(pdfgen.BandFooter, f, 10))
-	out := pageTextRender(t, d, "page-band-custom-font.pdf")
-	contains(t, out, "/Subtype /Type0")
+	must(t, d.AddText("Page one body", pdfgen.Helvetica, 12))
+	pdf, err := d.Render()
+	must(t, err)
+	// Type0 PDFs stay out of test-output/: the Arlington check cannot validate them yet.
+	contains(t, checkedTemp(t, pdf), "/Subtype /Type0")
 
 	wantError(t, d.SetPageBandStyleWithFont(pdfgen.BandFooter, f, 0), -3, "")
 	if err := d.SetPageBandStyleWithFont(pdfgen.BandFooter, nil, 9); err == nil {
