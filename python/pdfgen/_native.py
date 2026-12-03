@@ -105,6 +105,9 @@ doc_add_image_raw = _declare(
     "pdfgen_doc_add_image_raw", C.c_int, _p, C.c_uint32, C.c_uint32, C.c_uint32, _p, C.c_size_t, C.c_float
 )
 doc_add_image_jpeg = _declare("pdfgen_doc_add_image_jpeg", C.c_int, _p, _p, C.c_size_t, C.c_float)
+doc_add_svg = _declare("pdfgen_doc_add_svg", C.c_int, _p, _p, C.c_size_t, C.c_float)
+doc_name_font = _declare("pdfgen_doc_name_font", C.c_int32, _p, C.c_char_p, C.c_int32)
+doc_add_html = _declare("pdfgen_doc_add_html", C.c_int32, _p, _p, C.c_size_t, C.c_int32)
 doc_set_limit = _declare("pdfgen_doc_set_limit", C.c_int32, _p, C.c_int32, C.c_size_t)
 doc_get_limit = _declare("pdfgen_doc_get_limit", C.c_int32, _p, C.c_int32, C.POINTER(C.c_size_t))
 doc_set_metadata = _declare("pdfgen_doc_set_metadata", C.c_int32, _p, C.c_int32, C.c_char_p)
@@ -116,6 +119,42 @@ doc_set_page_numbering = _declare("pdfgen_doc_set_page_numbering", C.c_int32, _p
 doc_add_anchor = _declare("pdfgen_doc_add_anchor", C.c_int32, _p, C.c_char_p)
 doc_add_bookmark = _declare("pdfgen_doc_add_bookmark", C.c_int32, _p, C.c_char_p, C.c_int32)
 doc_link_last = _declare("pdfgen_doc_link_last", C.c_int32, _p, C.c_int32, C.c_char_p)
+doc_set_pdfua = _declare("pdfgen_doc_set_pdfua", C.c_int32, _p, C.c_int32)
+doc_heading_last = _declare("pdfgen_doc_heading_last", C.c_int32, _p, C.c_int32)
+doc_alt_last = _declare("pdfgen_doc_alt_last", C.c_int32, _p, C.c_char_p)
+doc_artifact_last = _declare("pdfgen_doc_artifact_last", C.c_int32, _p)
+doc_annotate_last = _declare("pdfgen_doc_annotate_last", C.c_int32, _p, C.c_int32, C.c_char_p)
+doc_add_text_field = _declare(
+    "pdfgen_doc_add_text_field", C.c_int32, _p, C.c_char_p, C.c_char_p, C.c_float, C.c_float, C.c_int32, C.c_char_p
+)
+doc_add_checkbox = _declare(
+    "pdfgen_doc_add_checkbox", C.c_int32, _p, C.c_char_p, C.c_int32, C.c_float, C.c_int32, C.c_char_p
+)
+doc_add_radio = _declare(
+    "pdfgen_doc_add_radio", C.c_int32, _p, C.c_char_p, C.c_char_p, C.c_int32, C.c_float, C.c_int32, C.c_char_p
+)
+doc_add_dropdown = _declare(
+    "pdfgen_doc_add_dropdown",
+    C.c_int32,
+    _p,
+    C.c_char_p,
+    _p,
+    C.c_size_t,
+    C.c_int32,
+    C.c_float,
+    C.c_float,
+    C.c_int32,
+    C.c_char_p,
+)
+
+ANNOT_HIGHLIGHT = 0
+ANNOT_UNDERLINE = 1
+ANNOT_STRIKEOUT = 2
+ANNOT_NOTE = 3
+FIELD_FLAG_REQUIRED = 1
+FIELD_FLAG_READONLY = 2
+FIELD_FLAG_MULTILINE = 4
+HTML_BOOKMARKS = 1
 
 LINK_URI = 0
 LINK_ANCHOR = 1
@@ -125,6 +164,8 @@ table_free = _declare("pdfgen_table_free", None, _p)
 table_set_header = _declare("pdfgen_table_set_header", C.c_int, _p, _p, C.c_size_t)
 table_add_row = _declare("pdfgen_table_add_row", C.c_int, _p, _p, C.c_size_t)
 doc_add_table = _declare("pdfgen_doc_add_table", C.c_int, _p, _p)
+doc_add_table_with_font = _declare("pdfgen_doc_add_table_with_font", C.c_int, _p, _p, C.c_int32)
+doc_set_pdfa = _declare("pdfgen_doc_set_pdfa", C.c_int32, _p, C.c_int32)
 
 doc_render = _declare(
     "pdfgen_doc_render", C.c_int, _p, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)

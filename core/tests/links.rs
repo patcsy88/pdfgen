@@ -564,3 +564,41 @@ fn rendering_is_deterministic_and_a_clone_keeps_its_links() {
     assert_eq!(a, c.render().unwrap());
     assert!(String::from_utf8_lossy(&a).contains("http://a"));
 }
+
+/// The file with `/F` set to `flags` on every link annotation, rewritten by lopdf.
+fn with_flags(bytes: &[u8], flags: i64) -> Vec<u8> {
+    let mut d = load(bytes);
+    let mut n = 0;
+    for o in d.objects.values_mut() {
+        if let Object::Dictionary(a) = o {
+            if a.get(b"Subtype").and_then(|s| s.as_name()).is_ok_and(|s| s == b"Link") {
+                a.set("F", Object::Integer(flags));
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 0, "the document has a link annotation");
+    let mut out = Vec::new();
+    d.save_to(&mut out).unwrap();
+    out
+}
+
+/// The model's `F` rule chains clauses conditioned on a version (`fn:IsPDFVersion(1.1, ...) && ...`). Under PDF 2.0
+/// only the `fn:SinceVersion(1.7, bits 11 to 32 clear)` clause applies, and the others are not violated: the
+/// Print flag PDF/A needs passes, and a reserved bit is still reported.
+#[test]
+fn the_arlington_checker_accepts_the_print_flag_and_reports_a_reserved_bit() {
+    let mut d = Document::new();
+    d.add_text("link", Font::Helvetica, 12.0);
+    d.link_last(uri_link("https://example.com/")).unwrap();
+    let b = d.render().unwrap();
+    assert_eq!(common::arlington_errors(&b), Vec::<String>::new(), "no /F at all is fine");
+    // The rewrite by lopdf alone does not change the verdict, so a failure below is the flag's.
+    let print = with_flags(&b, 4);
+    assert_eq!(common::arlington_errors(&print), Vec::<String>::new(), "/F 4 (Print) conforms");
+    let hidden_print = with_flags(&b, 2 | 4);
+    assert_eq!(common::arlington_errors(&hidden_print), Vec::<String>::new(), "bits 1 to 10 are defined, so the model does not object (PDF/A does, and veraPDF checks it)");
+    let reserved = with_flags(&b, 4 | 1 << 10);
+    let errs = common::arlington_errors(&reserved);
+    assert!(errs.iter().any(|e| e.contains("/F") && e.contains("AnnotLink")), "a reserved bit must be reported: {errs:?}");
+}

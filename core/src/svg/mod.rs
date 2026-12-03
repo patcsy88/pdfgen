@@ -1,0 +1,95 @@
+//! SVG support: a parsed SVG is an immutable display list (`Svg`) that `Document::add_svg` draws as vector
+//! graphics. See `docs/design/svg.md`.
+//!
+//! The modules: `xml` (a strict XML subset), `value` (attribute values), `path` (path data), `build` (the
+//! element tree into the display list) and `emit` (the display list into content-stream operators).
+
+mod build;
+mod emit;
+mod path;
+mod value;
+mod xml;
+
+pub(crate) use emit::opacity;
+
+use crate::Error;
+use std::sync::Arc;
+
+/// Largest SVG input `Svg::parse` accepts.
+pub const MAX_SVG_BYTES: usize = 8 << 20;
+/// Deepest element nesting, counting `use` expansion; the root is level 1.
+pub const MAX_SVG_DEPTH: usize = 32;
+/// Most elements, counted after `use` expansion.
+pub const MAX_SVG_ELEMENTS: usize = 100_000;
+/// Most path segments (after arc splitting), counted after `use` expansion.
+pub const MAX_SVG_SEGMENTS: usize = 1_000_000;
+/// Most bytes of text drawn, counted after `use` expansion (a text used many times is counted each time).
+pub const MAX_SVG_TEXT_BYTES: usize = 1 << 20;
+
+/// A parsed SVG: an immutable display list. Cloning shares it.
+///
+/// Build one with [`Svg::parse`] and add it to a document with [`Document::add_svg`](crate::Document::add_svg).
+/// The accepted subset is strict: anything outside it fails at once with [`Error::BadSvg`], naming the feature
+/// and the line.
+#[derive(Debug, Clone)]
+pub struct Svg {
+    doc: Arc<build::Doc>,
+}
+
+impl Svg {
+    /// Parses SVG text (UTF-8, at most [`MAX_SVG_BYTES`] bytes).
+    ///
+    /// Fails with [`Error::BadSvg`] (the message carries a line number) for malformed XML, an element,
+    /// attribute or value outside the supported subset, a coordinate whose magnitude passes 32767, or a limit
+    /// ([`MAX_SVG_DEPTH`], [`MAX_SVG_ELEMENTS`], [`MAX_SVG_SEGMENTS`], [`MAX_SVG_TEXT_BYTES`]).
+    pub fn parse(data: &[u8]) -> Result<Svg, Error> {
+        if data.len() > MAX_SVG_BYTES {
+            return Err(Error::BadSvg(format!("the svg is {} bytes, more than {MAX_SVG_BYTES}", data.len())));
+        }
+        let root = xml::parse(data, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS).map_err(Error::BadSvg)?;
+        let doc = build::build(&root).map_err(Error::BadSvg)?;
+        Ok(Svg { doc: Arc::new(doc) })
+    }
+
+    /// The width of the root viewport in points (before the block's own width scales it).
+    pub fn width(&self) -> f32 {
+        self.doc.width as f32
+    }
+
+    /// The height of the root viewport in points.
+    pub fn height(&self) -> f32 {
+        self.doc.height as f32
+    }
+
+    /// The root viewport in points at full precision, for layout.
+    pub(crate) fn size(&self) -> (f64, f64) {
+        (self.doc.width, self.doc.height)
+    }
+
+    /// Whether any item is text, which is drawn in a built-in face.
+    pub(crate) fn has_text(&self) -> bool {
+        self.doc.items.iter().any(|i| matches!(i.shape, build::Shape::Text { .. }))
+    }
+
+    /// The content-stream operators that open the box at `(x, y)` (bottom left) of `w` x `h` points.
+    pub(crate) fn open(&self, x: f64, y: f64, w: f64, h: f64) -> Result<String, String> {
+        emit::open(&self.doc, x, y, w, h)
+    }
+
+    /// Writes every item's operators through `put`, which appends them (and checks the content cap). An item
+    /// is handed over in pieces of about 64 KiB, so `buf` stays that small however long a path is.
+    /// `gs` maps a (fill, stroke) opacity pair, in ten-thousandths, to its `/GS` number minus one.
+    pub(crate) fn emit<E>(
+        &self,
+        buf: &mut String,
+        gs: &mut impl FnMut(u16, u16) -> Result<usize, E>,
+        mut put: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for item in &self.doc.items {
+            buf.clear();
+            emit::item(item, buf, gs, &mut put)?;
+            put(buf)?;
+        }
+        Ok(())
+    }
+}

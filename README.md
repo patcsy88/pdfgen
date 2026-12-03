@@ -23,8 +23,8 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 
 ## Key features
 
-- **Layout:** wrapped text, tables whose header row repeats across pages, RGB, gray and JPEG images, and
-  explicit page breaks, on A4 pages with 50 pt margins. The output is PDF 2.0 and byte-identical for
+- **Layout:** wrapped text, tables whose header row repeats across pages, RGB, gray and JPEG images, SVG vector
+  graphics, and explicit page breaks, on A4 pages with 50 pt margins. The output is PDF 2.0 and byte-identical for
   identical input.
 - **Fonts:** Helvetica, Helvetica-Bold, Courier and Courier-Bold in WinAnsi (ASCII and Latin-1; any other
   character is written as `?`; nothing is embedded; widths come from Adobe's AFM files), or a TrueType font
@@ -38,6 +38,12 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   checks, and seeded random-input tests; PDFs with an added font are checked with `qpdf --check` only,
   because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
   Python (3.10 and 3.13), Java and Go (1.24 and stable) on pushes to `main` and on pull requests.
+- **Annotations and forms** (unreleased): highlights, underlines, strike-outs and sticky notes on a block, and fillable
+  text fields, check boxes, radio buttons and drop-down lists, each with an appearance stream and no scripts, in the
+  Rust core, the C ABI and all five wrappers (see [Annotations and forms](#annotations-and-forms)).
+- **HTML and CSS** (unreleased): `Document::add_html` turns a strict, documented subset of HTML and CSS into the blocks
+  above and rejects everything else by name and line. Images come only from `data:` URIs and nothing reads a file or
+  the network. In the Rust core, the C ABI and all five wrappers (see [HTML and CSS](#html-and-css)).
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
   `go get github.com/patcsy88/pdfgen/go@v0.7.0`.
 
@@ -71,6 +77,12 @@ it is a minor release because the public Rust API gained `Band`, `HeaderFooter`,
 `Error::BadLink` and `Error::BadBookmark` (a `match` on `Error` or `Block` that lists every variant must add an arm).
 A document that uses none of this renders byte for byte as in v0.5.0. The vendored Arlington models gained the
 annotation, action, destination and outline models these use.
+Unreleased since v0.7.0 (see [SVG](#svg), [PDF/UA](#pdfua), [Annotations and forms](#annotations-and-forms) and
+[HTML and CSS](#html-and-css)): SVG, PDF/A, PDF/UA, annotations and interactive forms, and an HTML/CSS adapter, which
+add `AnnotKind`, `Field`, `FieldKind`, `Block::Field`, `Document::annotate_last`, `Document::add_field`, `HtmlOptions`,
+`Document::add_html`, `Document::name_font`, `Error::BadAnnotation`, `Error::BadField` and `Error::BadHtml` (a `match`
+on `Error` or `Block` that lists every variant must add an arm). A document that uses none of them renders byte for
+byte as before.
 `git log v0.7.0..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
@@ -93,6 +105,7 @@ annotation, action, destination and outline models these use.
 | C and C++ compiler (`cc`, `c++`) | linking Rust binaries; the header test in `ffi/tests/c_header.rs` compiles C99 and C++17 | gcc and g++ 12.2 |
 | `qpdf` | the tests call `qpdf --check` on every PDF they produce | 11.3.0 |
 | [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) | license, advisory, ban and source checks | 0.22.1 |
+| [Ghostscript](https://ghostscript.com/) (`gs`) | the SVG pixel tests rasterise PDFs; without it they print a notice and pass, and `PDFGEN_REQUIRE_GS=1` (set in CI) makes a missing `gs` a failure | 10.00.0 |
 | .NET SDK 10 | the wrapper and its tests | 10.0.404 |
 | Node.js | the Node wrapper and its tests (`engines` is `>=24`) | 26.13.1 locally; CI runs 24 and 26: see [Use from Node.js](#use-from-nodejs) |
 | Python 3 | the Python wrapper and its tests (`requires-python` is `>=3.10`); also regenerates font data | 3.11.2 |
@@ -103,7 +116,7 @@ annotation, action, destination and outline models these use.
 Debian/Ubuntu:
 
 ```bash
-sudo apt install build-essential qpdf
+sudo apt install build-essential qpdf ghostscript
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # then restart the shell
 cargo install cargo-deny --locked
 # .NET 10: add Microsoft's package feed, then
@@ -444,12 +457,12 @@ viewer shows beside the pages. A document that uses none of this renders as befo
   title (1 to 1024 bytes, no control character except TAB, LF and CR) and a level from 1 to 8: the first is level 1
   and each next one is at most one deeper than the one before. A bad name, a repeated name, a bad title or a level
   jump is found by `render`.
-- **Links** attach to the most recently added text or image block, which becomes clickable as a whole (there are no
+- **Links** attach to the most recently added text, image or SVG block, which becomes clickable as a whole (there are no
   links on part of a text, in table cells, headers or footers). A URI is 1 to 2048 bytes of printable ASCII
   (percent-encode a space or a non-ASCII character) with the scheme `http`, `https` or `mailto`; `javascript:`,
   `file:` and the rest are rejected. A link to an anchor may come before or after the anchor; `render` fails if there
   is no such anchor. Nothing is drawn: a link has no colour or underline, so style the text yourself if it must look
-  clickable. Links carry no alternative text and are not tagged (PDF/UA).
+  clickable. In PDF/UA mode a link is tagged and its annotation carries `/Contents` (see [PDF/UA](#pdfua)).
 - **Bookmarks open the panel:** a document with bookmarks gets `/PageMode /UseOutlines`, and every bookmark with
   children is open.
 - The annotations and bookmarks count against the content limit (`max_content_bytes`).
@@ -479,6 +492,483 @@ doc.link_last(Link::Uri("https://example.com/project".into()))?;
 doc.add_text("Back to the contents", Font::Helvetica, 12.0);
 doc.link_last(Link::Anchor("contents".into()))?;
 ```
+
+### SVG
+
+Added after v0.7.0, not yet released. `Svg::parse` reads SVG text (UTF-8, at most 8 MiB) into an immutable display
+list, and `Document::add_svg(svg, width_pt)` adds it as a block drawn as vector graphics, not rasterised. A block is
+laid out like an image: at the left margin, `width_pt` points wide and as tall as its aspect ratio makes it, scaled
+down to the text area when wider or taller, moved to a new page when it does not fit, with 8 pt below it. A link,
+anchor or bookmark can point at it. A document without an SVG renders byte for byte as before.
+
+**Strict by design.** The accepted subset is below. Anything outside it is not ignored: parsing fails with
+`Error::BadSvg` and a message that names the feature and the line (`line 7: <linearGradient> unsupported element`),
+so a picture is never silently wrong. The one feature that is dropped without an error is `font-style: italic`
+(the four built-in faces have no oblique).
+
+| Area | Accepted |
+|---|---|
+| Elements | `svg` (the root only), `g`, `defs`, `use`, `rect` (with `rx`, `ry`), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `text`, `clipPath` |
+| `use` | `href="#id"` (or `xlink:href`) to a `g` or a drawable element, with `x` and `y`; the target may be in `defs`. A reference to anything else, a cycle, or an expansion deeper than 32 levels is an error |
+| Lengths | A number, or a number with `px`, `pt`, `pc`, `mm`, `cm` or `in`. On the root `width` and `height` 1 px is 0.75 pt; elsewhere a length is in user units (1 px is 1 user unit). `%`, `em` and `ex` are errors |
+| Viewport | `viewBox`, `width`, `height` and `preserveAspectRatio` (`none`, or any alignment with `meet` or `slice`; the default is `xMidYMid meet`) on the root, which needs a `viewBox` or both a `width` and a `height`. The box is clipped, as SVG's root has `overflow: hidden` |
+| Presentation | `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `fill-rule`, `fill-opacity`, `stroke-opacity`, `opacity`, `color`, `display` (`none`, `inline`, `block`), `font-family`, `font-size`, `font-weight`, `text-anchor`, as attributes or in `style="a:b;c:d"`. A `style` declaration beats an attribute; all but `opacity` and `display` inherit, through `g` and `use` |
+| Colour | `#rgb`, `#rrggbb`, `rgb(r, g, b)` with integers or percentages, the 147 SVG colour keywords, `none`, `currentColor`. All colour is `DeviceRGB`. `url(...)` (a paint server) and `transparent` are errors |
+| `transform` | `matrix`, `translate`, `scale`, `rotate(a [cx cy])`, `skewX`, `skewY`, in a list. An element whose transform is singular is not drawn, as in SVG |
+| Path data | Every command `M m L l H h V v C c S s Q q T t A a Z z`, implicit repeats, separators left out (`a1 1 0 00.5.5`). Arcs become Bézier curves of at most 90 degrees. An error in the data is an error, not "draw up to it" |
+| Text | One `text` element with character data (white space as in a browser, or kept with `xml:space="preserve"`), `x`, `y`, `font-size`, `font-family`, `font-weight`, `text-anchor`, `fill`. `font-family` is mapped by its first known name: `monospace`, `courier` and `courier new` to Courier, `helvetica`, `arial` and `sans-serif` to Helvetica, otherwise Helvetica; a `font-weight` of `bold` or 600 and up selects the bold face. A character outside WinAnsi is written as `?`, as in body text. A stroked text is an error (put `stroke="none"` on it) |
+| Opacity | `fill-opacity` and `stroke-opacity` on anything; `opacity` below 1 on a shape that paints only a fill or only a stroke (it multiplies the matching one) |
+| Clipping | `clipPath` (with or without `clipPathUnits="userSpaceOnUse"`) holding one `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon` or `path` (its own `transform` and `clip-rule`, `nonzero` by default, apply), and `clip-path="none"` or `clip-path="url(#id)"` on any shape, `g`, `use` or `text`. A clip is read in the user space of the clipped element, its `transform` included (and a `use`'s `x` and `y`), and clips on nested elements intersect. A `clipPath` with no area (no shape, a zero size, `display="none"`, a singular transform) hides what it clips. A `clipPath` with two shapes (a union), with `text` or `use`, with `objectBoundingBox` units, or with a `clip-path` of its own is an error; so is `clip-rule` anywhere else |
+| Ignored | `class`, `data-*`, `aria-*`, `role`, `focusable`, `version`, `baseProfile`, `shape-rendering`, `text-rendering`, `font-style`; the properties `mask`, `filter`, `marker*`, `vector-effect`, `visibility`, `overflow`, `paint-order`, `text-decoration`, `letter-spacing` and `word-spacing` when set to their default (`none`, `visible`, `hidden`, `normal`); comments, processing instructions, `title`, `desc`, `metadata` and any element or attribute of another namespace (`inkscape:`, `sodipodi:`) |
+
+**Rejected, by name:** `style`, `image`, `filter`, `mask`, `pattern`, `marker`, `linearGradient`, `radialGradient`,
+`symbol`, `switch`, `foreignObject`, `script`, `a`, `tspan`, `textPath`, `animate*`, `set`, a nested `svg`, any other
+element, any other attribute (`onclick`, `pathLength`, ...), a property value outside the table (`fill="url(#g)"`,
+`stroke-width="2em"`, `stroke-width="-1"`, `stroke-miterlimit="0.5"`), `opacity` below 1 on a group, on a `use`, or on a
+shape that is both filled and stroked (it needs a transparency group), a `<!DOCTYPE`, an entity other than the five
+predefined ones and numeric references, UTF-16 or another `encoding`, a duplicate attribute or `id`, and every
+`href` that is not `#id` on a `use` (an SVG can never make pdfgen read a file or open a connection). The message of
+each carries the line and the name.
+
+**Geometry.** The block is `width_pt` wide and `width_pt * H / W` high, where `W` and `H` are the root `width` and
+`height` in points (or the `viewBox` size when they are absent; a `viewBox` alone gives only an aspect ratio). A side
+that rounds to zero fails `render` with `Error::BadDimension`, as for an image. Every number written to the page must
+be finite and at most 32767 in magnitude, so `render` rejects a coordinate, transform, stroke width, dash or text
+position beyond it (`BadSvg`, naming the element), and also a `viewBox` so small that mapping it into the box needs
+a number beyond it. Numbers are written with at most 4 decimals, so a `viewBox` much smaller than 1 unit loses
+precision: scale the file's coordinates up.
+
+**Output.** Each element is written as a `q ... Q` group in the page's content stream, with its resolved colours,
+line state (only what differs from the PDF defaults; the miter limit is written because SVG's default is 4 and PDF's
+is 10), path, and a paint operator; a shape that paints nothing writes nothing. The y axis is flipped once, in the
+first `cm` of the block, so paths are written in SVG user coordinates; text is written with a flipped text matrix so it
+is upright. Opacity uses an `ExtGState` (`/ca`, `/CA`) per distinct pair of fill and stroke opacity, named `/GS1`,
+`/GS2`, ... in order of first use and numbered after the outline items (no other object id moves); a page lists only
+those it uses, and a document may use at most 256 pairs (`Error::TooLarge`). A shape that is both filled and stroked and
+translucent is written as a fill and then a stroke, which is what SVG paints (a PDF `B` operator composites the two as
+one object). Everything is appended through the page-content cap, element by element, so
+`max_content_bytes` holds and `TooLarge` is the failure.
+
+**Limits**, fixed constants checked while the document is built, so a hostile file fails quickly and before it
+allocates much (`MAX_SVG_BYTES`, `MAX_SVG_DEPTH`, `MAX_SVG_ELEMENTS`, `MAX_SVG_SEGMENTS`, and the text budget
+`MAX_SVG_TEXT_BYTES`):
+
+| Limit | Value |
+|---|---|
+| Input | 8 MiB |
+| Element nesting, `use` expansion included | 32 |
+| Elements, after `use` expansion | 100 000 |
+| Path segments (arcs split), after `use` expansion | 1 000 000 |
+| Text drawn, after `use` expansion | 1 MiB |
+| `stroke-dasharray` | 32 numbers, none negative, a sum above 0, and not all below 0.00005 |
+| `transform` list | 64 transforms |
+
+Each element's attributes are parsed once, so a `use` of a huge `d` or `style` many times costs the document's size, not
+its size times the uses; a `use` chain that would expand to 10^9 shapes fails at the element limit.
+
+| Where | Parse and add |
+|---|---|
+| Rust | `Svg::parse(&[u8])` then `add_svg(svg, width_pt)` (or `add(Block::Svg { svg, width })`); `Svg::width()` and `height()` are the root viewport in points; `Svg` is `Clone` and a clone shares the display list |
+| C ABI | `pdfgen_doc_add_svg(doc, data, len, width_pt)`: UTF-8 text, not NUL-terminated; parsed at the call. `NULL` doc, or `NULL` data with `len` above 0, is `-1`; a `width_pt` that is not finite and above 0 is `-3`; a rejected SVG is `-4` with the message in `pdfgen_last_error()`, and the document is unchanged |
+| .NET | `AddSvg(byte[], float)`, `AddSvg(string, float)` |
+| Node.js | `addSvg(svg, widthPt)` for a `string`, `Buffer` or `Uint8Array` |
+| Python | `add_svg(svg, width_pt)` for `str`, `bytes`, `bytearray` or `memoryview` |
+| Java | `addSvg(byte[], float)`, `addSvg(String, float)` |
+| Go | `AddSvg([]byte, float32) error`, `AddSvgString(string, float32) error` |
+
+```rust
+use pdfgen_core::{Document, Svg};
+
+let svg = Svg::parse(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+  <rect width="200" height="100" fill="#eef"/>
+  <circle cx="60" cy="50" r="30" fill="steelblue" fill-opacity="0.6"/>
+  <path d="M110 80 L140 20 L170 80 Z" fill="none" stroke="crimson" stroke-width="4" stroke-linejoin="round"/>
+  <text x="100" y="95" font-size="10" text-anchor="middle">A chart</text>
+</svg>"##)?;
+let mut doc = Document::new();
+doc.add_svg(svg, 300.0);
+```
+
+Not supported, on purpose: gradients, patterns, clip paths, masks, filters, markers, `image`, `symbol`, nested `svg`, `style`
+sheets and CSS selectors, `tspan` and `textPath`, text in an added font, italic, bidirectional or shaped text, group
+opacity, CMYK or ICC colour, and an SVG with text in PDF/A or PDF/UA mode (both refuse it; in PDF/UA mode an SVG
+without text is a figure, see [PDF/UA](#pdfua)). Gradients and clip paths are the first follow-ups. The design note is `docs/design/svg.md`.
+
+### PDF/UA
+
+Unreleased (after v0.7.0). `set_pdfua` makes `render` write a tagged PDF/UA-2 file (ISO 14289-2:2024, the part defined
+on PDF 2.0), or fail with an error that names the block that cannot conform. Without it nothing changes: a document that
+does not call `set_pdfua` renders byte for byte as before, with no structure tree and no marked content (design:
+`docs/design/pdfua.md`). PDF/UA-1 is not offered.
+
+| Where | Level | Roles of the last block |
+|---|---|---|
+| Rust | `set_pdfua(Some(PdfuaLevel::Ua2))`, `set_pdfua(None)` | `heading_last(level)`, `alt_last(text)`, `artifact_last()` |
+| C ABI | `pdfgen_doc_set_pdfua(doc, level)`; `PDFGEN_PDFUA_OFF` (0), `PDFGEN_PDFUA_2` (2) | `pdfgen_doc_heading_last(doc, level)`, `pdfgen_doc_alt_last(doc, text)`, `pdfgen_doc_artifact_last(doc)` |
+| .NET | `SetPdfUa(PdfUaLevel)`; `PdfUaLevel.Off`, `PdfUaLevel.Ua2` | `HeadingLast(int)`, `AltLast(string)`, `ArtifactLast()` |
+| Node.js | `setPdfUa(level)`; `PdfUaLevel.Off`, `PdfUaLevel.Ua2` | `headingLast(level)`, `altLast(text)`, `artifactLast()` |
+| Python | `set_pdfua(level)`; `PdfUaLevel.OFF`, `PdfUaLevel.UA2` | `heading_last(level)`, `alt_last(text)`, `artifact_last()` |
+| Java | `setPdfUa(PdfUaLevel)`; `PdfUaLevel.OFF`, `PdfUaLevel.UA2` | `headingLast(int)`, `altLast(String)`, `artifactLast()` |
+| Go | `SetPdfUa(PdfUaLevel)`; `PdfUaOff`, `PdfUa2` | `HeadingLast(int)`, `AltLast(string)`, `ArtifactLast()` |
+
+- **Roles** attach to the most recently added block, like `link_last`. `heading_last` makes a text block a heading of
+  level 1 to 6 (the default is a paragraph). `alt_last` gives an image or SVG alternative text: 1 to 1024 bytes, not
+  blank, no control character except TAB, LF and CR. `artifact_last` marks an image, SVG or text block decorative, so
+  assistive technology skips it (a decorative block cannot be a link). A block takes one role. A bad level or text,
+  no block, a block of the wrong kind or a block that already has a role is an error at once (Rust `Error::BadPdfUa`,
+  C ABI code `-3`) and leaves the document unchanged. On a field a role call is refused even while PDF/UA is off; elsewhere the role calls are accepted and ignored while it is off, so
+  one code path can build both kinds of file.
+- **What `render` checks**, before any layout, and fails (Rust `Error::BadPdfUa`, code `-4` through the C ABI and the
+  wrappers, the message names the block by its zero-based position and kind) for:
+  - text, a table, or a header or footer band with text in a built-in face, and an SVG with text (drawn in a built-in
+    face). PDF/UA requires embedded fonts and pdfgen embeds only an added TrueType font: use `add_font`, set the text
+    in it, use `add_table_with_font`, and set the band font. No built-in font is written in PDF/UA mode;
+  - a missing title or language in the metadata (`Metadata::title`, `Metadata::language`);
+  - an image or SVG with neither `alt_last` nor `artifact_last`;
+  - a heading level that skips (H1 then H3; the first heading must be H1) and a heading with no text;
+  - a link on a block with no text or alternative text, such as an image link without `alt_last`;
+  - during layout, a character the added font has no glyph for.
+- **What it writes:** `/MarkInfo`, a `/StructTreeRoot` with one `Document` element holding `H1` to `H6`, `P`,
+  `Table` (`TR`, `TH` with a column scope, `TD`), `Figure` (with `/Alt`) and `Link` elements in block order, a parent
+  tree, `/StructParents` and `/Tabs /S` on every page, `ViewerPreferences` with `DisplayDocTitle`, the catalog `/Lang`
+  and the PDF/UA identification (`pdfuaid:part` 2, `pdfuaid:rev` 2024) in the XMP stream, which is written even
+  without other metadata. Text is marked content with a marked-content id; headers and footers, table shading and
+  borders, a repeated table header row and the SVG viewport clip are artifacts. A link annotation gets `/Contents`
+  (the text of its block, cut at 256 bytes, or its alternative text), `/StructParent` and the Print flag. Bookmarks and
+  links to an anchor are GoTo actions with a page destination and a structure destination. Tags count against `max_content_bytes`.
+- **With PDF/A:** call `set_pdfa` as well. Both identifications go in one XMP packet and one file is PDF/A-4 and
+  PDF/UA-2. Either one alone is fine; PDF/UA mode does not turn PDF/A on.
+
+```rust
+use pdfgen_core::{Document, Metadata, PdfuaLevel, Svg};
+
+let mut doc = Document::new();
+let font = doc.add_font(std::fs::read("DejaVuSans.ttf")?)?;
+doc.set_metadata(Metadata { title: Some("Report".into()), language: Some("en".into()), ..Default::default() })?;
+doc.set_pdfua(Some(PdfuaLevel::Ua2));
+doc.add_text("Report", font, 20.0);
+doc.heading_last(1)?;
+doc.add_svg(Svg::parse(r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle cx="20" cy="20" r="18"/></svg>"##)?, 80.0);
+doc.alt_last("A circle")?;
+let pdf = doc.render()?; // Err(Error::BadPdfUa(..)) naming the block if it cannot conform
+```
+
+What this does not promise. The checks are for the presence of structure, not its quality: pdfgen cannot tell
+whether a heading is a heading, whether alternative text describes the image, or whether the reading order, which is
+block order, makes sense, and it does not check colour contrast or font size. There is one language for the whole
+document, no lists, captions, footnotes or other structure types beyond those above, and no tagging of an existing
+PDF. The output was run against the veraPDF 1.30.4 `ua2` profile (PDF/UA-2 and Tagged PDF), and the test corpus, also
+together with PDF/A-4 in one packet, passes it with zero failed rules; CI installs veraPDF and requires that run
+(`PDFGEN_REQUIRE_VERAPDF=1`), and a local run without veraPDF skips it. That is one validator's reading of the standard,
+not a certificate: no screen reader or other validator was used.
+
+### Annotations and forms
+
+Unreleased (after v0.7.0). A text block can carry a highlight, an underline or a strike-out, a text, image or SVG
+block can carry a sticky note, and a document can hold a fillable form: text fields, check boxes, radio buttons and
+drop-down lists, each a block in the flow. Every annotation and field has an appearance stream, so the file looks
+right in any viewer. No action of any kind is written (no JavaScript, submit or reset button, calculation or
+`/AA`): the viewer fills the form and the user saves the file. A document with neither annotations nor fields
+renders byte for byte as before (design: `docs/design/annotations-forms.md`).
+
+| Where | Annotate the last block | Text field | Check box | Radio button | Drop-down |
+|---|---|---|---|---|---|
+| Rust | `annotate_last(AnnotKind, &str)`; `AnnotKind::{Highlight, Underline, StrikeOut, Note}` | `add_field(Field)` with `FieldKind::Text { value, multiline }` | `FieldKind::Checkbox { checked }` | `FieldKind::Radio { group, export, selected }` | `FieldKind::Dropdown { options, selected }` |
+| C ABI | `pdfgen_doc_annotate_last(doc, kind, contents)`; `PDFGEN_ANNOT_HIGHLIGHT` (0), `_UNDERLINE` (1), `_STRIKEOUT` (2), `_NOTE` (3) | `pdfgen_doc_add_text_field(doc, name, value, width_pt, height_pt, flags, tooltip)` | `pdfgen_doc_add_checkbox(doc, name, checked, size_pt, flags, tooltip)` | `pdfgen_doc_add_radio(doc, group, export_value, selected, size_pt, flags, tooltip)` | `pdfgen_doc_add_dropdown(doc, name, options, n, selected, width_pt, height_pt, flags, tooltip)` |
+| .NET | `AnnotateLast(PdfAnnotKind, string)`; `PdfAnnotKind.Highlight`, `Underline`, `StrikeOut`, `Note` | `AddTextField(name, value, width, height, PdfFieldOptions?)` | `AddCheckbox(name, isChecked, size, PdfFieldOptions?)` | `AddRadio(group, exportValue, selected, size, PdfFieldOptions?)` | `AddDropdown(name, IReadOnlyList<string> choices, int? selected, width, height, PdfFieldOptions?)` |
+| Node.js | `annotateLast(kind, contents)`; `AnnotKind.Highlight`, `Underline`, `StrikeOut`, `Note` | `addTextField(name, { value, width, height, required, readOnly, multiline, tooltip })` | `addCheckbox(name, { checked, size, required, readOnly, tooltip })` | `addRadio(group, exportValue, { selected, size, required, readOnly, tooltip })` | `addDropdown(name, choices, { selected, width, height, required, readOnly, tooltip })` |
+| Python | `annotate_last(kind, contents)`; `AnnotKind.HIGHLIGHT`, `UNDERLINE`, `STRIKEOUT`, `NOTE` | `add_text_field(name, value=None, *, width, height, required, read_only, multiline, tooltip)` | `add_checkbox(name, *, checked, size, required, read_only, tooltip)` | `add_radio(group, export_value, *, selected, size, required, read_only, tooltip)` | `add_dropdown(name, options, *, selected, width, height, required, read_only, tooltip)` |
+| Java | `annotateLast(PdfAnnotKind, String)`; `PdfAnnotKind.HIGHLIGHT`, `UNDERLINE`, `STRIKEOUT`, `NOTE` | `addTextField(name, value)`, `addTextField(name, value, width, height, FieldOptions)` | `addCheckbox(name, checked)`, `addCheckbox(name, checked, size, FieldOptions)` | `addRadio(group, exportValue, selected)`, `addRadio(group, exportValue, selected, size, FieldOptions)` | `addDropdown(name, List<String> choices, int selected)`, `addDropdown(name, choices, selected, width, height, FieldOptions)` |
+| Go | `AnnotateLast(AnnotKind, string) error`; `AnnotHighlight`, `AnnotUnderline`, `AnnotStrikeOut`, `AnnotNote` | `AddTextField(name, value string, width, height float32, FieldOptions) error` | `AddCheckbox(name string, checked bool, size float32, FieldOptions) error` | `AddRadio(group, exportValue string, selected bool, size float32, FieldOptions) error` | `AddDropdown(name string, choices []string, selected int, width, height float32, FieldOptions) error` |
+
+The field options are the flags `required`, `read_only` and `multiline` and the tooltip: `PDFGEN_FIELD_FLAG_REQUIRED` (1),
+`PDFGEN_FIELD_FLAG_READONLY` (2) and `PDFGEN_FIELD_FLAG_MULTILINE` (4) in the C ABI, the `Field` struct in Rust, a
+`PdfFieldOptions` record (`Required`, `ReadOnly`, `Multiline`, `Tooltip`) in .NET, a `FieldOptions` object in Go (the
+same four names) and a chainable `FieldOptions.none().required().readOnly().multiline().tooltip(text)` in Java; Node.js
+and Python take them as options and keyword arguments. `multiline` is for text fields only (any other field with it set
+is error code `-3`). The defaults are 200 by 20 pt for a text field and a drop-down and a 14 pt square for a check box
+and a radio button, where a wrapper has defaults. A drop-down's `selected` is an index, or none (`-1` in C, Go and Java,
+`None` in Python and .NET, left out in Node.js); another negative value is `-3`.
+
+- **Annotations** attach to the most recently added block, like `link_last`, and may be combined with a link. `contents`
+  is 1 to 4096 bytes (`MAX_ANNOT_CONTENTS_BYTES`), not blank, with no control character except TAB, LF and CR. A
+  highlight, an underline and a strike-out need a text block that has some text (in a built-in or an added font);
+  they are written as one annotation per page the block spans, with a quad per line. A note needs a text, image or SVG
+  block. A block takes at most one annotation of each kind (`MAX_ANNOTS_PER_BLOCK` is 8, which the four kinds cannot
+  reach). Anything else (no block, a table, a field, a repeated kind, bad contents) is `Error::BadAnnotation`,
+  error code `-3` through the C ABI and the wrappers, and leaves the document unchanged.
+- **Fixed look.** A highlight is yellow, drawn with the `Multiply` blend mode so the text stays readable; an underline
+  and a strike-out are red 1 pt lines at the baseline and at mid-height of each line; a note is a yellow 20 by 20 pt
+  icon in the left margin (from 25 to 5 pt left of the text area), level with the top of the block. There is no choice
+  of colour or font. Annotations carry the Print flag and `/Contents`, and no date.
+- **Fields are blocks:** laid out like an image, at the left margin, on a new page when they do not fit, with 8 pt below.
+  A field is never scaled: a size outside its range is an error. A field cannot be a link, be annotated or take a
+  role (`link_last`, `annotate_last` and the PDF/UA role calls refuse it); an anchor or bookmark added before
+  it names its top.
+- **What `render` refuses with `Error::BadField`** (message names the block and the field; found before any layout; error
+  code `-4` through the C ABI and the wrappers):
+  - a name that is not 1 to 128 bytes (`MAX_FIELD_NAME_BYTES`) of printable ASCII (0x20 to 0x7E) without `.`, is blank,
+    or is used by another field or radio group;
+  - a width or height outside 8 to 495 pt by 8 to 700 pt (text field and drop-down), or a check box or radio button
+    that is not a square of 8 to 100 pt (the C ABI has one `size_pt`);
+  - a tooltip that is not 1 to 256 bytes (`MAX_TOOLTIP_BYTES`) or holds a control character other than TAB, LF and CR;
+  - a text value over 64 KiB (`MAX_FIELD_VALUE_BYTES`), with a control character other than TAB, LF and CR, or, in a
+    single-line field, with LF or CR;
+  - a drop-down with no option or more than 256 (`MAX_DROPDOWN_OPTIONS`), an option that is not 1 to 256 bytes
+    (`MAX_OPTION_BYTES`), holds a control character or repeats an earlier one, or a `selected` past the last option;
+  - a radio button whose group (the field name) breaks the name rules, whose own name is neither empty nor the group, an
+    export value that is not 1 to 64 printable ASCII bytes (`MAX_FIELD_EXPORT_BYTES`), holds `/`, is `Off`, or repeats
+    in the group; a group of more than 64 buttons (`MAX_RADIO_BUTTONS`), with two selected buttons, or whose buttons
+    disagree on `required` or `read_only`.
+  Through the C ABI a size that is not finite and above 0, a flag other than the three, and `multiline` outside a
+  text field are found at once (`-3`), and the document is unchanged.
+- **What it writes.** The catalog gets an `/AcroForm` with `/Fields`, `/DA` and `/DR` (Helvetica as `/Helv`, no
+  added font object; no `NeedAppearances`). A text field, check box and drop-down is one widget that is also the field;
+  a radio group is a parent field (value the selected export value, or `/Off`) with a widget per button. Widgets are in
+  the page's `/Annots` beside links, carry the Print flag, and have `/TU` and `/Contents` when there is a tooltip. A
+  value is stored in full as a PDF text string (`/V`; an empty text value writes none).
+- **Appearance streams are Helvetica only, at a fixed style:** a 1 pt black border and a white background; text of at
+  most 12 pt (the height less 4 pt, if smaller); a multi-line value is wrapped like text and clipped to the box; a
+  check mark, radio dot and drop-down arrow are drawn as paths. A character outside WinAnsi, in a text value or a
+  drop-down option, is drawn as `?` in the appearance; the stored value is unchanged and shows correctly once a viewer
+  regenerates the field. There is no choice of colour or font.
+- **PDF/A:** every field is refused (`Error::BadPdfa`, naming the block): the Helvetica of the appearance cannot be
+  embedded. Markup and note annotations are allowed and validate as PDF/A-4.
+- **PDF/UA:** a text field and a drop-down are refused (`Error::BadPdfUa`) for the same reason, a check box or radio
+  button is allowed and needs a tooltip, and a field with a bad rule reports `BadField` first. Each widget (each radio
+  button) is a `Form` structure element and each annotation an `Annot` element, in reading order after its block,
+  holding an object reference; the annotation `/Contents` and the tooltip give the text. With both modes set, PDF/A
+  names the field first.
+- **The content cap.** Annotations and fields count against `max_content_bytes` (and fail with `TooLarge`): an
+  annotation 640 bytes and its `/Contents` as written for each page it appears on, and 192 for each quad; a field 256
+  bytes, its strings as written, and 192 bytes plus the content for each appearance stream. In PDF/UA mode each one
+  adds 128 bytes and an object reference.
+
+```rust
+use pdfgen_core::{AnnotKind, Document, Field, FieldKind, Font};
+
+let mut doc = Document::new();
+doc.add_text("Please check the dates below.", Font::Helvetica, 12.0);
+doc.annotate_last(AnnotKind::Highlight, "Confirm with finance")?;
+doc.add_text("Name", Font::Helvetica, 10.0);
+doc.add_field(Field {
+    name: "name".into(),
+    kind: FieldKind::Text { value: String::new(), multiline: false },
+    width: 200.0,
+    height: 20.0,
+    tooltip: Some("Your name".into()),
+    required: true,
+    read_only: false,
+});
+```
+
+Not supported, on purpose: actions and scripts, signatures, push buttons, list boxes, password, comb and rich-text
+fields, free-text, ink, shape, stamp and attachment annotations, replies, annotations on tables or SVG, fields side by side
+or beside text (a label is a text block above the field), and a choice of field or annotation colours and fonts.
+
+### HTML and CSS
+
+Unreleased (after v0.7.0). `Document::add_html` turns a **strict, documented subset** of HTML and CSS into the blocks
+the document already lays out. It is a front end, not a browser and not a second layout engine (design:
+`docs/design/html-css.md`). pdfgen has one flow (text blocks at the left margin, tables, images, SVG, form fields and
+page breaks), one font per text block, no text colour and no horizontal layout. Whatever a page asks for that pdfgen
+cannot draw is an error that names the element, attribute, property or value and its line: it is never ignored and
+never a silently wrong page. The tests compare the PDF of each element with the PDF of the hand-written calls byte
+for byte, and a document that never calls `add_html` renders byte for byte as before.
+
+The same two calls, `add_html` and `name_font`, are in the C ABI (`pdfgen_doc_add_html`, `pdfgen_doc_name_font`) and in
+all five wrappers; their usage is below the Rust example.
+
+**Real-world HTML fails here, on purpose.** These are the usual causes:
+
+- Every element that is not void has its end tag (`</p>`, `</li>`, `</td>` and `</tr>` too), elements nest properly,
+  and attribute values are quoted. This is a strict tokenizer, not the HTML5 parsing algorithm, so implied end tags
+  are errors.
+- A text block has one font and no inline runs. `<b>`, `<strong>`, `<i>`, `<em>`, `<span>` and `<a>` are accepted only
+  when they wrap **all** the text of their paragraph (`<p><b>Total</b></p>`); `<p>Total: <b>12</b></p>` is an error
+  that tells you to split the paragraph.
+- The CSS property table below is complete. There is no text colour, background, border, margin, padding,
+  `text-align`, `line-height`, float or position, and no `%`, `em` or `rem`.
+- Images come only from `data:` URIs.
+
+**Elements.** An element not in this table, and an attribute not listed for its element (besides `id`, `class` and
+`style`), is rejected by name.
+
+| HTML | What it becomes |
+|---|---|
+| `h1` to `h6` | a bold text block of 24, 20, 16, 14, 12 or 11 pt (CSS can change the size), with the `heading_last(n)` role. With `HtmlOptions::bookmarks` also a bookmark of level n: a skipped level is raised to the level of the bookmark before it plus 1, and a second page continues the first. No image, SVG or control inside a heading. |
+| `p`, `div`, `blockquote`, `body`, `li` | text blocks. White space is collapsed as in a browser and `<br>` is a line break. `div`, `blockquote`, `body` and `li` may hold other blocks (they are transparent containers); `p` holds text, `br`, the inline wrappers, images, SVG and form controls. An image, SVG or control ends the text block at its place, so the text before and after it are two blocks. An empty paragraph produces no block. |
+| `b`, `strong`, `i`, `em`, `span` | no block of their own: they style the paragraph they wrap entirely. `b` and `strong` are bold; `i` and `em` are accepted but change nothing (there is no italic face). `display: block` makes one a container. |
+| `pre` | a text block that keeps line breaks and spaces, in Courier unless `font-family` says otherwise. Tabs go to 8-column stops. No image or control inside. |
+| `ul`, `ol`, `li` | one text block per `li`, prefixed `- ` or `1. `, `2. `, and so on. A nested list is indented by four no-break spaces (U+00A0) per level. Only `li` may be a child of a list. |
+| `hr` | a 0.5 pt grey (`#808080`) rule 495 pt wide, drawn as SVG and marked decorative. |
+| `table`, `thead`, `tbody`, `tr`, `th`, `td` | one table. The header is exactly one `thead` row, or else a first row made only of `th`; `tbody` and bare `tr` are the body. A cell holds text and `<br>` only (no markup, no nested table). Column widths come from `width` on a cell (a CSS length, or a plain number of pixels), a column that has none shares what the others leave of the table width (`width` on the `table`, else 495 pt), and a column given two widths, or widths that cannot add up to the table, are refused. The table is drawn in Helvetica (header bold) or in one added font chosen on the `table`; `td`, `th` and `tr` cannot set their own font, a table cannot be bold as a whole and Courier is not available for tables. No `colspan`, `rowspan`, `caption`, `tfoot` or `colgroup`. |
+| `img` | an image block from the `data:` URI in `src`, see Images below. `alt` becomes alt text (`alt_last`); `alt=""` makes it decorative (`artifact_last`); a blank `alt` is an error. |
+| `svg` | inline SVG, parsed by `Svg::parse` (the SVG subset, see [SVG](#svg)), sized by `width` or CSS. An SVG error carries the line of the page. |
+| `a href` | a link on the block whose whole content is the link: `http`, `https`, `mailto` or `#id` of an anchor of the document. A link covers one block, `<a>` inside `<a>` is an error, and an `<a>` inside running text is rejected like `<b>`. An `<a>` without `href` is a plain wrapper whose `id` is an anchor. |
+| any element with `id` | `add_anchor(id)` before the first block of the element. An id must be a valid anchor name and unique within the page. |
+| `input` (type `text`, `checkbox` or `radio`), `textarea`, `select` with `option`, `label` | one form field per control (see [Annotations and forms](#annotations-and-forms)). The field name is `name`, else `id`; `required`, `readonly`, `checked` and `selected` take no value. `title`, else the text of its `label` (`label for`, or a `label` that wraps the control), is the tooltip. Defaults: 200 by 20 pt, a text area 200 by 80 pt and multi-line, a check box and a radio button a 14 pt square. A radio button needs `name` (its group) and `value`; a check box takes no `value`; a drop-down's `option` `value`, if given, must equal its text, and with no `selected` option the first is selected. `optgroup`, other input types and `<form>` are refused. |
+| `style`, `title`, `meta`, `html lang` | the style sheet, and the document metadata: `title` and `lang` set the title and language only if the document has none yet. `meta` takes `charset` only, and it must be `utf-8`. `html`, `head` and `body` are optional. |
+| `page-break-before: always` and friends | `add_page_break` before or after the block, see CSS. |
+
+**CSS.** Sources are `<style>` (anywhere in the page, it applies to the whole page) and the `style` attribute. A
+property outside this table is rejected by name, so `color: red` fails instead of printing black text.
+
+| Property | Values | Notes |
+|---|---|---|
+| `font-size` | a length, 1 to 618 pt | inherited; the default is 12 pt (16 px) |
+| `font-weight` | `normal`, `bold`, or 100 to 900 (600 and up is bold) | inherited; selects the bold face of the family |
+| `font-family` | a list of names, quoted or not | inherited; the first name the document knows wins (see Fonts) |
+| `width`, `height` | a length above 0, at most 14400 pt | not inherited; `width` on `img`, `svg`, `table`, `th`, `td` and form controls, `height` on `img`, `svg` and form controls; refused by name elsewhere |
+| `page-break-before`, `page-break-after`, `break-before`, `break-after` | `always` or `page` (a page break); `auto` and `avoid` are accepted and do nothing | block elements only; the `page-break-*` and `break-*` spellings set the same thing |
+| `display` | `none` (the element and its subtree are skipped), `block`, `inline` | `inline` only on an element that is already inline; on a block element, `li`, or a part of a list, table or drop-down it is refused (there, only `none` is accepted) |
+
+- **Lengths** are a number with `px` (1 px = 0.75 pt), `pt`, `pc` (12 pt), `mm`, `cm` or `in`; a bare `0` is 0 pt. `%`,
+  `em`, `rem`, `vw`, a missing unit, a negative number and `auto` are rejected. A `width` or `height` attribute is a plain
+  number of CSS pixels (`%` and units are refused), and CSS wins over it.
+- **Selectors** are one type (`p`), class (`.note`) or id (`#top`) selector per rule, in comma lists, at most 1000 in all.
+  Combinators, compound selectors (`p.note`), attribute selectors, pseudo-classes, `*`, `@` rules (`@import`,
+  `@media`, `@page`) and `!important` are rejected. `inherit`, `initial`, `unset` and `revert` are rejected too.
+- **Cascade.** Rules apply by specificity (id, then class, then type), then source order; the `style` attribute beats
+  every rule. `font-size`, `font-weight` and `font-family` inherit; the other properties do not. The built-in rules are
+  the heading sizes and bold, `b` and `strong` bold, and `pre` in monospace; an author rule on the same element wins.
+- **Sizes of images and SVG.** With no `width` or `height`, an image is its pixel width times 0.75 and an SVG its own
+  width, at most the 495 pt text width. One of `width` and `height` fixes the other by the aspect ratio; given both, they
+  must keep it within 5 %, or the page is refused.
+
+**Images, and no network or file access.** An `img` takes `src="data:image/jpeg;base64,..."` (the JPEGs `Image::jpeg`
+accepts) or `data:image/svg+xml` (base64 or percent-encoded). Any other media type, PNG and GIF included, and any
+`src` that is not a `data:` URI (`http:`, `https:`, `file:`, a relative path) is refused by name without being opened.
+Nothing in the input can make the library read a file or open a socket: `<link rel="stylesheet">`, `@import`,
+`<iframe>`, `<object>`, `<script>` and `on*` attributes are rejected, no CSS property takes a URL, and nothing runs.
+The tests check it with a named pipe that must not be opened and a listener that must not be connected to.
+
+**Fonts: `font-family` and `name_font`.** Text is Helvetica unless `font-family` says otherwise. The first name in the
+list that the document knows wins, and a list with no known name is an error. `Helvetica`, `Arial` and `sans-serif` are
+the built-in Helvetica faces and `Courier` and `monospace` the Courier faces. `Document::name_font(name, font)` gives
+an added font (`add_font`) a name, and CSS can then use it. Names compare without regard to ASCII case or runs of
+white space, and a registered name beats a built-in alias (so on a PDF/A page `name_font("Arial", font)` makes `Arial`
+mean an embedded font). A regular and a bold face are two registrations, `Name` and `Name Bold`: bold text in a
+registered family (a heading, `<b>`, `font-weight: bold`) needs `Name Bold`, or the page is refused naming it, and
+`font-weight: normal` avoids it. A name is 1 to 64 bytes with no control character, comma, quote or backslash, at most
+256 names per document; an invalid name, a taken name or a font of another document is `Error::BadFont`.
+
+```rust
+use pdfgen_core::{Document, HtmlOptions};
+
+let mut doc = Document::new();
+let font = doc.add_font(std::fs::read("DejaVuSans.ttf")?)?;
+doc.name_font("DejaVu Sans", font)?;
+let mut options = HtmlOptions::default();
+options.bookmarks = true;
+doc.add_html(r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>Quarterly report</title>
+  <style>
+    p { font-family: "DejaVu Sans" }
+    .note { font-size: 10pt }
+  </style>
+</head>
+<body>
+  <h1 id="top">Quarterly report</h1>
+  <p>Totals by region.</p>
+  <table>
+    <thead><tr><th>Region</th><th>Total</th></tr></thead>
+    <tbody><tr><td>North</td><td>1200</td></tr></tbody>
+  </table>
+  <p class="note"><a href="#top">Back to the top</a></p>
+</body>
+</html>"##, &options)?;
+let pdf = doc.render()?;
+```
+
+`HtmlOptions` is `non_exhaustive`: start from `HtmlOptions::default()` (`bookmarks` is `false`) and assign the fields.
+
+The wrappers take the page as a string (Python and Node.js also accept bytes) and the one option, `bookmarks`, which is
+`PDFGEN_HTML_BOOKMARKS` (1) in the C ABI `flags`. `pdfgen_doc_name_font(doc, name, font)` takes the code that
+`pdfgen_doc_add_font` returned; a built-in code, another document's code, a bad or taken name or a 257th name is
+`PDFGEN_ERR_ARG` (`-3`). A page that is outside the subset, or over 16 MiB, is `PDFGEN_ERR_CORE` (`-4`), with the line
+and the feature in `pdfgen_last_error()` (the messages are those under Errors, below). In every case the document is
+unchanged, and the wrapper raises its usual error (`PdfException` in .NET and Java, `PdfError` in Node.js and Python,
+an `error` in Go).
+
+```csharp
+doc.NameFont("DejaVu Sans", font);                    // .NET: font is the PdfCustomFont from AddFont
+doc.AddHtml(html, bookmarks: true);
+```
+
+```js
+doc.nameFont('DejaVu Sans', font);                    // Node.js
+doc.addHtml(html, { bookmarks: true });
+```
+
+```python
+doc.name_font("DejaVu Sans", font)                    # Python
+doc.add_html(html, bookmarks=True)
+```
+
+```java
+doc.nameFont("DejaVu Sans", font);                    // Java: addHtml(html) is the same with bookmarks off
+doc.addHtml(html, true);
+```
+
+```go
+err = doc.NameFont("DejaVu Sans", font)               // Go
+err = doc.AddHtml(html, true)
+```
+
+```c
+pdfgen_doc_name_font(doc, "DejaVu Sans", font_code);  /* C: font_code from pdfgen_doc_add_font */
+pdfgen_doc_add_html(doc, (const uint8_t *)html, strlen(html), PDFGEN_HTML_BOOKMARKS);
+```
+
+**Errors.** A page that is outside the subset fails with `Error::BadHtml`, which displays as `bad html: line N: ...`
+with the element, attribute, property or value. `add_html` is all or nothing: the page is converted completely before
+the document is touched, so on an error the document (blocks, links, roles and metadata) is unchanged. The blocks are
+then checked like hand-added ones when `render` runs (a duplicate anchor or field name, a PDF/UA rule). These are the
+messages for common mistakes, after `bad html: `:
+
+| Input | Error |
+|---|---|
+| `<p>Total: <b>12</b></p>` | `line 1: <b> formats only part of its paragraph, and pdfgen draws a paragraph in one font: split the paragraph so that <b> wraps all of one (for example <p><b>text</b></p>)` |
+| `<p style="color: red">x</p>` | `` line 1: property `color` is not supported (supported: font-size, font-weight, font-family, width, height, page-break-before, page-break-after, break-before, break-after, display) `` |
+| `<p style="margin: 4pt">x</p>` | `` line 1: property `margin` is not supported (the paragraph gap is fixed; margins cannot be set) `` |
+| `<p style="font-size: 1.2em">x</p>` | `` line 1: unit `em` of font-size is not supported (use px, pt, pc, mm, cm or in) `` |
+| `div p { font-size: 9pt }` on line 3 of a `<style>` | `` line 3: selector `div p` is not supported: combinators (descendant, `>`, `+`, `~`) are not allowed `` |
+| `@import url(x.css);` on line 2 of a `<style>` | `` line 2: at-rule `@import` is not supported `` |
+| `<img src="https://example.com/logo.png">` | `line 1: <img src="https://example.com/logo.png"> is not a data: URI; pdfgen reads only images embedded in the page and never opens files or the network (use data:image/jpeg;base64,...)` |
+| `<img src="data:image/png;base64,...">` | `` line 1: <img src> media type `image/png` is not supported: an <img> needs a JPEG (data:image/jpeg;base64,...) or an SVG (data:image/svg+xml); PNG and GIF are not embedded `` |
+| `<form>` on line 3 | `line 3: <form> is not supported: forms are not supported (pdfgen writes no submit action); put the controls directly in the page` |
+| `<script>1</script>` | `line 1: <script> is not supported` |
+| `<p class=note>x</p>` | `` line 1: attribute `class` of <p> must have a quoted value `` |
+| `<div>` that is never closed | `line 1: unclosed element <div>: no </div> before the end of the input` |
+| `<p>caf&eacute;</p>` | `` line 1: unknown entity `&eacute;` `` |
+| `<table><tr><td colspan="2">x</td></tr></table>` | `` line 1: attribute `colspan` of <td> is not supported (pdfgen tables have no spanning cells) `` |
+| `<p style="font-family: Georgia, serif">x</p>` | `` line 1: font-family `Georgia, serif` has no name this document knows; register a font with name_font, or use Helvetica, Arial, sans-serif, Courier or monospace `` |
+
+**Limits.** The page is at most 16 MiB, 200 000 elements and 64 levels deep, with at most 64 names in a `class`
+attribute and 128 attributes on an element. A style sheet has at most 1000 selectors, a declaration block or `style`
+attribute at most 256 declarations, and a `font-family` at most 32 names; the text of one `pre` is at most 4 MiB after
+tabs and spaces are expanded. Entities are the five XML ones (`&amp; &lt; &gt; &quot; &apos;`),
+`&nbsp; &copy; &reg; &mdash; &ndash; &hellip; &lsquo; &rsquo; &ldquo; &rdquo; &bull; &euro; &trade;` and numeric
+references (a carriage return reference, `&#13;`, is an error); any other is an error. `<!DOCTYPE html>` is allowed once, comments are skipped, and `<script>`,
+`<template>`, `<?...?>` and CDATA are errors.
+
+**With the other features.** `add_html` appends to the document, so it mixes with `add_text`, `add_table` and the
+other calls and can be called more than once. Ids become anchors and `a href="#id"` links to them; headings carry the
+PDF/UA heading role, `img alt` the alternative text and `hr` the decorative role, and a page of headings, text, tables
+and images with alt text passes the PDF/UA check, but an `img` with no `alt` is refused when `render` runs in PDF/UA
+mode. In PDF/UA and PDF/A mode every text block needs an added font, so register fonts with `name_font` and set
+`font-family` on `body` (the regular and `Name Bold` for headings); a nested list or an indented `pre` also needs a
+glyph for U+00A0 in that font. Form controls follow the rules of [Annotations and forms](#annotations-and-forms): PDF/A
+refuses every field, and PDF/UA a text field and a drop-down.
+
+Not supported, on purpose: HTML5 error recovery, inline formatting inside a paragraph (inline runs), text colour,
+backgrounds, borders, margins and padding, alignment, floats, positioning, flex and grid, columns, media queries,
+units other than `px`, `pt`, `pc`, `mm`, `cm` and `in`, cell spans, nested tables, scripts, external resources, and
+right-to-left text or shaping.
+
 
 ## Use from .NET
 
@@ -741,13 +1231,19 @@ constants that each wrapper declares for itself.
 | `pdfgen_doc_add_page_break(doc)` | force a new page |
 | `pdfgen_doc_add_image_raw(doc, w, h, channels, data, len, width_pt)` | 8-bit RGB (`3`) or gray (`1`) |
 | `pdfgen_doc_add_image_jpeg(doc, data, len, width_pt)` | embed a JPEG |
+| `pdfgen_doc_add_svg(doc, data, len, width_pt)` | add an SVG (UTF-8 text) as vector graphics; parsed at the call |
 | `pdfgen_table_new(widths, ncols, font_size)` / `pdfgen_table_free(t)` | table builder; NULL on error |
 | `pdfgen_table_set_header(t, cells, n)` / `pdfgen_table_add_row(t, cells, n)` | fill the table |
 | `pdfgen_doc_add_table(doc, t)` | copy the table into the document |
 | `pdfgen_doc_set_limit(doc, id, value)` / `pdfgen_doc_get_limit(doc, id, &value)` | lower or read one per-document limit (`PDFGEN_LIMIT_*`) |
+| `pdfgen_doc_set_pdfua(doc, level)` | PDF/UA level of `render` (`PDFGEN_PDFUA_OFF`, `PDFGEN_PDFUA_2`) |
+| `pdfgen_doc_heading_last(doc, level)` / `pdfgen_doc_alt_last(doc, text)` / `pdfgen_doc_artifact_last(doc)` | role of the last block: heading 1 to 6, alternative text, decorative |
 | `pdfgen_doc_set_metadata(doc, field, value)` | set or clear (NULL or `""`) one metadata field (`PDFGEN_META_*`); the dates are ISO 8601 strings |
 | `pdfgen_doc_add_anchor(doc, name)` / `pdfgen_doc_add_bookmark(doc, title, level)` | name a place; add an outline entry for the place of the next content |
-| `pdfgen_doc_link_last(doc, kind, target)` | make the last text or image block a link (`PDFGEN_LINK_URI`, `PDFGEN_LINK_ANCHOR`) |
+| `pdfgen_doc_link_last(doc, kind, target)` | make the last text, image or SVG block a link (`PDFGEN_LINK_URI`, `PDFGEN_LINK_ANCHOR`) |
+| `pdfgen_doc_annotate_last(doc, kind, contents)` | annotate the last block (`PDFGEN_ANNOT_HIGHLIGHT`, `_UNDERLINE`, `_STRIKEOUT`, `_NOTE`) |
+| `pdfgen_doc_add_text_field(...)` / `pdfgen_doc_add_checkbox(...)` / `pdfgen_doc_add_radio(...)` / `pdfgen_doc_add_dropdown(...)` | add a form field as a block (`PDFGEN_FIELD_FLAG_*`) |
+| `pdfgen_doc_name_font(doc, name, font)` / `pdfgen_doc_add_html(doc, html, len, flags)` | name an added font for CSS `font-family`; add an HTML page (UTF-8, `len` bytes, at most 16 MiB; `PDFGEN_HTML_BOOKMARKS`) |
 | `pdfgen_doc_render(doc, &data, &len)` / `pdfgen_buffer_free(data, len)` | produce the PDF bytes |
 
 ## Regenerating font data
@@ -766,7 +1262,7 @@ means adding it to `Font` and `Font::metrics` in `core/src/lib.rs`.
 ## What is and is not validated
 
 Every PDF the tests produce (written to `target/test-pdfs/`) goes through three
-layers, all inside `cargo test`, plus an optional fourth:
+layers, all inside `cargo test`, plus two optional ones:
 
 1. **`qpdf --check`**: syntax, xref, stream lengths, stream decoding.
 2. **Arlington PDF Model** (`core/tests/common/mod.rs`): the PDF is parsed with
@@ -784,11 +1280,30 @@ layers, all inside `cargo test`, plus an optional fourth:
    `BT`/`ET` and marked content. Resource names for `Tf`, `Do`, `gs`, `cs`, `sh`
    and `BDC` must resolve, and shown bytes must fall within the font's
    `FirstChar`..`LastChar`.
-4. **pdfcpu strict mode** (optional, needs pdfcpu installed): run
+4. **Pixels** (Ghostscript, `core/tests/svg_pixels.rs`, `core/tests/annotations.rs`, `core/tests/forms.rs`): SVG
+   output is rasterised at 72 dpi with no anti-aliasing and a few pixels are read well away from any
+   edge, because no structure checker sees a flipped y axis, a wrong `viewBox` mapping or a
+   wrong arc. The same is done for annotations and fields: a highlight tints the pixels under its quad and not above
+   it, an underline and a strike-out are drawn at their rows, the note icon is in the margin, a checked box differs
+   from an unchecked one, a radio dot, a text field's border and text, and a drop-down's option and arrow. The tests skip with a notice when `gs` is missing, and fail instead when
+   `PDFGEN_REQUIRE_GS=1`, as CI sets it. They depend on one rasteriser, so a failure may be
+   Ghostscript's.
+5. **pdfcpu strict mode** (optional, needs pdfcpu installed): run
    `tools/validate-pdfcpu.sh` after `cargo test`.
 
 Both checkers have tests of their own: valid files that must pass and seeded
 violations that must be reported.
+
+PDF/UA output also goes through veraPDF's `ua2` profile (`core/tests/pdfua.rs`, `core/tests/common/verapdf.rs`), which
+runs when `verapdf` is on `PATH` and fails when it is missing and `PDFGEN_REQUIRE_VERAPDF=1`, as CI sets it; the
+Arlington check for those files runs without the font resources (decision 52).
+
+Annotations and forms add Arlington models (`AnnotText`, `AnnotHighlight`, `AnnotUnderline`, `AnnotStrikeOut`,
+`AnnotWidget`, the appearance, form XObject, `InteractiveForm` and field models); the checker merges a widget that is
+also a field with its field model (decision 53). Their tests read the fields back with `qpdf --json` (names, types and
+values) and, where `pdfcpu` is installed, compare `pdfcpu form list`; they skip the pdfcpu step with a notice when it is
+missing. The annotation documents pass veraPDF's `ua2` profile, PDF/A-4 and both together; forms of check boxes and
+radio buttons pass `ua2` (text fields and drop-downs are refused in PDF/UA mode, see above).
 
 ### Randomised input tests
 
@@ -801,6 +1316,14 @@ mutated JPEG headers. For every input `render` must not panic, must return `Ok` 
 one of the documented errors, and every file it returns must pass layers 2 and 3
 above. One document in 20 also goes through `qpdf --check`, except documents that
 hold a header-only JPEG, which qpdf cannot decode.
+
+The SVG generator in the same file builds random documents from the supported subset (shapes, every path command,
+styles, `use`, text, opacity; every third one with values that must be rejected, such as `1e39`, `NaN`, `url(#g)` or
+a bad flag) and mutates them byte by byte. `Svg::parse` must not panic or hang, a rejection must be a `BadSvg` with
+a line number, and every file that renders must pass layers 2 and 3, one in 20 also `qpdf --check`.
+`core/tests/svg_hostile.rs` runs with an allocator that counts bytes: a `use` bomb, deep nesting, an 8 MiB path,
+a 1 MB attribute, entity expansion and huge or `NaN` numbers must each fail within a time budget and under a
+memory ceiling the test sets.
 
 The defaults (seed 1, 300 documents, 3000 JPEG mutations) take about 12 s in a debug
 build. A failure prints the seed and iteration. For a longer run:
@@ -823,15 +1346,17 @@ from a real-world corpus. It has run only on Linux x86-64 with Rust 1.100.0.
 
 Limits, so "passes" isn't read as "certified":
 
-- **Model subset:** only the 18 Arlington models reachable from objects this
+- **Model subset:** only the Arlington models reachable from objects this
   writer emits are vendored. A new object kind fails the check until its model is
-  added.
+  added (`ExtGState` was, for SVG opacity; the annotation, widget, field and appearance models, for annotations and forms).
 - **Arlington's own scope:** Arlington doesn't cover every prose rule in ISO
   32000-2.
 - **Operator table:** written from the standard's operator summary, not checked
   line by line against the normative text.
 - **pdfcpu:** its documentation calls its PDF 2.0 validation "rudimentary".
-- **Rendering:** not tested.
+- **Rendering:** tested only for SVG, annotations and fields, whose geometry, caps, dashes, arcs, text anchors,
+  blending and appearances are checked as pixels with Ghostscript (layer 4). Only Ghostscript renders them: no
+  viewer, and no viewer's regenerated appearance, was tested, and no filled-in form was saved by a viewer.
 - **JPEG decode:** only a grayscale JPEG goes through the full `qpdf` decode;
   RGB JPEG is tested for header parsing only.
 

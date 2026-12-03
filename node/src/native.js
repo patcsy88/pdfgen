@@ -66,12 +66,34 @@ export const n = {
   pdfgen_doc_add_image_jpeg: lib.func(
     'int pdfgen_doc_add_image_jpeg(void *doc, const uint8_t *data, size_t len, float width_pt)',
   ),
+  pdfgen_doc_add_svg: lib.func('int pdfgen_doc_add_svg(void *doc, const uint8_t *data, size_t len, float width_pt)'),
+  pdfgen_doc_name_font: lib.func('int pdfgen_doc_name_font(void *doc, const char *name, int font)'),
+  pdfgen_doc_add_html: lib.func('int pdfgen_doc_add_html(void *doc, const uint8_t *html, size_t len, int flags)'),
 
   pdfgen_table_new: lib.func('void *pdfgen_table_new(const float *widths, size_t ncols, float font_size)'),
   pdfgen_table_free: lib.func('void pdfgen_table_free(void *table)'),
   pdfgen_table_set_header: lib.func('int pdfgen_table_set_header(void *table, const char **cells, size_t n)'),
   pdfgen_table_add_row: lib.func('int pdfgen_table_add_row(void *table, const char **cells, size_t n)'),
   pdfgen_doc_add_table: lib.func('int pdfgen_doc_add_table(void *doc, const void *table)'),
+  pdfgen_doc_add_table_with_font: lib.func('int pdfgen_doc_add_table_with_font(void *doc, const void *table, int font)'),
+  pdfgen_doc_set_pdfa: lib.func('int pdfgen_doc_set_pdfa(void *doc, int level)'),
+  pdfgen_doc_set_pdfua: lib.func('int pdfgen_doc_set_pdfua(void *doc, int level)'),
+  pdfgen_doc_heading_last: lib.func('int pdfgen_doc_heading_last(void *doc, int level)'),
+  pdfgen_doc_alt_last: lib.func('int pdfgen_doc_alt_last(void *doc, const char *text)'),
+  pdfgen_doc_artifact_last: lib.func('int pdfgen_doc_artifact_last(void *doc)'),
+  pdfgen_doc_annotate_last: lib.func('int pdfgen_doc_annotate_last(void *doc, int kind, const char *contents)'),
+  pdfgen_doc_add_text_field: lib.func(
+    'int pdfgen_doc_add_text_field(void *doc, const char *name, const char *value, float width_pt, float height_pt, int flags, const char *tooltip)',
+  ),
+  pdfgen_doc_add_checkbox: lib.func(
+    'int pdfgen_doc_add_checkbox(void *doc, const char *name, int checked, float size_pt, int flags, const char *tooltip)',
+  ),
+  pdfgen_doc_add_radio: lib.func(
+    'int pdfgen_doc_add_radio(void *doc, const char *group, const char *export_value, int selected, float size_pt, int flags, const char *tooltip)',
+  ),
+  pdfgen_doc_add_dropdown: lib.func(
+    'int pdfgen_doc_add_dropdown(void *doc, const char *name, const char **options, size_t n, int selected, float width_pt, float height_pt, int flags, const char *tooltip)',
+  ),
 
   pdfgen_doc_render: lib.func('int pdfgen_doc_render(const void *doc, _Out_ void **out_data, _Out_ size_t *out_len)'),
   pdfgen_buffer_free: lib.func('void pdfgen_buffer_free(void *data, size_t len)'),

@@ -62,6 +62,38 @@ export const Band = Object.freeze({
   Footer: 1,
 });
 
+/** The PDF/A levels for `PdfDocument.setPdfa`. Values match the C ABI `PDFGEN_PDFA_*` ids. */
+export const PdfaLevel = Object.freeze({
+  /** An ordinary PDF 2.0 file (the default). */
+  Off: 0,
+  /** PDF/A-4 (ISO 19005-4), base level. */
+  A4: 4,
+});
+
+/** The PDF/UA levels for `PdfDocument.setPdfUa`. Values match the C ABI `PDFGEN_PDFUA_*` ids. */
+export const PdfUaLevel = Object.freeze({
+  /** An ordinary PDF 2.0 file (the default). */
+  Off: 0,
+  /** PDF/UA-2 (ISO 14289-2), a tagged file. */
+  Ua2: 2,
+});
+
+/** The annotation kinds for `PdfDocument.annotateLast`. Values match the C ABI `PDFGEN_ANNOT_*` ids. */
+export const AnnotKind = Object.freeze({
+  /** A yellow highlight over each line of a text block. */
+  Highlight: 0,
+  /** A red line under each line of a text block. */
+  Underline: 1,
+  /** A red line through each line of a text block. */
+  StrikeOut: 2,
+  /** A sticky note in the left margin, on a text, image or SVG block. */
+  Note: 3,
+});
+
+const FIELD_REQUIRED = 1;
+const FIELD_READONLY = 2;
+const FIELD_MULTILINE = 4;
+
 const pad = (v, width) => String(v).padStart(width, '0');
 
 /** Raised when the native library reports an error. `code` is the negative PDFGEN_ERR_* value. */
@@ -92,6 +124,21 @@ function requireCells(cells) {
   if (!Array.isArray(cells)) throw new TypeError('cells must be an array of strings');
   cells.forEach((c, i) => requireString(c, `cells[${i}]`));
   return cells;
+}
+
+function optionalString(value, name) {
+  return value === null || value === undefined ? null : requireString(value, name);
+}
+
+/** The flags and tooltip of a field options object. `multiline` is passed on: the library refuses it outside a text field. */
+function fieldOptions(options) {
+  if (options === null || typeof options !== 'object') throw new TypeError('options must be an object');
+  for (const k of ['required', 'readOnly', 'multiline']) {
+    if (options[k] !== undefined && typeof options[k] !== 'boolean') throw new TypeError(`${k} must be a boolean`);
+  }
+  const flags =
+    (options.required ? FIELD_REQUIRED : 0) | (options.readOnly ? FIELD_READONLY : 0) | (options.multiline ? FIELD_MULTILINE : 0);
+  return { flags, tooltip: optionalString(options.tooltip, 'tooltip') };
 }
 
 function requireNonNegativeInt(value, name) {
@@ -247,6 +294,24 @@ export class PdfDocument {
   }
 
   /**
+   * Gives a font from `addFont` a name that the CSS `font-family` of `addHtml` can use: 1 to 64 characters without
+   * control characters, commas, quotes or backslashes. Names compare without regard to ASCII case or to runs of
+   * white space; a regular and a bold face of one family are two names, `Name` and `Name Bold`. A bad name, a
+   * name already taken, or more than 256 names throws a `PdfError` (code -3) and changes nothing. A `CustomFont`
+   * from another document, or a value that is not one, throws a TypeError.
+   * @param {string} name
+   * @param {CustomFont} font
+   */
+  nameFont(name, font) {
+    const h = this.#h;
+    requireString(name, 'name');
+    if (!(font instanceof CustomFont)) throw new TypeError('font must be a CustomFont returned by addFont');
+    if (font.document !== this) throw new TypeError('font belongs to a different PdfDocument');
+    check(n.pdfgen_doc_name_font(h, name, font.code));
+    return this;
+  }
+
+  /**
    * Sets a per-document limit; `limit` is a `Limit` value. Any value from the limit's floor up to its ceiling (the
    * default) is accepted. A `limit` that is not an int32 integer, or a `value` that is not a non-negative safe
    * integer, throws a `RangeError` before any native call. A value the library rejects (outside the limit's
@@ -296,6 +361,46 @@ export class PdfDocument {
     requireInt32(field, 'field');
     const text = value === null || value === undefined ? null : requireString(value, 'value');
     check(n.pdfgen_doc_set_metadata(h, field, text));
+    return this;
+  }
+
+  /**
+   * Sets the PDF/A level `render` conforms to; `level` is a `PdfaLevel` value. A PDF/A file has an XMP stream with the
+   * PDF/A identification (even with no metadata), no Info dictionary (the dates are in the XMP), an sRGB output
+   * intent and the Print flag on link annotations, and it embeds every font. The four built-in faces are not
+   * embedded, so every piece of text needs a `CustomFont` from `addFont`, and a table needs
+   * `addTable(table, font)`. `render` throws a `PdfError` (code -4) whose message names the block (its zero-based
+   * position among the blocks added, and its kind) or the band for text or a table in a built-in face, a header
+   * or footer with text in a built-in face, an SVG with text, or a character the added font has no glyph for
+   * (this includes the digits of `{page}`). Set the language with `setMetadata` too: PDF/A-4 recommends it. A
+   * `level` that is not an int32 integer throws a `RangeError` before any native call; any value other than
+   * `PdfaLevel.Off` or `PdfaLevel.A4` throws a `PdfError` with code -3 and keeps the old level.
+   * @param {number} level
+   */
+  setPdfa(level) {
+    const h = this.#h;
+    requireInt32(level, 'level');
+    check(n.pdfgen_doc_set_pdfa(h, level));
+    return this;
+  }
+
+  /**
+   * Sets the PDF/UA level `render` conforms to; `level` is a `PdfUaLevel` value. PDF/UA-2 (ISO 14289-2) is a tagged
+   * file: a structure tree, marked content, the document title and language, and the PDF/UA identification in the
+   * XMP. `render` throws a `PdfError` (code -4) whose message names the block (its zero-based position among the
+   * blocks added, and its kind) or the band for text, a table or a header or footer in a built-in face (add a font
+   * with `addFont`), a missing title or language (`setMetadata`), an image or SVG with neither alternative text
+   * (`altLast`) nor `artifactLast`, a heading level that skips (the first heading is 1), or a link on an image with
+   * no alternative text. `headingLast`, `altLast` and `artifactLast` are accepted whether or not PDF/UA is on, and
+   * ignored when it is off. Combines with `setPdfa`. A `level` that is not an int32 integer throws a `RangeError`
+   * before any native call; any value other than `PdfUaLevel.Off` or `PdfUaLevel.Ua2` throws a `PdfError` with
+   * code -3 and keeps the old level.
+   * @param {number} level
+   */
+  setPdfUa(level) {
+    const h = this.#h;
+    requireInt32(level, 'level');
+    check(n.pdfgen_doc_set_pdfua(h, level));
     return this;
   }
 
@@ -380,7 +485,7 @@ export class PdfDocument {
   }
 
   /**
-   * Makes the most recently added text or image block a link to the external `uri`. Throws a `PdfError` with code
+   * Makes the most recently added text, image or SVG block a link to the external `uri`. Throws a `PdfError` with code
    * -3 if there is no such block, it is already linked, or the URI is rejected (for example a `javascript:` URI).
    * @param {string} uri
    */
@@ -391,13 +496,140 @@ export class PdfDocument {
   }
 
   /**
-   * Makes the most recently added text or image block a link to the anchor `name`, added with `addAnchor` before
+   * Makes the most recently added text, image or SVG block a link to the anchor `name`, added with `addAnchor` before
    * or after it. Errors as for `linkLastToUri`; an unknown anchor is reported by `render` (`PdfError`, code -4).
    * @param {string} name
    */
   linkLastToAnchor(name) {
     const h = this.#h;
     check(n.pdfgen_doc_link_last(h, 1, requireString(name, 'name')));
+    return this;
+  }
+
+  /**
+   * Makes the most recently added text block a heading of `level` 1 to 6 (default: a paragraph). Throws a
+   * `PdfError` with code -3 if the level is outside 1 to 6, there is no block, the last block is not text, or it
+   * already has a role (`headingLast`, `altLast` or `artifactLast`). A `level` that is not an int32 integer throws a
+   * `RangeError` before any native call. See `setPdfUa`.
+   * @param {number} level
+   */
+  headingLast(level) {
+    const h = this.#h;
+    requireInt32(level, 'level');
+    check(n.pdfgen_doc_heading_last(h, level));
+    return this;
+  }
+
+  /**
+   * Gives the most recently added image or SVG block alternative text: 1 to 1024 bytes of UTF-8 without control
+   * characters other than TAB, LF and CR. A `text` that is not a string without NUL throws a `TypeError` before any
+   * native call. Throws a `PdfError` with code -3 if the text is rejected, there is no block, the last block is not an
+   * image or an SVG, or it already has a role. See `setPdfUa`.
+   * @param {string} text
+   */
+  altLast(text) {
+    const h = this.#h;
+    check(n.pdfgen_doc_alt_last(h, requireString(text, 'text')));
+    return this;
+  }
+
+  /**
+   * Marks the most recently added image, SVG or text block as decorative: an artifact, skipped by assistive
+   * technology. Throws a `PdfError` with code -3 if there is no block, the last block is not an image, an SVG or
+   * text, or it already has a role. See `setPdfUa`.
+   */
+  artifactLast() {
+    check(n.pdfgen_doc_artifact_last(this.#h));
+    return this;
+  }
+
+  /**
+   * Annotates the most recently added block; `kind` is an `AnnotKind` value and `contents` the annotation's text,
+   * 1 to 4096 bytes. `Highlight`, `Underline` and `StrikeOut` mark every line of a text block; `Note` goes on a text,
+   * image or SVG block. A block carries at most one annotation of each kind and may also be a link. An unknown kind,
+   * a rejected text, no block, a last block the kind does not apply to or a repeated kind throws a `PdfError` with
+   * code -3 and the reason, and leaves the document unchanged. A `kind` that is not an int32 integer throws a
+   * `RangeError`, and a `contents` that is not a string without NUL a `TypeError`, before any native call.
+   * @param {number} kind
+   * @param {string} contents
+   */
+  annotateLast(kind, contents) {
+    const h = this.#h;
+    requireInt32(kind, 'kind');
+    check(n.pdfgen_doc_annotate_last(h, kind, requireString(contents, 'contents')));
+    return this;
+  }
+
+  /**
+   * Adds a text field as a block at the left margin. `options`: `value` (string, default empty), `width` (8 to 495
+   * pt, default 200), `height` (8 to 700 pt, default 20), `required`, `readOnly`, `multiline` (booleans) and
+   * `tooltip` (1 to 256 bytes). The field rules (the name: 1 to 128 printable ASCII bytes without `.`, unique in the
+   * document; sizes; value; tooltip) are checked by `render`, which throws a `PdfError` (code -4) naming the block.
+   * A size that is not finite and above 0 throws a `PdfError` with code -3 at once; a string that is not a string
+   * without NUL, or a flag that is not a boolean, throws a `TypeError` before any native call. PDF/UA mode needs a
+   * tooltip and refuses text fields; PDF/A mode refuses every field.
+   * @param {string} name
+   * @param {{value?: string, width?: number, height?: number, required?: boolean, readOnly?: boolean, multiline?: boolean, tooltip?: string}} [options]
+   */
+  addTextField(name, options = {}) {
+    const h = this.#h;
+    const nm = requireString(name, 'name');
+    const { flags, tooltip } = fieldOptions(options);
+    const value = optionalString(options.value, 'value');
+    check(n.pdfgen_doc_add_text_field(h, nm, value, options.width ?? 200, options.height ?? 20, flags, tooltip));
+    return this;
+  }
+
+  /**
+   * Adds a check box as a block, a square of `options.size` points (8 to 100, default 14), ticked if `options.checked`.
+   * Other options and errors as for `addTextField`; `multiline` throws a `PdfError` with code -3.
+   * @param {string} name
+   * @param {{checked?: boolean, size?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
+   */
+  addCheckbox(name, options = {}) {
+    const h = this.#h;
+    const nm = requireString(name, 'name');
+    const { flags, tooltip } = fieldOptions(options);
+    if (options.checked !== undefined && typeof options.checked !== 'boolean') throw new TypeError('checked must be a boolean');
+    check(n.pdfgen_doc_add_checkbox(h, nm, options.checked ? 1 : 0, options.size ?? 14, flags, tooltip));
+    return this;
+  }
+
+  /**
+   * Adds one radio button of the group `group` (the field's name) as a block, a square of `options.size` points (8 to
+   * 100, default 14), on if `options.selected`. `exportValue` is the group's value when this button is on (1 to 64
+   * printable ASCII bytes without `/`, unique in the group); add the buttons of a group one after the other, at most
+   * one selected. Other options and errors as for `addTextField`; `multiline` throws a `PdfError` with code -3.
+   * @param {string} group
+   * @param {string} exportValue
+   * @param {{selected?: boolean, size?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
+   */
+  addRadio(group, exportValue, options = {}) {
+    const h = this.#h;
+    const g = requireString(group, 'group');
+    const ex = requireString(exportValue, 'exportValue');
+    const { flags, tooltip } = fieldOptions(options);
+    if (options.selected !== undefined && typeof options.selected !== 'boolean') throw new TypeError('selected must be a boolean');
+    check(n.pdfgen_doc_add_radio(h, g, ex, options.selected ? 1 : 0, options.size ?? 14, flags, tooltip));
+    return this;
+  }
+
+  /**
+   * Adds a drop-down of `choices` (an array of 1 to 256 strings of 1 to 256 bytes) as a block. `options.selected` is
+   * the index of the chosen choice (default none). A negative index other than -1 throws a `PdfError` with code -3;
+   * one past the choices is reported by `render` (code -4). `width` and `height` default to 200 and 20. Other
+   * options and errors as for `addTextField`; `multiline` throws a `PdfError` with code -3.
+   * @param {string} name
+   * @param {string[]} choices
+   * @param {{selected?: number, width?: number, height?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
+   */
+  addDropdown(name, choices, options = {}) {
+    const h = this.#h;
+    const nm = requireString(name, 'name');
+    const opts = requireCells(choices);
+    const { flags, tooltip } = fieldOptions(options);
+    const selected = options.selected === undefined || options.selected === null ? -1 : requireInt32(options.selected, 'selected');
+    check(n.pdfgen_doc_add_dropdown(h, nm, opts, opts.length, selected, options.width ?? 200, options.height ?? 20, flags, tooltip));
     return this;
   }
 
@@ -460,10 +692,74 @@ export class PdfDocument {
     return this;
   }
 
-  /** Copies the table into the document; the caller still owns `table`. */
-  addTable(table) {
+  /**
+   * Adds an SVG as vector graphics, `widthPt` points wide; the height follows its aspect ratio. `svg` is UTF-8 SVG
+   * text: a string (encoded here; one with a lone surrogate throws a `TypeError`), a `Buffer` or a `Uint8Array`.
+   * The text is parsed now: a document outside the supported subset (see the README), malformed XML or one over
+   * the limits throws a `PdfError` (code -4) whose message has the line and the feature, and the document is
+   * unchanged. A `widthPt` that is not finite and above 0 throws a `PdfError` with code -3.
+   * @param {string | Uint8Array} svg
+   * @param {number} widthPt
+   */
+  addSvg(svg, widthPt) {
+    let data = svg;
+    if (typeof svg === 'string') {
+      if (!svg.isWellFormed()) throw new TypeError('svg must not contain a lone surrogate');
+      data = Buffer.from(svg, 'utf8');
+    } else if (!(svg instanceof Uint8Array)) {
+      throw new TypeError('svg must be a string, Buffer or Uint8Array');
+    }
+    check(n.pdfgen_doc_add_svg(this.#h, data, typedArrayLength.call(data), widthPt));
+    return this;
+  }
+
+  /**
+   * Parses a page or fragment of HTML and appends its blocks, in order: headings, paragraphs, lists, tables, links
+   * and the rest of the documented subset of HTML and CSS (see the README). Anything outside the subset, and any
+   * HTML over 16 MiB, throws a `PdfError` (code -4) whose message names it and its line, and the document is
+   * unchanged. `options.bookmarks` (default `false`) also adds a bookmark for each heading `h1` to `h6`. The page
+   * may name fonts added with `nameFont` in `font-family`. `html` is a string (one with a lone surrogate throws a
+   * `TypeError`), a `Buffer` or a `Uint8Array` of UTF-8.
+   * @param {string | Uint8Array} html
+   * @param {{ bookmarks?: boolean }} [options]
+   */
+  addHtml(html, options = {}) {
+    if (options === null || typeof options !== 'object') throw new TypeError('options must be an object');
+    const { bookmarks = false } = options;
+    if (typeof bookmarks !== 'boolean') throw new TypeError('options.bookmarks must be a boolean');
+    let data = html;
+    if (typeof html === 'string') {
+      if (!html.isWellFormed()) throw new TypeError('html must not contain a lone surrogate');
+      data = Buffer.from(html, 'utf8');
+    } else if (!(html instanceof Uint8Array)) {
+      throw new TypeError('html must be a string, Buffer or Uint8Array');
+    }
+    check(n.pdfgen_doc_add_html(this.#h, data, typedArrayLength.call(data), bookmarks ? 1 : 0));
+    return this;
+  }
+
+  /**
+   * Copies the table into the document; the caller still owns `table`. With a `CustomFont` from `addFont` on this
+   * document, the header and the body are set in that font (widths come from its advances; an added font is one
+   * face, so the header is not bold and its grey shading marks it). A `CustomFont` from another document throws a
+   * TypeError. Without `font` the table is set in Helvetica; a built-in `Font` value is a `PdfError` (code -3).
+   * @param {PdfTable} table
+   * @param {CustomFont} [font]
+   */
+  addTable(table, font) {
     if (!(table instanceof PdfTable)) throw new TypeError('table must be a PdfTable');
-    check(n.pdfgen_doc_add_table(this.#h, table.handle));
+    if (font === undefined) {
+      check(n.pdfgen_doc_add_table(this.#h, table.handle));
+      return this;
+    }
+    const h = this.#h;
+    if (font instanceof CustomFont) {
+      if (font.document !== this) throw new TypeError('font belongs to a different PdfDocument');
+      font = font.code;
+    } else {
+      requireInt32(font, 'font');
+    }
+    check(n.pdfgen_doc_add_table_with_font(h, table.handle, font));
     return this;
   }
 

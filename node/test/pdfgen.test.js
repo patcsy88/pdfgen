@@ -9,7 +9,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Band, Font, Limit, MetadataField, PageSlot, PdfDocument, PdfError, PdfTable } from '../src/index.js';
+import { Worker } from 'node:worker_threads';
+import { AnnotKind, Band, Font, Limit, MetadataField, PageSlot, PdfaLevel, PdfDocument, PdfError, PdfTable, PdfUaLevel } from '../src/index.js';
+import { ITERATIONS, WORKERS, buildDocument } from './stress-worker.js';
 
 const outDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'test-output');
 
@@ -387,6 +389,114 @@ describe('images', () => {
     } finally {
       doc.dispose();
     }
+  });
+});
+
+const SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50">' +
+  '<rect x="10" y="5" width="30" height="20" fill="#f00" fill-opacity="0.5"/>' +
+  '<path d="M0 0 L100 50" stroke="blue"/><text x="5" y="45" font-size="8">Hi</text></svg>';
+
+describe('svg', () => {
+  it('draws an SVG as vector operators, not an image', () => {
+    const path = checked('svg.pdf', render((d) => d.addSvg(SVG, 200)));
+    const text = qdf(path);
+    // A 100 x 50 viewBox at 200 pt is 200 x 100 pt, clipped at the top margin (y 792 - 100).
+    assert.match(text, /50 692 200 100 re W n/);
+    assert.match(text, /2 0 0 -2 50 792 cm/);
+    assert.match(text, /1 0 0 rg/);
+    assert.match(text, /0 0 1 RG/);
+    assert.match(text, /0 0 m\n100 50 l\nB/); // an open path is filled (black by default) as well as stroked
+    assert.match(text, /\(Hi\) Tj/);
+    assert.match(text, /\/Type \/ExtGState/);
+    assert.doesNotMatch(text, /\/Subtype \/Image/);
+    assert.equal(pageCount(path), 1);
+  });
+
+  it('accepts a string, a Buffer and a Uint8Array alike', () => {
+    const expected = render((d) => d.addSvg(SVG, 120));
+    assert.ok(render((d) => d.addSvg(Buffer.from(SVG), 120)).equals(expected));
+    assert.ok(render((d) => d.addSvg(new Uint8Array(Buffer.from(SVG)), 120)).equals(expected));
+    checked('svg_alike.pdf', expected);
+  });
+
+  it('sends a string as UTF-8', () => {
+    const svg = '<svg viewBox="0 0 100 20"><text x="1" y="15" font-size="10">caf\u00e9 \u4e2d</text></svg>';
+    const text = qdf(checked('svg_utf8.pdf', render((d) => d.addSvg(svg, 100))));
+    // The WinAnsi byte E9 (qdf is read as latin1) and `?` for a character outside WinAnsi.
+    assert.ok(text.includes('(caf\u00e9 ?) Tj'));
+  });
+
+  it('sends the real size of a Uint8Array subclass that lies about its length', () => {
+    class Liar extends Uint8Array {
+      get length() {
+        return 10000000;
+      }
+    }
+    checked('svg_liar.pdf', render((d) => d.addSvg(new Liar(Buffer.from(SVG)), 50)));
+  });
+
+  it('throws a PdfError with the line and the feature for a rejected SVG, and changes nothing', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.addText('kept', Font.Helvetica, 12);
+      const before = doc.render();
+      assert.throws(
+        () => doc.addSvg('<svg viewBox="0 0 10 10">\n<linearGradient id="g"/></svg>', 100),
+        (e) => e instanceof PdfError && e.code === -4 && /line 2/.test(e.message) && /linearGradient/.test(e.message),
+      );
+      assert.throws(
+        () => doc.addSvg('<svg viewBox="0 0 10 10"><rect width="1" height="1" fill="url(#g)"/></svg>', 100),
+        (e) => e instanceof PdfError && /paint server/.test(e.message),
+      );
+      assert.throws(() => doc.addSvg('<!DOCTYPE svg [<!ENTITY x "y">]><svg viewBox="0 0 1 1"/>', 100), (e) => e instanceof PdfError && /DOCTYPE/.test(e.message));
+      assert.throws(() => doc.addSvg(Buffer.from([0x3c, 0x73, 0xff]), 100), (e) => e instanceof PdfError && /UTF-8/.test(e.message));
+      assert.throws(() => doc.addSvg(Buffer.alloc((8 << 20) + 1, 0x20), 100), (e) => e instanceof PdfError && /bytes/.test(e.message));
+      assert.ok(doc.render().equals(before));
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('checks the width and the argument types', () => {
+    const doc = new PdfDocument();
+    try {
+      for (const w of [0, -1, NaN, Infinity]) {
+        assert.throws(() => doc.addSvg(SVG, w), (e) => e instanceof PdfError && e.code === -3 && /svg width/.test(e.message), `width ${w}`);
+      }
+      assert.throws(() => doc.addSvg(12, 100), TypeError);
+      assert.throws(() => doc.addSvg(null, 100), TypeError);
+      assert.throws(() => doc.addSvg(['<svg/>'], 100), TypeError);
+      assert.throws(() => doc.addSvg('<svg viewBox="0 0 1 1">\ud800</svg>', 100), TypeError);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('can be a link, an anchor target and a bookmark target', () => {
+    const pdf = render((d) => {
+      d.addBookmark('Figure', 1).addAnchor('fig').addSvg(SVG, 100).linkLastToUri('https://example.com/f');
+      d.addText('see the figure').linkLastToAnchor('fig');
+    });
+    const text = qdf(checked('svg_links.pdf', pdf));
+    assert.equal(text.split('/Subtype /Link').length - 1, 2);
+    assert.match(text, /\/URI \(https:\/\/example\.com\/f\)/);
+    assert.match(text, /\/Outlines/);
+  });
+
+  it('stacks and flows to new pages like an image', () => {
+    // 300 pt high and 8 pt apart: two to a page.
+    const pdf = render((d) => {
+      for (let i = 0; i < 5; i++) d.addSvg('<svg viewBox="0 0 400 300"/>', 400);
+    });
+    assert.equal(pageCount(checked('svg_flow.pdf', pdf)), 3);
+  });
+
+  it('is byte-identical for identical input and fails on a disposed document', () => {
+    assert.ok(render((d) => d.addSvg(SVG, 90)).equals(render((d) => d.addSvg(SVG, 90))));
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.addSvg(SVG, 100), /disposed/);
   });
 });
 
@@ -1049,6 +1159,408 @@ function checkedBuf(name, pdf) {
   return pdf;
 }
 
+// PDF/A files go to node/pdfa-output/, which CI validates with veraPDF. They stay out of test-output/: the Arlington
+// check run over it has no model for an output intent or a CID font.
+const pdfaOutDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'pdfa-output');
+
+describe('PDF/A', () => {
+  before(() => {
+    rmSync(pdfaOutDir, { recursive: true, force: true });
+    mkdirSync(pdfaOutDir, { recursive: true });
+  });
+
+  /** A PDF/A-4 document with the fixture font; `build(doc, font)` adds the content. */
+  function pdfa(build) {
+    const doc = new PdfDocument();
+    try {
+      doc.setPdfa(PdfaLevel.A4).setMetadata(MetadataField.Language, 'en-GB').setMetadata(MetadataField.Title, 'PDF/A from Node');
+      doc.setMetadata(MetadataField.Created, '2026-11-29T14:45:26+08:00');
+      const font = doc.addFont(loadFixtureFont());
+      build(doc, font);
+      return doc.render();
+    } finally {
+      doc.dispose();
+    }
+  }
+
+  it('renders a PDF/A-4 file with XMP, an output intent and no built-in fonts', () => {
+    const pdf = pdfa((d, font) => {
+      d.addText('ABC DEA BCD', font, 14);
+      const t = new PdfTable([100, 100], 10);
+      t.setHeader('AB', 'CD');
+      t.addRow('A', 'B');
+      assert.equal(d.addTable(t, font), d);
+      t.dispose();
+      d.addSvg('<svg viewBox="0 0 10 10"><rect width="5" height="5" fill-opacity="0.5"/></svg>', 50);
+      d.setPageText(PageSlot.FooterCenter, 'ABC').setPageBandStyle(Band.Footer, font, 9);
+    });
+    const text = pdf.toString('latin1');
+    assert.match(text, /<pdfaid:part>4<\/pdfaid:part>/);
+    assert.match(text, /<pdfaid:rev>2020<\/pdfaid:rev>/);
+    assert.match(text, /\/OutputIntents/);
+    assert.match(text, /\/Lang \(en-GB\)/);
+    assert.doesNotMatch(text, /\/BaseFont \/Helvetica/);
+    assert.doesNotMatch(text, /\/CreationDate/);
+    const path = join(pdfaOutDir, 'node_pdfa.pdf');
+    writeFileSync(path, pdf);
+    const r = qpdf('--check', path);
+    assert.equal(r.status, 0, `qpdf --check exited ${r.status}:\n${r.output}`);
+    assert.ok(pdfa((d, font) => d.addText('ABC DEA BCD', font, 14)).equals(pdfa((d, font) => d.addText('ABC DEA BCD', font, 14))), 'two renders are equal');
+  });
+
+  it('refuses a built-in face and names the block', () => {
+    assert.throws(
+      () => pdfa((d, font) => d.addText('ABC', font, 12).addText('built-in', Font.Courier, 12)),
+      (e) => e instanceof PdfError && e.code === -4 && e.message.includes('block 1 (text)'),
+    );
+    assert.throws(
+      () =>
+        pdfa((d) => {
+          const t = new PdfTable([100], 10);
+          t.addRow('A');
+          d.addTable(t);
+          t.dispose();
+        }),
+      (e) => e instanceof PdfError && e.code === -4 && e.message.includes('block 0 (table)'),
+    );
+    // A character the font lacks is refused too: PDF/A forbids .notdef.
+    assert.throws(
+      () => pdfa((d, font) => d.addText('ABC z', font, 12)),
+      (e) => e instanceof PdfError && e.code === -4 && e.message.includes('block 0 (text)') && e.message.includes('U+007A'),
+    );
+  });
+
+  it('turns PDF/A off again and rejects other levels without changing the level', () => {
+    const doc = new PdfDocument();
+    try {
+      const font = doc.addFont(loadFixtureFont());
+      doc.addText('ABC', font, 12);
+      assert.equal(doc.setPdfa(PdfaLevel.A4), doc);
+      for (const bad of [2, -1, 3, 5]) {
+        assert.throws(
+          () => doc.setPdfa(bad),
+          (e) => e instanceof PdfError && e.code === -3 && /PDF\/A level/.test(e.message),
+        );
+      }
+      assert.match(doc.render().toString('latin1'), /pdfaid/);
+      doc.setPdfa(PdfaLevel.Off);
+      assert.doesNotMatch(doc.render().toString('latin1'), /pdfaid|OutputIntents/);
+      assert.throws(() => doc.setPdfa(1.5), RangeError);
+      assert.throws(() => doc.setPdfa('4'), RangeError);
+    } finally {
+      doc.dispose();
+    }
+    assert.throws(() => doc.setPdfa(PdfaLevel.A4), /disposed/);
+  });
+
+  it('sets a table in an added font and checks the font argument', () => {
+    const one = new PdfDocument();
+    const two = new PdfDocument();
+    try {
+      const font = one.addFont(loadFixtureFont());
+      const t = new PdfTable([100], 10);
+      t.setHeader('AB');
+      t.addRow('A');
+      assert.throws(() => two.addTable(t, font), TypeError);
+      assert.throws(
+        () => one.addTable(t, Font.Helvetica),
+        (e) => e instanceof PdfError && e.code === -3 && /built-in/.test(e.message),
+      );
+      assert.throws(() => one.addTable(t, 1.5), RangeError);
+      one.addTable(t, font);
+      t.dispose();
+      const out = checkedTemp('font-table', one.render());
+      assert.match(out, /\/Type0/);
+    } finally {
+      one.dispose();
+      two.dispose();
+    }
+  });
+});
+
+describe('PDF/UA', () => {
+  const argError = (e) => e instanceof PdfError && e.code === -3;
+  const coreError = (e) => e instanceof PdfError && e.code === -4;
+  const pixels = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+
+  /** A PDF/UA-2 document with the fixture font, a title and a language; `build(doc, font)` adds the content. */
+  function withUa(build) {
+    const doc = new PdfDocument();
+    try {
+      doc.setPdfUa(PdfUaLevel.Ua2).setMetadata(MetadataField.Language, 'en-GB').setMetadata(MetadataField.Title, 'PDF/UA from Node');
+      return build(doc, doc.addFont(loadFixtureFont()));
+    } finally {
+      doc.dispose();
+    }
+  }
+
+  it('renders a tagged file that qpdf accepts, with headings, alternative text and artifacts', () => {
+    const pdf = withUa((d, font) => {
+      assert.equal(d.addText('ABC DEA', font, 18).headingLast(1), d);
+      d.addText('BCD ECA', font, 12);
+      assert.equal(d.addRawImage(2, 2, 3, pixels, 50).altLast('A grey gradient'), d);
+      d.addRawImage(2, 2, 3, pixels, 50);
+      assert.equal(d.artifactLast(), d);
+      d.addText('ABC', font, 12).artifactLast();
+      return d.render();
+    });
+    const text = checkedTemp('pdfua', pdf);
+    assert.match(text, /\/StructTreeRoot/);
+    assert.match(text, /\/MarkInfo/);
+    assert.match(text, /<pdfuaid:part>2<\/pdfuaid:part>/);
+    assert.match(text, /\/Alt \(A grey gradient\)/);
+    assert.match(text, /\/Artifact/);
+    assert.match(text, /\/Lang \(en-GB\)/);
+  });
+
+  it('ignores the roles when PDF/UA is off and can be turned off again', () => {
+    withUa((d, font) => {
+      d.addText('ABC', font, 12).headingLast(2); // would skip a level under PDF/UA
+      d.addRawImage(2, 2, 3, pixels, 50); // no alternative text either
+      d.setPdfUa(PdfUaLevel.Off);
+      const plain = d.render().toString('latin1');
+      assert.doesNotMatch(plain, /\/StructTreeRoot|pdfuaid/);
+      d.setPdfUa(PdfUaLevel.Ua2);
+      assert.throws(() => d.render(), coreError);
+    });
+  });
+
+  it('rejects other levels without changing the level, and bad level types before native', () => {
+    withUa((d, font) => {
+      d.addText('ABC', font, 12);
+      for (const bad of [1, -1, 3, 4]) {
+        assert.throws(() => d.setPdfUa(bad), (e) => argError(e) && /PDF\/UA level/.test(e.message), String(bad));
+      }
+      for (const bad of [1.5, Number.NaN, '2', 2 ** 31, 1n, null, undefined]) {
+        assert.throws(() => d.setPdfUa(bad), RangeError, String(bad));
+      }
+      assert.match(d.render().toString('latin1'), /pdfuaid/); // the level survived
+    });
+  });
+
+  it('rejects roles with no block, the wrong block kind, a bad level or a second role', () => {
+    const doc = new PdfDocument();
+    try {
+      assert.throws(() => doc.headingLast(1), (e) => argError(e) && /there is no block/.test(e.message));
+      assert.throws(() => doc.altLast('a'), argError);
+      assert.throws(() => doc.artifactLast(), argError);
+
+      doc.addText('x');
+      for (const bad of [-1, 0, 7, 256]) {
+        assert.throws(() => doc.headingLast(bad), (e) => argError(e) && /1 to 6/.test(e.message), String(bad));
+      }
+      assert.throws(() => doc.altLast('text takes no alt'), argError);
+      assert.strictEqual(doc.headingLast(1), doc);
+      assert.throws(() => doc.headingLast(2), (e) => argError(e) && /already has a role/.test(e.message));
+      assert.throws(() => doc.artifactLast(), argError);
+
+      doc.addRawImage(2, 2, 3, pixels, 50);
+      assert.throws(() => doc.headingLast(1), argError);
+      for (const bad of ['', '   ', 'bell\u0007', 'a'.repeat(1025)]) {
+        assert.throws(() => doc.altLast(bad), (e) => argError(e) && /alternative text/.test(e.message), JSON.stringify(bad.slice(0, 8)));
+      }
+      doc.altLast('A grey gradient');
+      assert.throws(() => doc.altLast('again'), (e) => argError(e) && /already has a role/.test(e.message));
+      assert.throws(() => doc.artifactLast(), argError);
+
+      doc.addPageBreak();
+      assert.throws(() => doc.artifactLast(), argError);
+      assert.throws(() => doc.altLast('a'), argError);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('checks argument types before calling native, leaving the last block untouched', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.addText('x');
+      for (const bad of [1.5, Number.NaN, '1', 2 ** 31, 1n, null, undefined]) {
+        assert.throws(() => doc.headingLast(bad), RangeError, String(bad));
+      }
+      doc.addRawImage(2, 2, 3, pixels, 50);
+      for (const bad of [null, undefined, 5]) assert.throws(() => doc.altLast(bad), TypeError, String(bad));
+      assert.throws(() => doc.altLast('a\0b'), TypeError);
+      doc.altLast('still free'); // the failed calls gave the block no role
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('refuses a document that cannot conform and names the block', () => {
+    const render = (build) => withUa((d, font) => (build(d, font), d.render()));
+    assert.throws(
+      () => render((d, font) => d.addText('ABC', font, 12).addText('built-in', Font.Courier, 12)),
+      (e) => coreError(e) && e.message.includes('block 1 (text)'),
+    );
+    assert.throws(
+      () => render((d) => d.addRawImage(2, 2, 3, pixels, 50)),
+      (e) => coreError(e) && e.message.includes('block 0 (image)') && /alternative text/.test(e.message),
+    );
+    assert.throws(
+      () => render((d, font) => d.addText('ABC', font, 12).headingLast(2)),
+      (e) => coreError(e) && e.message.includes('block 0 (text)') && e.message.includes('H2'),
+    );
+    const doc = new PdfDocument();
+    try {
+      doc.setPdfUa(PdfUaLevel.Ua2).addText('ABC', doc.addFont(loadFixtureFont()));
+      assert.throws(() => doc.render(), (e) => coreError(e) && /no title/.test(e.message));
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.setPdfUa(PdfUaLevel.Ua2), /disposed/);
+    assert.throws(() => doc.headingLast(1), /disposed/);
+    assert.throws(() => doc.altLast('a'), /disposed/);
+    assert.throws(() => doc.artifactLast(), /disposed/);
+  });
+});
+
+describe('annotations and forms', () => {
+  const argError = (e) => e instanceof PdfError && e.code === -3;
+  const coreError = (e) => e instanceof PdfError && e.code === -4;
+  const pixels = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+  const withDoc = (f) => {
+    const doc = new PdfDocument();
+    try {
+      return f(doc);
+    } finally {
+      doc.dispose();
+    }
+  };
+
+  it('renders annotated blocks and a form that qpdf accepts', () => {
+    withDoc((doc) => {
+      doc.addText('A marked paragraph.', Font.Helvetica, 12).linkLastToUri('https://example.com/a');
+      for (const kind of [AnnotKind.Highlight, AnnotKind.Underline, AnnotKind.StrikeOut, AnnotKind.Note]) {
+        assert.equal(doc.annotateLast(kind, 'comment'), doc);
+      }
+      doc.addRawImage(2, 2, 3, pixels, 40).annotateLast(AnnotKind.Note, 'an image note');
+      doc.addTextField('full_name', { value: 'Ann', width: 200, height: 20, required: true, tooltip: 'Your name' });
+      doc.addTextField('notes', { value: 'a\nb', width: 300, height: 60, multiline: true, readOnly: true });
+      assert.equal(doc.addCheckbox('agree', { checked: true, size: 14 }), doc);
+      doc.addRadio('size', 'small').addRadio('size', 'large', { selected: true });
+      doc.addDropdown('colour', ['red', 'green', 'blue'], { selected: 1, width: 150 });
+      const text = qdf(checked('annotations_form.pdf', doc.render()));
+      for (const needle of ['/Subtype /Highlight', '/Subtype /Underline', '/Subtype /StrikeOut', '/Subtype /Text', '/AcroForm']) {
+        assert.ok(text.includes(needle), needle);
+      }
+      for (const name of ['full_name', 'notes', 'agree', 'size', 'colour']) assert.ok(text.includes(`/T (${name})`), name);
+      assert.ok(text.includes('/TU (Your name)'));
+      assert.equal(text.split('/Subtype /Widget').length - 1, 6);
+      assert.ok(text.includes('/V /large'));
+    });
+  });
+
+  it('a refused call leaves the document as it was', () => {
+    withDoc((doc) => {
+      doc.addText('x', Font.Helvetica, 12);
+      const before = doc.render();
+      assert.throws(() => doc.annotateLast(AnnotKind.Highlight, ''), argError);
+      assert.throws(() => doc.addTextField('t', { width: 0 }), argError);
+      assert.deepEqual(doc.render(), before);
+      assert.ok(!before.includes('/AcroForm'));
+    });
+  });
+
+  it('refuses annotations with the arg code and says why', () => {
+    withDoc((doc) => {
+      assert.throws(() => doc.annotateLast(AnnotKind.Note, 'n'), (e) => argError(e) && /bad annotation/.test(e.message));
+      doc.addRawImage(2, 2, 3, pixels, 40);
+      assert.throws(() => doc.annotateLast(AnnotKind.Underline, 'n'), (e) => argError(e) && /bad annotation/.test(e.message));
+      doc.annotateLast(AnnotKind.Note, 'n');
+      assert.throws(() => doc.annotateLast(AnnotKind.Note, 'again'), (e) => argError(e) && /bad annotation/.test(e.message));
+      doc.addText('t', Font.Helvetica, 12);
+      for (const [kind, contents] of [[4, 'x'], [-1, 'x'], [AnnotKind.Note, ''], [AnnotKind.Note, 'x'.repeat(4097)]]) {
+        assert.throws(() => doc.annotateLast(kind, contents), argError, `${kind} ${contents.length}`);
+      }
+      for (const bad of [1.5, Number.NaN, '1', 2 ** 31, null, undefined]) assert.throws(() => doc.annotateLast(bad, 'x'), RangeError, String(bad));
+      for (const bad of [null, undefined, 5]) assert.throws(() => doc.annotateLast(AnnotKind.Note, bad), TypeError, String(bad));
+      assert.throws(() => doc.annotateLast(AnnotKind.Note, 'a\0b'), TypeError);
+      doc.annotateLast(AnnotKind.Note, 'still free');
+    });
+  });
+
+  it('checks sizes, flags and types at once', () => {
+    withDoc((doc) => {
+      for (const bad of [0, -1, Number.NaN, Infinity]) {
+        for (const call of [
+          () => doc.addTextField('t', { width: bad }),
+          () => doc.addTextField('t', { height: bad }),
+          () => doc.addCheckbox('c', { size: bad }),
+          () => doc.addRadio('g', 'a', { size: bad }),
+          () => doc.addDropdown('d', ['a'], { width: bad }),
+        ]) {
+          assert.throws(call, argError, String(bad));
+        }
+      }
+      for (const sel of [-2, -(2 ** 31)]) assert.throws(() => doc.addDropdown('d', ['a'], { selected: sel }), argError);
+      assert.throws(() => doc.addCheckbox('c', { multiline: true }), argError);
+      assert.throws(() => doc.addRadio('g', 'a', { multiline: true }), argError);
+      assert.throws(() => doc.addDropdown('d', ['a'], { multiline: true }), argError);
+      for (const call of [
+        () => doc.addTextField(null),
+        () => doc.addTextField('t', { value: 5 }),
+        () => doc.addTextField('t', { tooltip: 5 }),
+        () => doc.addTextField('t', { required: 1 }),
+        () => doc.addTextField('t', null),
+        () => doc.addCheckbox('c', { checked: 'yes' }),
+        () => doc.addRadio('g', null),
+        () => doc.addRadio('g', 'a', { selected: 1 }),
+        () => doc.addDropdown('d', 'abc'),
+        () => doc.addDropdown('d', [1]),
+        () => doc.addTextField('a\0b'),
+      ]) {
+        assert.throws(call, TypeError);
+      }
+      for (const bad of [0.5, 2 ** 31, '1']) assert.throws(() => doc.addDropdown('d', ['a'], { selected: bad }), RangeError, String(bad));
+      assert.ok(!doc.render().includes('/AcroForm'));
+    });
+  });
+
+  it('render checks the field rules and names the block', () => {
+    const fails = (build) =>
+      withDoc((doc) => {
+        build(doc);
+        let caught;
+        assert.throws(() => doc.render(), (e) => ((caught = e), coreError(e)));
+        return caught.message;
+      });
+    const msg = fails((d) => d.addTextField('a').addCheckbox('a'));
+    assert.match(msg, /bad field/);
+    assert.match(msg, /block 1/);
+    assert.match(msg, /"a"/);
+    assert.match(fails((d) => d.addTextField('a.b')), /a\.b/);
+    assert.match(fails((d) => d.addTextField('t', { value: 'a\nb' })), /single-line/);
+    assert.match(fails((d) => d.addDropdown('d', ['a'], { selected: 1 })), /out of range/);
+    assert.match(fails((d) => d.addDropdown('d', [])), /options/);
+    assert.match(fails((d) => d.addTextField('t', { width: 500 })), /495/);
+    assert.match(fails((d) => d.addRadio('g', 'a', { selected: true }).addRadio('g', 'b', { selected: true })), /selected/);
+    assert.match(fails((d) => d.addRadio('g', 'a').addRadio('g', 'a')), /twice/);
+  });
+
+  it('PDF/A refuses a field', () => {
+    withDoc((doc) => {
+      doc.addCheckbox('c', { tooltip: 'box' }).setPdfa(PdfaLevel.A4);
+      assert.throws(() => doc.render(), (e) => coreError(e) && /Helvetica/.test(e.message));
+    });
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.annotateLast(AnnotKind.Note, 'n'), /disposed/);
+    assert.throws(() => doc.addTextField('t'), /disposed/);
+    assert.throws(() => doc.addCheckbox('c'), /disposed/);
+    assert.throws(() => doc.addRadio('g', 'a'), /disposed/);
+    assert.throws(() => doc.addDropdown('d', ['a']), /disposed/);
+  });
+});
+
 describe('native library lookup', () => {
   const nodeDir = join(dirname(fileURLToPath(import.meta.url)), '..');
   const libName = `${process.platform === 'win32' ? '' : 'lib'}pdfgen_ffi${{ win32: '.dll', darwin: '.dylib' }[process.platform] ?? '.so'}`;
@@ -1093,5 +1605,186 @@ describe('native library lookup', () => {
     // The layout matched, so koffi was handed the planted file and rejected it.
     assert.match(r.stderr, /Failed to load shared library/);
     assert.doesNotMatch(r.stderr, /not in a source checkout/);
+  });
+});
+
+describe('concurrent stress', () => {
+  it('renders 8 workers x 25 documents byte-identically to sequential rendering, with per-thread errors', async () => {
+    const expected = [];
+    for (let w = 0; w < WORKERS; w++) for (let it = 0; it < ITERATIONS; it++) (expected[w] ??= []).push(buildDocument(w, it));
+
+    const ctl = new Int32Array(new SharedArrayBuffer(4));
+    const workerFile = new URL('./stress-worker.js', import.meta.url);
+    const workers = [];
+    const results = await new Promise((resolve, reject) => {
+      const done = [];
+      let ready = 0;
+      for (let id = 0; id < WORKERS; id++) {
+        const worker = new Worker(workerFile, { workerData: { stress: true, id, ctl: ctl.buffer } });
+        workers.push(worker);
+        worker.on('error', reject);
+        worker.on('message', (m) => {
+          if (m.ready !== undefined) {
+            if (++ready === WORKERS) {
+              Atomics.store(ctl, 0, 1);
+              Atomics.notify(ctl, 0);
+            }
+          } else {
+            done[m.id] = m;
+            if (done.filter(Boolean).length === WORKERS) resolve(done);
+          }
+        });
+      }
+    }).finally(() => workers.forEach((w) => w.terminate()));
+
+    const dir = mkdtempSync(join(tmpdir(), 'pdfgen-stress-'));
+    try {
+      for (let w = 0; w < WORKERS; w++) {
+        const r = results[w];
+        assert.equal(r.failure, undefined, `worker ${w} failed:\n${r.failure}`);
+        assert.equal(r.pdfs.length, ITERATIONS);
+        for (let it = 0; it < ITERATIONS; it++) {
+          const tag = `w${w}-i${it}`;
+          assert.ok(Buffer.from(r.pdfs[it]).equals(expected[w][it]), `${tag} differs from the sequential render`);
+          assert.equal(r.errors[it].render.code, -4, tag);
+          assert.ok(r.errors[it].render.message.includes(`"missing-${tag}"`), `${tag} saw: ${r.errors[it].render.message}`);
+          assert.equal(r.errors[it].bookmark.code, -3, tag);
+          assert.ok(r.errors[it].bookmark.message.length > 0, tag);
+          if (it % 12 === 0) {
+            const path = join(dir, `${tag}.pdf`);
+            writeFileSync(path, r.pdfs[it]);
+            const q = qpdf('--check', path);
+            assert.equal(q.status, 0, `qpdf --check failed for ${tag}:\n${q.output}`);
+          }
+        }
+      }
+      // Different workers and iterations really produced different documents.
+      assert.equal(new Set(results.flatMap((r) => r.pdfs.map((p) => Buffer.from(p).toString('latin1')))).size, WORKERS * ITERATIONS);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('html', () => {
+  const PAGE = '<h1>Report</h1>\n<p>Hello world</p>\n<p><a href="https://example.com/x">Read more</a></p>';
+
+  it('renders a page whose text and link read back', () => {
+    const doc = new PdfDocument();
+    try {
+      assert.equal(doc.addHtml(PAGE), doc);
+      const path = checked('html.pdf', doc.render());
+      assert.equal(pageCount(path), 1);
+      const text = qdf(path);
+      assert.ok(text.includes('(Report) Tj') && text.includes('(Hello world) Tj') && text.includes('(Read more) Tj'));
+      assert.ok(text.includes('/URI (https://example.com/x)'));
+      assert.ok(!text.includes('/Outlines'));
+
+      doc.addHtml('<p>Second</p>');
+      const both = qdf(checked('html_two.pdf', doc.render()));
+      assert.ok(both.indexOf('(Report) Tj') < both.indexOf('(Second) Tj'));
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('takes a Buffer or a Uint8Array and gives the same page', () => {
+    const expected = render((d) => d.addHtml(PAGE));
+    assert.ok(render((d) => d.addHtml(Buffer.from(PAGE))).equals(expected));
+    assert.ok(render((d) => d.addHtml(new Uint8Array(Buffer.from(PAGE)))).equals(expected));
+  });
+
+  it('adds an outline for the headings only when bookmarks is set', () => {
+    const marked = qdf(checked('html_bookmarks.pdf', render((d) => d.addHtml(PAGE, { bookmarks: true }))));
+    assert.ok(marked.includes('/Outlines') && marked.includes('/Title (Report)'));
+    const plain = render((d) => d.addHtml(PAGE));
+    assert.ok(render((d) => d.addHtml(PAGE, { bookmarks: false })).equals(plain));
+    assert.ok(render((d) => d.addHtml(PAGE, {})).equals(plain));
+  });
+
+  it('throws a PdfError with the line and the feature, and changes nothing', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.addText('Existing', Font.Helvetica, 12).addHtml('<p>kept</p>');
+      const before = doc.render();
+      const cases = [
+        ['<html lang="fr"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style="color: red">x</p></body></html>', /line 3/, /color/],
+        ['<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>', /line 3/, /script/],
+        ['<h1>T</h1>\n<p>x <b>y</b> z</p>', /line 2/, /split/],
+        ['<p>ok</p>\n<p>unclosed', /line 2/, /p/],
+      ];
+      for (const [page, line, what] of cases) {
+        assert.throws(
+          () => doc.addHtml(page, { bookmarks: true }),
+          (e) => e instanceof PdfError && e.code === -4 && /bad html/.test(e.message) && line.test(e.message) && what.test(e.message),
+          page,
+        );
+        assert.ok(doc.render().equals(before), page);
+      }
+      assert.throws(
+        () => doc.addHtml(Buffer.alloc(16 * 1024 * 1024 + 1, 0x20)),
+        (e) => e instanceof PdfError && e.code === -4 && /limit/.test(e.message),
+      );
+      assert.throws(() => doc.addHtml(Buffer.from([0x3c, 0x70, 0x3e, 0xff])), (e) => e instanceof PdfError && e.code === -2);
+      assert.ok(doc.render().equals(before));
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('checks the argument types', () => {
+    const doc = new PdfDocument();
+    try {
+      for (const bad of [12, null, undefined, ['<p>x</p>']]) assert.throws(() => doc.addHtml(bad), TypeError);
+      assert.throws(() => doc.addHtml('<p>\ud800</p>'), TypeError);
+      assert.throws(() => doc.addHtml(PAGE, null), TypeError);
+      assert.throws(() => doc.addHtml(PAGE, { bookmarks: 1 }), TypeError);
+    } finally {
+      doc.dispose();
+    }
+    assert.throws(() => doc.addHtml(PAGE), /disposed/);
+  });
+
+  it('names added fonts for font-family and refuses a duplicate name', () => {
+    const ttf = loadFixtureFont();
+    const doc = new PdfDocument();
+    try {
+      const regular = doc.addFont(ttf);
+      const bold = doc.addFont(ttf);
+      assert.equal(doc.nameFont('Test', regular), doc);
+      assert.throws(() => doc.nameFont('test', bold), (e) => e instanceof PdfError && e.code === -3 && /bad font/.test(e.message));
+      assert.throws(() => doc.nameFont('a,b', bold), (e) => e instanceof PdfError && e.code === -3);
+      assert.throws(() => doc.nameFont('', bold), (e) => e instanceof PdfError && e.code === -3);
+      doc.nameFont('Test Bold', bold);
+
+      doc.addHtml('<p style="font-family: Test">ABC</p>\n<p style="font-family: Test Bold">ABC</p>');
+      const pdf = doc.render();
+      assert.match(checkedTemp('named', pdf), /\/Type0/);
+      assert.throws(
+        () => doc.addHtml('<p>ok</p>\n<p style="font-family: Nowhere">x</p>'),
+        (e) => e instanceof PdfError && e.code === -4 && /line 2/.test(e.message) && /Nowhere/.test(e.message),
+      );
+      assert.ok(doc.render().equals(pdf));
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('checks the arguments of nameFont', () => {
+    const ttf = loadFixtureFont();
+    const one = new PdfDocument();
+    const two = new PdfDocument();
+    let f;
+    try {
+      f = one.addFont(ttf);
+      assert.throws(() => two.nameFont('Test', f), (e) => e instanceof TypeError && /different/.test(e.message));
+      assert.throws(() => one.nameFont('Test', Font.Helvetica), TypeError);
+      assert.throws(() => one.nameFont(12, f), TypeError);
+      assert.throws(() => one.nameFont('Te\0st', f), TypeError);
+    } finally {
+      one.dispose();
+      two.dispose();
+    }
+    assert.throws(() => one.nameFont('Test', f), /disposed/);
   });
 });

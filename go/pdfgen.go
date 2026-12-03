@@ -33,11 +33,29 @@ int32_t pdfgen_doc_add_page_break(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_image_raw(PdfgenDoc* doc, uint32_t width, uint32_t height, uint32_t channels,
 	uint8_t* data, size_t len, float width_pt);
 int32_t pdfgen_doc_add_image_jpeg(PdfgenDoc* doc, uint8_t* data, size_t len, float width_pt);
+int32_t pdfgen_doc_add_svg(PdfgenDoc* doc, uint8_t* data, size_t len, float width_pt);
+int32_t pdfgen_doc_name_font(PdfgenDoc* doc, char* name, int32_t font);
+int32_t pdfgen_doc_add_html(PdfgenDoc* doc, uint8_t* html, size_t len, int32_t flags);
 PdfgenTable* pdfgen_table_new(float* widths, size_t ncols, float font_size);
 void pdfgen_table_free(PdfgenTable* t);
 int32_t pdfgen_table_set_header(PdfgenTable* t, char** cells, size_t n);
 int32_t pdfgen_table_add_row(PdfgenTable* t, char** cells, size_t n);
 int32_t pdfgen_doc_add_table(PdfgenDoc* doc, PdfgenTable* t);
+int32_t pdfgen_doc_add_table_with_font(PdfgenDoc* doc, PdfgenTable* t, int32_t font);
+int32_t pdfgen_doc_set_pdfa(PdfgenDoc* doc, int32_t level);
+int32_t pdfgen_doc_set_pdfua(PdfgenDoc* doc, int32_t level);
+int32_t pdfgen_doc_heading_last(PdfgenDoc* doc, int32_t level);
+int32_t pdfgen_doc_alt_last(PdfgenDoc* doc, char* text);
+int32_t pdfgen_doc_artifact_last(PdfgenDoc* doc);
+int32_t pdfgen_doc_annotate_last(PdfgenDoc* doc, int32_t kind, char* contents);
+int32_t pdfgen_doc_add_text_field(PdfgenDoc* doc, char* name, char* value, float width_pt, float height_pt,
+	int32_t flags, char* tooltip);
+int32_t pdfgen_doc_add_checkbox(PdfgenDoc* doc, char* name, int32_t checked, float size_pt, int32_t flags,
+	char* tooltip);
+int32_t pdfgen_doc_add_radio(PdfgenDoc* doc, char* group, char* export_value, int32_t selected, float size_pt,
+	int32_t flags, char* tooltip);
+int32_t pdfgen_doc_add_dropdown(PdfgenDoc* doc, char* name, char** options, size_t n, int32_t selected,
+	float width_pt, float height_pt, int32_t flags, char* tooltip);
 int32_t pdfgen_doc_add_anchor(PdfgenDoc* doc, char* name);
 int32_t pdfgen_doc_add_bookmark(PdfgenDoc* doc, char* title, int32_t level);
 int32_t pdfgen_doc_link_last(PdfgenDoc* doc, int32_t kind, char* target);
@@ -146,11 +164,83 @@ const (
 	BandFooter
 )
 
+// PdfaLevel selects the PDF/A level for Document.SetPdfa. The values match the C ABI PDFGEN_PDFA_* ids.
+type PdfaLevel int32
+
+const (
+	// PdfaOff writes an ordinary PDF 2.0 file (the default).
+	PdfaOff PdfaLevel = 0
+	// PdfaA4 writes PDF/A-4 (ISO 19005-4), base level.
+	PdfaA4 PdfaLevel = 4
+)
+
+// PdfUaLevel selects the PDF/UA level for Document.SetPdfUa. The values match the C ABI PDFGEN_PDFUA_* ids.
+type PdfUaLevel int32
+
+const (
+	// PdfUaOff writes an ordinary PDF 2.0 file (the default).
+	PdfUaOff PdfUaLevel = 0
+	// PdfUa2 writes PDF/UA-2 (ISO 14289-2), a tagged file.
+	PdfUa2 PdfUaLevel = 2
+)
+
+// AnnotKind selects the kind of annotation for Document.AnnotateLast. The values match the C ABI
+// PDFGEN_ANNOT_* ids.
+type AnnotKind int32
+
+const (
+	// AnnotHighlight is a yellow highlight over each line of a text block.
+	AnnotHighlight AnnotKind = iota
+	// AnnotUnderline is a red line under each line of a text block.
+	AnnotUnderline
+	// AnnotStrikeOut is a red line through each line of a text block.
+	AnnotStrikeOut
+	// AnnotNote is a sticky note in the left margin, on a text, image or SVG block.
+	AnnotNote
+)
+
+// FieldOptions is what the form field methods of Document share. The zero value is no flags and no tooltip.
+// Multiline applies to text fields only: any other field with it set is a *Error with code -3.
+type FieldOptions struct {
+	// Required: the viewer must have the field filled in.
+	Required bool
+	// ReadOnly: the viewer does not let the user change the field.
+	ReadOnly bool
+	// Multiline: a text field takes several lines.
+	Multiline bool
+	// Tooltip is a description for assistive technology, 1 to 256 bytes (checked by Render); empty for none.
+	// PDF/UA mode needs one.
+	Tooltip string
+}
+
+const (
+	fieldFlagRequired  = 1
+	fieldFlagReadOnly  = 2
+	fieldFlagMultiline = 4
+)
+
+func (o FieldOptions) flags() C.int32_t {
+	var f C.int32_t
+	if o.Required {
+		f |= fieldFlagRequired
+	}
+	if o.ReadOnly {
+		f |= fieldFlagReadOnly
+	}
+	if o.Multiline {
+		f |= fieldFlagMultiline
+	}
+	return f
+}
+
 // Error codes reported by the native library.
 const (
 	errArg  = -3
 	errCore = -4
 )
+
+// htmlBookmarks is PDFGEN_HTML_BOOKMARKS, the flag of pdfgen_doc_add_html.
+const htmlBookmarks = 1
 
 // Error is a failure reported by the native library. Code is the negative PDFGEN_ERR_* value.
 type Error struct {
@@ -396,6 +486,28 @@ func (d *Document) AddTextWithFont(text string, font *CustomFont, size float32) 
 	return d.addText(text, font.code, size)
 }
 
+// NameFont gives a font from Document.AddFont a name that the CSS font-family of Document.AddHtml can use:
+// 1 to 64 characters without control characters, commas, quotes or backslashes. Names compare without
+// regard to ASCII case or to runs of white space; a regular and a bold face of one family are two names,
+// "Name" and "Name Bold". A bad name, a name already taken, or more than 256 names is a *Error with code -3
+// and changes nothing. A font from another Document is rejected before any native call.
+func (d *Document) NameFont(name string, font *CustomFont) error {
+	if font == nil {
+		return errors.New("pdfgen: font must not be nil")
+	}
+	if d == nil || font.s != d.s {
+		return errors.New("pdfgen: font belongs to a different document")
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(name, "font name")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t { return C.pdfgen_doc_name_font(h, c, C.int32_t(font.code)) })
+	})
+}
+
 // SetLimit sets one limit of the document to value, which must lie between the limit's lowest value and its
 // default (see the Limit constants). The default is also the highest value, so no value above it is accepted.
 // Call it before AddFont: the font limits and the content-bytes limit apply when a font is added; pages,
@@ -448,6 +560,37 @@ func (d *Document) SetMetadata(field MetadataField, value string) error {
 		}
 		defer C.free(unsafe.Pointer(c))
 		return call(func() C.int32_t { return C.pdfgen_doc_set_metadata(h, C.int32_t(field), c) })
+	})
+}
+
+// SetPdfa sets the PDF/A level Render conforms to: PdfaOff (the default) or PdfaA4. A PDF/A file has an XMP
+// stream with the PDF/A identification (even with no metadata), no Info dictionary (the dates are in the
+// XMP), an sRGB output intent and the Print flag on link annotations, and it embeds every font. The four
+// built-in faces are not embedded, so every piece of text needs a font from AddFont (AddTextWithFont) and a
+// table needs AddTableWithFont. Render fails with a *Error with code -4, and a message that names the block
+// (its zero-based position among the blocks added, and its kind) or the band, for text or a table in a
+// built-in face, a header or footer with text in a built-in face, an SVG with text, or a character the added
+// font has no glyph for (this includes the digits of {page}). Set the language with SetMetadata too: PDF/A-4
+// recommends it. A level other than PdfaOff or PdfaA4 is a *Error with code -3, and the old level stays.
+func (d *Document) SetPdfa(level PdfaLevel) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_set_pdfa(h, C.int32_t(level)) })
+	})
+}
+
+// SetPdfUa sets the PDF/UA level Render conforms to: PdfUaOff (the default) or PdfUa2. A PDF/UA-2 file is
+// tagged: it has a structure tree, marked content, the document title and language, and the PDF/UA
+// identification in the XMP. Render fails with a *Error with code -4, and a message that names the block (its
+// zero-based position among the blocks added, and its kind), for text, a table, or a header or footer in a
+// built-in face (use a font from AddFont), a missing title or language (SetMetadata with MetadataTitle and
+// MetadataLanguage), an image or SVG with neither alternative text (AltLast) nor ArtifactLast, a heading
+// level that skips (the first heading is level 1), or a link on an image with no alternative text. The roles
+// of HeadingLast, AltLast and ArtifactLast are accepted whether or not PDF/UA is on, and ignored when it is
+// off. It combines with SetPdfa. A level other than PdfUaOff or PdfUa2 is a *Error with code -3, and the old
+// level stays.
+func (d *Document) SetPdfUa(level PdfUaLevel) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_set_pdfua(h, C.int32_t(level)) })
 	})
 }
 
@@ -580,12 +723,70 @@ func (d *Document) AddJPEG(jpeg []byte, widthPt float32) error {
 	})
 }
 
+// AddSvg adds an SVG as vector graphics, widthPt points wide; the height follows its aspect ratio. data is
+// UTF-8 SVG text and is copied. It is parsed now: a document outside the supported subset (see the README),
+// malformed XML or one over the limits is a *Error with code -4 whose message has the line and the feature,
+// and the document is unchanged. A widthPt that is not finite and above 0 is a *Error with code -3.
+func (d *Document) AddSvg(data []byte, widthPt float32) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_svg(h, bytesPtr(data), C.size_t(len(data)), C.float(widthPt))
+		})
+	})
+}
+
+// AddSvgString is AddSvg for SVG text in a string. A string that is not valid UTF-8 is rejected by the core
+// like any other bad SVG.
+func (d *Document) AddSvgString(svg string, widthPt float32) error {
+	return d.AddSvg([]byte(svg), widthPt)
+}
+
+// AddHtml parses a page or fragment of HTML and appends its blocks, in order: headings, paragraphs, lists,
+// tables, links and the rest of the documented subset of HTML and CSS (see the README). html is UTF-8 and at
+// most 16 MiB; it is copied. With bookmarks each heading h1 to h6 also gets a bookmark. The page may name
+// fonts added with NameFont in font-family. Anything outside the subset, and any HTML over 16 MiB, is a
+// *Error with code -4 whose message names it and its line, and the document is unchanged; invalid UTF-8 is
+// a *Error with code -2.
+func (d *Document) AddHtml(html string, bookmarks bool) error {
+	flags := C.int32_t(0)
+	if bookmarks {
+		flags = htmlBookmarks
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		var p *C.uint8_t
+		if len(html) > 0 {
+			p = (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(html)))
+		}
+		err := call(func() C.int32_t { return C.pdfgen_doc_add_html(h, p, C.size_t(len(html)), flags) })
+		runtime.KeepAlive(html)
+		return err
+	})
+}
+
 // AddTable copies the table into the document; the caller still owns t.
 func (d *Document) AddTable(t *Table) error {
 	// Lock order is always document, then table; nothing locks them the other way round.
 	return d.use(func(dh *C.PdfgenDoc) error {
 		return t.use(func(th *C.PdfgenTable) error {
 			return call(func() C.int32_t { return C.pdfgen_doc_add_table(dh, th) })
+		})
+	})
+}
+
+// AddTableWithFont is AddTable with the header and the body set in a font from Document.AddFont. Widths
+// come from the font's advances. An added font is one face, so the header is not bold: its grey shading
+// marks it. A font from another Document is rejected before any native call.
+func (d *Document) AddTableWithFont(t *Table, font *CustomFont) error {
+	if font == nil {
+		return errors.New("pdfgen: font must not be nil")
+	}
+	if d == nil || font.s != d.s {
+		return errors.New("pdfgen: font belongs to a different document")
+	}
+	// Lock order is always document, then table; nothing locks them the other way round.
+	return d.use(func(dh *C.PdfgenDoc) error {
+		return t.use(func(th *C.PdfgenTable) error {
+			return call(func() C.int32_t { return C.pdfgen_doc_add_table_with_font(dh, th, C.int32_t(font.code)) })
 		})
 	})
 }
@@ -625,15 +826,15 @@ func (d *Document) AddBookmark(title string, level int) error {
 	})
 }
 
-// LinkLastToURI makes the most recently added text or image block a link to uri: all of it is clickable.
+// LinkLastToURI makes the most recently added text, image or SVG block a link to uri: all of it is clickable.
 // uri is 1 to 2048 bytes of printable ASCII (percent-encode a space or a non-ASCII character) with an
-// allowed scheme. A rejected uri, no block, a last block that is not text or an image, or one that is
+// allowed scheme. A rejected uri, no block, a last block that is not text, an image or an SVG, or one that is
 // already a link is a *Error with code -3 whose message says why; the document is unchanged.
 func (d *Document) LinkLastToURI(uri string) error {
 	return d.linkLast(0, uri, "uri")
 }
 
-// LinkLastToAnchor makes the most recently added text or image block a link to the anchor name, added
+// LinkLastToAnchor makes the most recently added text, image or SVG block a link to the anchor name, added
 // with AddAnchor before or after the block; Render fails with a *Error with code -4 if there is none. The
 // errors of LinkLastToURI apply.
 func (d *Document) LinkLastToAnchor(name string) error {
@@ -648,6 +849,182 @@ func (d *Document) linkLast(kind int32, target, what string) error {
 		}
 		defer C.free(unsafe.Pointer(c))
 		return call(func() C.int32_t { return C.pdfgen_doc_link_last(h, C.int32_t(kind), c) })
+	})
+}
+
+// HeadingLast makes the most recently added text block a heading of level 1 to 6 (a text block is a paragraph
+// by default). A level outside 1 to 6, no block, a last block that is not text, or one that already has a
+// role is a *Error with code -3 whose message says why; the document is unchanged.
+func (d *Document) HeadingLast(level int) error {
+	if level < math.MinInt32 || level > math.MaxInt32 {
+		return &Error{Code: errArg, Message: "heading level must be 1 to 6"}
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_heading_last(h, C.int32_t(level)) })
+	})
+}
+
+// AltLast gives the most recently added image or SVG block alternative text: 1 to 1024 bytes of UTF-8 without
+// control characters other than TAB, LF and CR. A rejected text, no block, a last block that is not an image
+// or an SVG, or one that already has a role is a *Error with code -3 whose message says why; the document is
+// unchanged. Invalid UTF-8 is a *Error with code -2. A text that contains a NUL character is rejected before
+// any native call with a plain error (not a *Error).
+func (d *Document) AltLast(text string) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(text, "alternative text")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t { return C.pdfgen_doc_alt_last(h, c) })
+	})
+}
+
+// ArtifactLast marks the most recently added image, SVG or text block as decorative: an artifact, skipped by
+// assistive technology. No block, a last block that is not an image, an SVG or text, or one that already has
+// a role is a *Error with code -3 whose message says why; the document is unchanged.
+func (d *Document) ArtifactLast() error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_artifact_last(h) })
+	})
+}
+
+// AnnotateLast annotates the most recently added block; contents is the annotation's text, 1 to 4096 bytes.
+// AnnotHighlight, AnnotUnderline and AnnotStrikeOut mark every line of a text block; AnnotNote goes on a
+// text, image or SVG block. A block carries at most one annotation of each kind and may also be a link. An
+// unknown kind, a rejected text, no block, a last block the kind does not apply to or a repeated kind is a
+// *Error with code -3 whose message says why; the document is unchanged. A contents that contains a NUL
+// character is rejected before any native call with a plain error (not a *Error).
+func (d *Document) AnnotateLast(kind AnnotKind, contents string) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(contents, "annotation contents")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t { return C.pdfgen_doc_annotate_last(h, C.int32_t(kind), c) })
+	})
+}
+
+// optCString is cString, but an empty s is a NULL pointer (no string).
+func optCString(s, name string) (*C.char, error) {
+	if s == "" {
+		return nil, nil
+	}
+	return cString(s, name)
+}
+
+// AddTextField adds a text field holding value as a block at the left margin, width by height points (8 to
+// 495 by 8 to 700). The field rules (the name: 1 to 128 printable ASCII bytes without '.', unique in the
+// document; sizes; value; tooltip) are checked by Render, which fails with a *Error with code -4 naming the
+// block. A size that is not finite and above 0, or a flag the field does not take, is a *Error with code -3
+// at once and nothing is added. A string that contains a NUL character is rejected before any native call
+// with a plain error (not a *Error). PDF/UA mode needs a tooltip and refuses text fields; PDF/A mode refuses
+// every field.
+func (d *Document) AddTextField(name, value string, width, height float32, opts FieldOptions) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		n, err := cString(name, "field name")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(n))
+		v, err := cString(value, "field value")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(v))
+		t, err := optCString(opts.Tooltip, "tooltip")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(t))
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_text_field(h, n, v, C.float(width), C.float(height), opts.flags(), t)
+		})
+	})
+}
+
+// AddCheckbox adds a check box as a block, a square of size points (8 to 100), ticked if checked. Errors as
+// for AddTextField.
+func (d *Document) AddCheckbox(name string, checked bool, size float32, opts FieldOptions) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		n, err := cString(name, "field name")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(n))
+		t, err := optCString(opts.Tooltip, "tooltip")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(t))
+		var on C.int32_t
+		if checked {
+			on = 1
+		}
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_checkbox(h, n, on, C.float(size), opts.flags(), t)
+		})
+	})
+}
+
+// AddRadio adds one radio button of the group (the field's name) as a block, a square of size points (8 to
+// 100), on if selected. exportValue is the group's value when this button is on (1 to 64 printable ASCII
+// bytes without '/', unique in the group). Add the buttons of a group one after the other; at most one is
+// selected. Errors as for AddTextField.
+func (d *Document) AddRadio(group, exportValue string, selected bool, size float32, opts FieldOptions) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		g, err := cString(group, "radio group")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(g))
+		e, err := cString(exportValue, "export value")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(e))
+		t, err := optCString(opts.Tooltip, "tooltip")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(t))
+		var on C.int32_t
+		if selected {
+			on = 1
+		}
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_radio(h, g, e, on, C.float(size), opts.flags(), t)
+		})
+	})
+}
+
+// AddDropdown adds a drop-down of choices (1 to 256 strings of 1 to 256 bytes) as a block. selected is the
+// index of the chosen choice, or -1 for none; any other negative value is a *Error with code -3, and an
+// index past the choices is reported by Render (code -4). Errors as for AddTextField.
+func (d *Document) AddDropdown(name string, choices []string, selected int, width, height float32, opts FieldOptions) error {
+	if selected < -1 || selected > math.MaxInt32 {
+		return &Error{Code: errArg, Message: "selected must be -1 or an option index"}
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		n, err := cString(name, "field name")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(n))
+		arr, free, err := cStrings(choices)
+		if err != nil {
+			return err
+		}
+		defer free()
+		t, err := optCString(opts.Tooltip, "tooltip")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(t))
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_dropdown(h, n, arr, C.size_t(len(choices)), C.int32_t(selected), C.float(width), C.float(height), opts.flags(), t)
+		})
 	})
 }
 

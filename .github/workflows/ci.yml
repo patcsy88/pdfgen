@@ -28,9 +28,46 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install qpdf
-        run: sudo apt-get update && sudo apt-get install -y qpdf
+      - name: Install qpdf and Ghostscript
+        run: sudo apt-get update && sudo apt-get install -y qpdf ghostscript
+      - name: Install veraPDF (pinned release, SHA-256 verified)
+        # The PDF/A tests validate with veraPDF, a Java test tool (GPLv3+/MPLv2+, never shipped). The
+        # checksum is of verapdf-greenfield-1.30.4-installer.zip, which is unpacked headless.
+        env:
+          VERAPDF_VERSION: '1.30.4'
+          VERAPDF_SHA256: 04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23
+        run: |
+          set -euo pipefail
+          zip="verapdf-greenfield-${VERAPDF_VERSION}-installer.zip"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/$zip" "https://software.verapdf.org/releases/1.30/$zip"
+          echo "${VERAPDF_SHA256}  $RUNNER_TEMP/$zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/verapdf-installer"
+          cat > "$RUNNER_TEMP/verapdf-auto-install.xml" <<EOF
+          <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+          <AutomatedInstallation langpack="eng">
+            <com.izforge.izpack.panels.htmlhello.HTMLHelloPanel id="welcome"/>
+            <com.izforge.izpack.panels.target.TargetPanel id="install_dir">
+              <installpath>$HOME/verapdf</installpath>
+            </com.izforge.izpack.panels.target.TargetPanel>
+            <com.izforge.izpack.panels.packs.PacksPanel id="sdk_pack_select">
+              <pack index="0" name="veraPDF GUI" selected="false"/>
+              <pack index="1" name="veraPDF CLI" selected="true"/>
+              <pack index="2" name="veraPDF Documentation" selected="false"/>
+              <pack index="3" name="veraPDF Sample Plugins" selected="false"/>
+            </com.izforge.izpack.panels.packs.PacksPanel>
+            <com.izforge.izpack.panels.install.InstallPanel id="install"/>
+            <com.izforge.izpack.panels.finish.FinishPanel id="finish"/>
+          </AutomatedInstallation>
+          EOF
+          java -jar "$RUNNER_TEMP/verapdf-installer/verapdf-greenfield-${VERAPDF_VERSION}/verapdf-izpack-installer-${VERAPDF_VERSION}.jar" "$RUNNER_TEMP/verapdf-auto-install.xml"
+          "$HOME/verapdf/verapdf" --version
+          echo "$HOME/verapdf" >> "$GITHUB_PATH"
       - run: cargo test --workspace --locked
+        env:
+          # Pixel tests rasterise with Ghostscript; here they fail, not skip, when it is missing.
+          PDFGEN_REQUIRE_GS: '1'
+          # The PDF/A tests validate with veraPDF (installed above); here a missing validator fails, not skips.
+          PDFGEN_REQUIRE_VERAPDF: '1'
       - name: The C header and every wrapper declare the same C ABI as ffi/src/lib.rs
         run: python3 tools/abi-check.py
       - name: Every manifest carries the workspace version

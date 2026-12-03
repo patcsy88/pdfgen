@@ -1,0 +1,145 @@
+# Design note: PDF/A
+
+Status: implemented, unreleased (after v0.7.0) (written against v0.7.0: `core/src/lib.rs`, `ffi/src/lib.rs`). The owner approved the proposals in "Decisions" in advance ("I accept your recommendations along the way").
+Roadmap item: P2, "PDF/A support" (see `ROADMAP.md`).
+
+## Problem
+
+pdfgen writes PDF 2.0, which is the basis of PDF/A-4 (ISO 19005-4:2020). A pdfgen file is not PDF/A today, for reasons that `ROADMAP.md` already lists and that this note checks against the code:
+
+- The four built-in faces are never embedded (`Layout::finish` writes `/BaseFont /Helvetica` with a `FontDescriptor` but no `FontFile`). PDF/A requires every font to be embedded. pdfgen ships no font program for them, and will not (decision 2).
+- Colour is `DeviceRGB` (SVG, next release), `DeviceGray` (the table header shading `0.9 g`) and images in `DeviceRGB`/`DeviceGray`. PDF/A requires an output intent with an ICC profile when a device colour space is used.
+- The XMP stream carries no `pdfaid` identification (`Metadata::xmp`), and a document with no metadata has no XMP at all.
+- The Info dictionary exists when a date is set (`/CreationDate`, `/ModDate`), which PDF/A-4 restricts.
+- Link annotations carry no `/F` flag (v0.7.0 dropped it, decision 47), and PDF/A requires the Print flag.
+- Tables are drawn in Helvetica only (`Layout::draw_row`), so a table could never be PDF/A even with an added font for the body text.
+
+## Goals
+
+1. `Document::set_pdfa(Some(PdfaLevel::A4))` makes `render` produce a file that conforms to PDF/A-4, or fail with `Error::BadPdfa` naming the block that cannot conform. It never writes a file that claims PDF/A and does not conform.
+2. A conforming file is accepted by veraPDF (the PDF Association's reference validator, profile PDF/A-4) with zero failed rules, in CI.
+3. A document that does not call `set_pdfa` renders byte-identical to v0.7.0 (`builtin_golden.rs` holds), with one exception: nothing else changes.
+4. The same control exists in the Rust core, the C ABI and all five wrappers.
+5. A table can be set in an added font, so a PDF/A report can contain tables. This also closes the "no custom fonts in tables" gap of the fonts roadmap item.
+
+## Non-goals
+
+- PDF/A-1, -2 and -3 (they are PDF 1.4 to 1.7 based; pdfgen writes 2.0). Only part 4, base level. PDF/A-4e (engineering) and PDF/A-4f (embedded files) are not offered.
+- Embedding the four built-in faces. Using one in PDF/A mode is an error (decision 2).
+- Colour management beyond one sRGB output intent. No CMYK, no other profile, no profile supplied by the caller.
+- PDF/UA. A PDF/A-4 file is not tagged here; the two are separate roadmap items and can be combined by turning both on.
+- Validating the caller's own metadata beyond what PDF/A needs.
+- A getter for the validation result: the check is `render` succeeding.
+
+## Design
+
+### 1. API
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PdfaLevel { A4 }
+
+impl Document {
+    /// `None` (the default) writes an ordinary PDF 2.0 file.
+    pub fn set_pdfa(&mut self, level: Option<PdfaLevel>);
+    pub fn pdfa(&self) -> Option<PdfaLevel>;
+    /// A table set in an added font (header and body); see section 5.
+    pub fn add_table_with_font(&mut self, table: Table, font: FontId) -> &mut Self;
+}
+pub enum Block { /* ... */ FontTable { table: Table, font: FontId } }
+```
+
+`Error::BadPdfa(String)` is the one new error. `set_pdfa` cannot fail: every check that can fail needs the whole document and runs in `render`, before layout (so a refused document costs no layout).
+
+### 2. What `render` checks (all before layout)
+
+A PDF/A document fails with `BadPdfa`, naming the block's index and kind, if it holds:
+
+| Input | Why |
+|---|---|
+| `Block::Text` or `Block::Table` (a built-in face) | not embedded |
+| A header or footer band whose font is a built-in face and which has text | not embedded |
+| An SVG with `text` (once SVG exists) | text in SVG uses the built-in faces |
+| An added font used by text whose file forbids what PDF/A needs | already rejected at `add_font` by the `OS/2` `fsType` rules |
+
+Everything else the standard requires is something pdfgen writes by construction (section 3) and is checked by veraPDF in tests, not re-checked at runtime. A document with no text at all (images only) is allowed.
+
+### 3. What `render` writes in PDF/A mode
+
+- **XMP:** always written (even with no `Metadata`), with `pdfaid:part` 4 and `pdfaid:rev` 2020 in the `http://www.aiim.org/pdfa/ns/id/` namespace, plus the properties `Metadata` already writes. The dates live in the XMP only.
+- **No Info dictionary.** The trailer has no `/Info`. (PDF/A-4 allows at most `/ModDate` in it; pdfgen drops it rather than keep two copies that must agree.)
+- **Output intent:** `/OutputIntents [<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB) /Info (sRGB IEC61966-2.1) /DestOutputProfile N 0 R >>]` in the catalog, with the profile as a stream (`/N 3`). The profile is generated by `core/src/icc.rs`: a small, public-domain-style matrix/TRC sRGB profile written from the sRGB primaries and curve in the specification, about 600 bytes, with no copied bytes from any vendor profile (so there is no licence to carry). It is deterministic, and checked by veraPDF and by loading it in Ghostscript.
+- **Annotations:** link annotations carry `/F 4` (Print). The Arlington check needs a fix first (section 6).
+- **Fonts:** unchanged for added fonts (Type0/CIDFontType2, `FontFile2` subset, `ToUnicode`, `/CIDToGIDMap /Identity`, `/W` from the real advances). No change to a document's text layout.
+- **Catalog:** `/Lang` is already written when `Metadata::language` is set; PDF/A-4 recommends it, so the README says to set it.
+- Everything else (`%PDF-2.0`, binary comment, `/ID`, Flate only, no encryption, no JavaScript, only URI and GoTo actions) is what pdfgen already writes.
+
+The object numbering follows the rule of v0.6.0 and v0.7.0: new objects (the profile and the intent are two) take the next ids after the existing ones, so a non-PDF/A document is byte-identical.
+
+### 4. The sRGB profile
+
+`core/src/icc.rs` builds an ICC v4 `mntr`/`RGB `/`XYZ ` display profile in memory: header (128 bytes), a tag table of `desc`, `wtpt`, `rXYZ`, `gXYZ`, `bXYZ`, `rTRC`, `gTRC`, `bTRC` (the three TRC tags share one `para` parametric curve of type 3, the sRGB piecewise function) and `cpry`. The colorant values are the sRGB primaries chromatically adapted to D50 (the standard published values, stored as `s15Fixed16`). The profile ID (MD5 field) is left zero, which the specification allows. A unit test parses the output back with a small independent reader in the test and checks the header fields, the tag table (offsets inside the file, 4-byte aligned, no overlap), the `para` function values at 0, the knee and 1, and the primaries' sum against D50 within the `s15Fixed16` quantum.
+
+### 5. Tables in an added font
+
+`Layout::table` and `Layout::draw_row` hard-code Helvetica and Helvetica-Bold. `Block::FontTable { table, font }` lays out with an added font for the header and the body: widths come from the font's advances (`Glyphs::glyph`), wrapping uses the same `wrap` as text, and the header, which cannot be bold (an added font is one face), is distinguished by its grey shading as today. `layout_row` takes a face; the built-in path is unchanged, so existing documents render the same bytes. `check_table_dims` and the 8-pt cell-padding rule are shared. `link_last` does not apply to tables, as before.
+
+### 6. The Arlington checker and `/F`
+
+v0.7.0 dropped `/F 4` from link annotations because the checker evaluates `fn:IsPDFVersion(1.1, ...)` as false when the version differs, which is right for a "required" predicate and wrong for a validity predicate. This work fixes the checker (an `fn:Eval` context treats a version-conditioned clause that does not apply as true), adds a seeded-violation test for it in `core/tests/links.rs`'s style, and then PDF/A mode writes `/F 4`. Non-PDF/A documents stay without `/F` so their bytes do not change.
+
+### 7. C ABI and wrappers
+
+```c
+#define PDFGEN_PDFA_OFF 0
+#define PDFGEN_PDFA_4   4
+int32_t pdfgen_doc_set_pdfa(PdfgenDoc *doc, int32_t level);
+int32_t pdfgen_doc_add_table_with_font(PdfgenDoc *doc, const PdfgenTable *t, int32_t font);
+```
+
+`level` is 0 or 4, anything else `PDFGEN_ERR_ARG`. `font` is an added-font code as for `pdfgen_doc_add_text`; a built-in code is `PDFGEN_ERR_ARG` (use `pdfgen_doc_add_table`). A PDF/A document that cannot conform fails `pdfgen_doc_render` with `PDFGEN_ERR_CORE`. Wrappers: `SetPdfa(PdfaLevel)` / `AddTable(table, customFont)` in .NET; `setPdfa(level)` / `addTable(table, font)` in Node.js, Java; `set_pdfa(level)` / `add_table(table, font=None)` in Python; `SetPdfa(level)` / `AddTableWithFont(table, *CustomFont)` in Go. The level enum has `Off` and `A4`.
+
+## Testing
+
+- **Defaults:** `builtin_golden.rs` and the whole suite pass untouched; a default document never gets an output intent, XMP or `/F`.
+- **veraPDF:** a corpus of PDF/A documents (text in an added font, a table in an added font, images RGB/gray/JPEG, headers and footers, links and bookmarks, metadata with every field, no metadata, SVG when it exists, many pages) validates with zero failures against the PDF/A-4 profile. The same documents without `set_pdfa` are not asserted. veraPDF runs from a pinned release downloaded in CI (checksum verified) and locally when `verapdf` is on `PATH`; with `PDFGEN_REQUIRE_VERAPDF=1` (set in CI) a missing validator fails the test.
+- **Refusals:** one test per row of the section 2 table, each asserting the message names the block.
+- **Profile:** the section 4 unit test, plus Ghostscript opens the PDF/A file with `-dPDFA=4`-style checks (`-sColorConversionStrategy` is not needed; the test only checks it renders) and `qpdf --check`.
+- **Table in a font:** a table with a 3-line wrapped cell matches the expected row heights computed from the font's advances; the PDF validates; a built-in-face table is unchanged byte for byte.
+- **Checker fix:** a seeded `/F` violation (the Hidden bit set) is reported, and a good one passes.
+- **ABI and wrappers:** level 0, 4, 2 and -1; NULL doc; a table with a built-in code; each wrapper renders a PDF/A file and a refusal raises with the block message; the file validates with veraPDF in the wrapper test directories that `external_pdfs` already checks, and in a separate `pdfa-output/` directory for the files that need veraPDF.
+- **Determinism and clone:** two renders equal; a clone keeps its level.
+- **Docs:** README section, ROADMAP row, decision log.
+
+## Delivery slices
+
+| Slice | Scope | Acceptance |
+|---|---|---|
+| S0 | veraPDF: pinned download and a test helper `core/tests/common/verapdf.rs`; a CI step | helper validates a known good and a known bad PDF/A-4 file |
+| S1a | `icc.rs` with its tests; the Arlington `/F` checker fix | unit tests pass |
+| S1b | `Block::FontTable`, `layout_row` with a face, `add_table_with_font`, tests | table tests pass, defaults byte-identical |
+| S1c | `PdfaLevel`, `set_pdfa`, `Error::BadPdfa`, section 2 checks, section 3 output, veraPDF corpus | veraPDF clean |
+| S2 | C ABI (two functions), header, `abi-check.py`, five wrappers, tests | `abi-check.py` and every wrapper suite pass |
+| S3 | README, roadmap, decision log | Docs match behaviour |
+
+Minor release: 0.9.0 (after SVG's 0.8.0).
+
+## Risks
+
+- **veraPDF is the oracle, and it is a Java tool.** Pinning and checksumming a download adds a CI dependency; it is a test tool, not a runtime dependency of any wrapper. If a rule fails that the note did not predict, the implementation follows the validator, and the decision log records the deviation.
+- **No built-in faces in PDF/A mode** is a real usability cost: a caller must supply a TrueType font for every piece of text. The error message says so. Embedding a free font is rejected for the licence and size cost it adds to every wrapper.
+- **The hand-written ICC profile** is the one piece of binary format code with no external oracle other than veraPDF and Ghostscript; the independent test reader is its guard.
+- **Transparency** from SVG opacity is allowed by PDF/A-4; a document using it must have the output intent, which PDF/A mode always writes.
+- **A new `Error` variant and `Block` variant** break exhaustive `match`, as before.
+
+## Decisions
+
+1. **PDF/A-4 only, base level.** It is the part defined on PDF 2.0, which pdfgen writes.
+2. **Built-in faces are refused in PDF/A mode, not embedded.** Rejected: bundle a metric-compatible open font (licence text, size, and a second font path in every build).
+3. **One generated sRGB output intent.** Rejected: let the caller pass a profile (a new ABI surface and an ICC validator for untrusted input).
+4. **No Info dictionary in PDF/A mode; dates in XMP only.**
+5. **Tables get added-font support first, as a new block** (`Block::FontTable`), because changing `Table`'s fields breaks every struct literal; same precedent as `Block::FontText` (decision 9 of the decision log).
+6. **Fix the Arlington checker and write `/F 4` only in PDF/A mode,** rather than change the bytes of every document.
+7. **veraPDF in CI, pinned and checksummed,** with a missing validator failing the test when `PDFGEN_REQUIRE_VERAPDF=1`.
+8. **0.9.0, alone.**

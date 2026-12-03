@@ -12,3 +12,29 @@ DestXYZArray.tsv, Outline.tsv and OutlineItem.tsv were added for hyperlinks and 
 URI action, the destination array and the outline tree); like the others they are the unmodified files from the
 same commit. The other annotation, action and destination models that these link to are not included: the
 candidate lists name subtypes this crate never writes, and the test harness needs only one candidate to be present.
+GraphicsStateParameterMap.tsv and GraphicsStateParameter.tsv were added for SVG opacity (the ExtGState
+resource with /ca and /CA); like the others they are the unmodified files from the same commit. The models
+they link to for keys this crate never writes (functions, halftones, soft masks, blend-mode arrays) are not
+included.
+StructTreeRoot.tsv, StructElem.tsv, MarkInfo.tsv, ViewerPreferences.tsv, MarkedContentReference.tsv,
+ObjectReference.tsv, ArrayOfStructElem.tsv, ArrayOfStructElemKids.tsv, ArrayOfStructElemParentTree.tsv,
+StructureAttributesDict.tsv, Namespace.tsv, ArrayOfNamespace.tsv, _UniversalArray.tsv and _UniversalDictionary.tsv were
+added for PDF/UA (the structure
+tree, its parent tree, the marked content and object references, the table attributes, and the catalog's MarkInfo and
+ViewerPreferences); like the others they are the unmodified files from the same commit. The models they link to for keys
+this crate never writes (role maps of a namespace, attribute revisions, class maps, role maps, file specifications, the colour and
+border arrays of the layout attributes) are not included. The number tree of the parent tree has no model of its own in
+Arlington; the checker in `common/mod.rs` walks its `Kids`, `Nums` and `Limits` itself.
+ActionGoTo.tsv and DestXYZStructArray.tsv were added for PDF/UA, whose link annotations and outline items carry a GoTo
+action with a page destination (`/D`) and a structure destination (`/SD`, ISO 14289-2 8.8); they are the unmodified files
+from the same commit. The model checks both destinations of those links and outline items.
+AnnotText.tsv, AnnotHighlight.tsv, AnnotUnderline.tsv, AnnotStrikeOut.tsv, AnnotWidget.tsv, Appearance.tsv,
+AppearanceSubDict.tsv, XObjectFormType1.tsv, InteractiveForm.tsv, ArrayOfFields.tsv, Field.tsv, FieldTx.tsv,
+FieldBtnCheckbox.tsv, FieldBtnRadio.tsv, FieldChoice.tsv, ArrayOfFieldChoiceOpt.tsv and ArrayOf_4NumbersColorAnnotation.tsv
+were added for annotations and interactive forms (the text-markup and note annotations, widgets, the AcroForm and the
+field tree, the appearance dictionary and its form XObjects); like the others they are the unmodified files from the
+same commit. The models they link to for keys this crate never writes (actions, additional-actions, appearance
+characteristics, border styles, rich-text streams, file specifications, optional content, group attributes, the
+choice-field index arrays) are not included. Arlington models a widget annotation and a form field apart, while a field
+with one widget is a single dictionary holding the keys of both; the checker in `common/mod.rs` checks such a
+dictionary against the two models merged (see decision 53 of the decision log), and the vendored files stay as they are.

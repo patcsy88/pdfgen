@@ -189,6 +189,87 @@ fn jpeg_through_the_c_abi() {
     }
 }
 
+const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><rect x="10" y="5" width="30" height="20" fill="#ff0000" fill-opacity="0.5"/><text x="5" y="45" font-size="8">Hi</text></svg>"##;
+
+#[test]
+fn svg_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_svg(doc, SVG.as_ptr(), SVG.len(), 200.0), PDFGEN_OK, "{}", last_error());
+        // The text is not NUL-terminated, a link applies to it, and a second svg lands after it.
+        assert_eq!(pdfgen_doc_link_last(doc, PDFGEN_LINK_URI, cs("https://example.com").as_ptr()), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_add_svg(doc, SVG.as_ptr(), SVG.len(), 100.0), PDFGEN_OK);
+        let bytes = render(doc);
+        pdfgen_doc_free(doc);
+        let p = qpdf_check("ffi_svg.pdf", &bytes);
+        assert_eq!(npages(&p), 1);
+        let s = String::from_utf8_lossy(&bytes);
+        assert!(s.contains("/Subtype /Link") && s.contains("/Type /ExtGState"), "link annotation and opacity state");
+        // Both blocks are drawn: two clips, 200 x 100 and 100 x 50.
+        let mut flate = Command::new("qpdf").args(["--qdf", "--object-streams=disable", p.to_str().unwrap(), "-"]).output().unwrap().stdout;
+        flate.retain(|b| *b != b'\r');
+        let q = String::from_utf8_lossy(&flate);
+        assert!(q.contains("50 692 200 100 re W n"), "{q}");
+        assert!(q.contains("50 634 100 50 re W n"), "{q}"); // 692 - 8 pt gap - 50
+    }
+}
+
+#[test]
+fn svg_errors_are_codes_with_messages() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_svg(ptr::null_mut(), SVG.as_ptr(), SVG.len(), 100.0), PDFGEN_ERR_NULL);
+        assert_eq!(last_error(), "null doc");
+        assert_eq!(pdfgen_doc_add_svg(doc, ptr::null(), 4, 100.0), PDFGEN_ERR_NULL);
+        // NULL with length 0 is empty input, which the core rejects as having no root element.
+        assert_eq!(pdfgen_doc_add_svg(doc, ptr::null(), 0, 100.0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("no root"), "{}", last_error());
+        for w in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(pdfgen_doc_add_svg(doc, SVG.as_ptr(), SVG.len(), w), PDFGEN_ERR_ARG, "width {w}");
+            assert!(last_error().contains("svg width"), "{}", last_error());
+        }
+        // A document the core rejects: the message has the line and the feature; the document is unchanged.
+        let bad = "<svg viewBox=\"0 0 10 10\">\n<linearGradient/></svg>";
+        assert_eq!(pdfgen_doc_add_svg(doc, bad.as_ptr(), bad.len(), 100.0), PDFGEN_ERR_CORE);
+        let m = last_error();
+        assert!(m.contains("line 2") && m.contains("linearGradient"), "{m}");
+        let bad = "<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\" fill=\"url(#g)\"/></svg>";
+        assert_eq!(pdfgen_doc_add_svg(doc, bad.as_ptr(), bad.len(), 100.0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("paint server"), "{}", last_error());
+        let bad = [0xFFu8, 0xFE, b'<', 0];
+        assert_eq!(pdfgen_doc_add_svg(doc, bad.as_ptr(), bad.len(), 100.0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("UTF-16"), "{}", last_error());
+        let bad = b"<svg viewBox=\"0 0 1 1\"><text>\xff</text></svg>";
+        assert_eq!(pdfgen_doc_add_svg(doc, bad.as_ptr(), bad.len(), 100.0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("UTF-8"), "{}", last_error());
+        // Over 8 MiB is rejected before parsing.
+        let huge = vec![b' '; (8 << 20) + 1];
+        assert_eq!(pdfgen_doc_add_svg(doc, huge.as_ptr(), huge.len(), 100.0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("bytes"), "{}", last_error());
+        // None of that added a block: the document is still empty and renders one blank page.
+        let bytes = render(doc);
+        assert!(!String::from_utf8_lossy(&bytes).contains(" re W n"));
+        // A width the core checks at render time (not finite and > 0 is the FFI's only test) is accepted here.
+        assert_eq!(pdfgen_doc_add_svg(doc, SVG.as_ptr(), SVG.len(), 1e-40), PDFGEN_OK);
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn svg_is_parsed_at_the_call_and_the_input_is_not_kept() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let mut buf = SVG.as_bytes().to_vec();
+        assert_eq!(pdfgen_doc_add_svg(doc, buf.as_ptr(), buf.len(), 100.0), PDFGEN_OK);
+        buf.fill(0); // the caller reuses its buffer
+        drop(buf);
+        let bytes = render(doc);
+        pdfgen_doc_free(doc);
+        qpdf_check("ffi_svg_copied.pdf", &bytes);
+        assert!(String::from_utf8_lossy(&bytes).contains("/Type /ExtGState"));
+    }
+}
+
 #[test]
 fn version_string() {
     let v = unsafe { CStr::from_ptr(pdfgen_version()) }.to_str().unwrap();
@@ -277,6 +358,79 @@ fn a_font_code_from_another_document_is_rejected_even_if_that_document_has_fonts
         assert_eq!(pdfgen_doc_add_text(b, t.as_ptr(), ca, 12.0), PDFGEN_ERR_ARG);
         pdfgen_doc_free(a);
         pdfgen_doc_free(b);
+    }
+}
+
+#[test]
+fn pdfa_through_the_c_abi() {
+    unsafe {
+        // Levels: 0 and 4 only; anything else is an argument error and leaves the level as it was.
+        assert_eq!(pdfgen_doc_set_pdfa(ptr::null_mut(), PDFGEN_PDFA_4), PDFGEN_ERR_NULL);
+        let doc = pdfgen_doc_new();
+        let mut font = -1;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut font), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(doc, cs("ABC DEA").as_ptr(), font, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_pdfa(doc, PDFGEN_PDFA_4), PDFGEN_OK, "{}", last_error());
+        for bad in [2, -1, 3, 5, i32::MAX, i32::MIN] {
+            assert_eq!(pdfgen_doc_set_pdfa(doc, bad), PDFGEN_ERR_ARG, "level {bad}");
+            assert!(last_error().contains("PDF/A level"), "{}", last_error());
+        }
+        let pdfa = render(doc);
+        assert!(contains(&pdfa, "<pdfaid:part>4</pdfaid:part>"), "the level survived the rejected values");
+        assert!(contains(&pdfa, "/OutputIntents") && contains(&pdfa, "/F5 "));
+        assert!(!contains(&pdfa, "/BaseFont /Helvetica"), "no built-in font is written");
+        qpdf_check("ffi_pdfa.pdf", &pdfa);
+
+        // A table in the added font validates the same way; a built-in code or a foreign code is refused.
+        let widths = [100.0f32];
+        let t = pdfgen_table_new(widths.as_ptr(), 1, 10.0);
+        let head = [cs("AB")];
+        let head_ptrs = [head[0].as_ptr()];
+        assert_eq!(pdfgen_table_set_header(t, head_ptrs.as_ptr(), 1), PDFGEN_OK);
+        assert_eq!(pdfgen_table_add_row(t, head_ptrs.as_ptr(), 1), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_table_with_font(ptr::null_mut(), t, font), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_table_with_font(doc, ptr::null(), font), PDFGEN_ERR_NULL);
+        for builtin in 0..4 {
+            assert_eq!(pdfgen_doc_add_table_with_font(doc, t, builtin), PDFGEN_ERR_ARG, "code {builtin}");
+            assert!(last_error().contains("pdfgen_doc_add_table"), "{}", last_error());
+        }
+        assert_eq!(pdfgen_doc_add_table_with_font(doc, t, -1), PDFGEN_ERR_ARG);
+        let other = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_table_with_font(other, t, font), PDFGEN_ERR_ARG, "a code of another document");
+        assert_eq!(pdfgen_doc_add_table_with_font(doc, t, font), PDFGEN_OK, "{}", last_error());
+        let with_table = render(doc);
+        assert!(with_table.len() > pdfa.len());
+        qpdf_check("ffi_pdfa_table.pdf", &with_table);
+
+        // A built-in table, text or a missing glyph fails render with the core error naming the block.
+        assert_eq!(pdfgen_doc_add_table(doc, t), PDFGEN_OK);
+        let (mut data, mut len) = (ptr::null_mut(), 0usize);
+        assert_eq!(pdfgen_doc_render(doc, &mut data, &mut len), PDFGEN_ERR_CORE);
+        assert!(data.is_null() && len == 0);
+        let e = last_error();
+        assert!(e.contains("block 2 (table)") && e.contains("add_table_with_font"), "{e}");
+
+        // Turning PDF/A off writes an ordinary file again.
+        assert_eq!(pdfgen_doc_set_pdfa(doc, PDFGEN_PDFA_OFF), PDFGEN_OK);
+        let plain = render(doc);
+        assert!(!contains(&plain, "pdfaid") && !contains(&plain, "/OutputIntents"));
+        assert!(contains(&plain, "/BaseFont /Helvetica"));
+
+        // A missing glyph is a core error too, and a default document never mentions PDF/A.
+        let d2 = pdfgen_doc_new();
+        let mut f2 = -1;
+        assert_eq!(pdfgen_doc_add_font(d2, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut f2), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(d2, cs("ABC z").as_ptr(), f2, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_pdfa(d2, PDFGEN_PDFA_4), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_render(d2, &mut data, &mut len), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("block 0 (text)") && last_error().contains("U+007A"), "{}", last_error());
+        assert_eq!(pdfgen_doc_set_pdfa(d2, PDFGEN_PDFA_OFF), PDFGEN_OK);
+        assert!(!contains(&render(d2), "pdfaid"));
+
+        pdfgen_table_free(t);
+        pdfgen_doc_free(doc);
+        pdfgen_doc_free(other);
+        pdfgen_doc_free(d2);
     }
 }
 
@@ -652,5 +806,388 @@ fn links_and_bookmarks_through_the_c_abi() {
 
         pdfgen_doc_free(fresh);
         pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn pdfua_through_the_c_abi() {
+    unsafe {
+        // Levels: 0 and 2 only; anything else is an argument error and leaves the level as it was.
+        assert_eq!(pdfgen_doc_set_pdfua(ptr::null_mut(), PDFGEN_PDFUA_2), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_heading_last(ptr::null_mut(), 1), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_alt_last(ptr::null_mut(), cs("a").as_ptr()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_artifact_last(ptr::null_mut()), PDFGEN_ERR_NULL);
+
+        let doc = pdfgen_doc_new();
+        let mut font = -1;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut font), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, cs("ABC report").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_LANGUAGE, cs("en-GB").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_pdfua(doc, PDFGEN_PDFUA_2), PDFGEN_OK, "{}", last_error());
+        for bad in [1, -1, 3, 4, i32::MAX, i32::MIN] {
+            assert_eq!(pdfgen_doc_set_pdfua(doc, bad), PDFGEN_ERR_ARG, "level {bad}");
+            assert!(last_error().contains("PDF/UA level"), "{}", last_error());
+        }
+
+        // No block yet: every role is refused with the core message.
+        assert_eq!(pdfgen_doc_heading_last(doc, 1), PDFGEN_ERR_ARG);
+        assert!(last_error().contains("there is no block"), "{}", last_error());
+        assert_eq!(pdfgen_doc_alt_last(doc, cs("a").as_ptr()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_artifact_last(doc), PDFGEN_ERR_ARG);
+
+        // A heading, a paragraph, an image with alt text and a decorative image.
+        assert_eq!(pdfgen_doc_add_text(doc, cs("ABC DEA").as_ptr(), font, 18.0), PDFGEN_OK);
+        for bad in [-1, 0, 7, 256, i32::MAX, i32::MIN] {
+            assert_eq!(pdfgen_doc_heading_last(doc, bad), PDFGEN_ERR_ARG, "level {bad}");
+            assert!(last_error().contains("1 to 6"), "{}", last_error());
+        }
+        assert_eq!(pdfgen_doc_alt_last(doc, cs("text takes no alt").as_ptr()), PDFGEN_ERR_ARG);
+        assert!(last_error().contains("is not"), "{}", last_error());
+        assert_eq!(pdfgen_doc_heading_last(doc, 1), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_heading_last(doc, 2), PDFGEN_ERR_ARG, "already has a role");
+        assert!(last_error().contains("already has a role"), "{}", last_error());
+        assert_eq!(pdfgen_doc_artifact_last(doc), PDFGEN_ERR_ARG, "a different role");
+        assert_eq!(pdfgen_doc_add_text(doc, cs("BCD ECA").as_ptr(), font, 12.0), PDFGEN_OK);
+
+        let px = [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        assert_eq!(pdfgen_doc_add_image_raw(doc, 2, 2, 3, px.as_ptr(), px.len(), 50.0), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_heading_last(doc, 1), PDFGEN_ERR_ARG, "an image is not text");
+        let invalid = [0xffu8, 0];
+        assert_eq!(pdfgen_doc_alt_last(doc, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_alt_last(doc, invalid.as_ptr().cast()), PDFGEN_ERR_UTF8);
+        for bad in ["", "   ", "bell\u{7}"] {
+            assert_eq!(pdfgen_doc_alt_last(doc, cs(bad).as_ptr()), PDFGEN_ERR_ARG, "{bad:?}");
+            assert!(last_error().contains("alternative text"), "{}", last_error());
+        }
+        let too_long = "a".repeat(1025);
+        assert_eq!(pdfgen_doc_alt_last(doc, cs(&too_long).as_ptr()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_alt_last(doc, cs("A grey gradient").as_ptr()), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_alt_last(doc, cs("again").as_ptr()), PDFGEN_ERR_ARG, "already has a role");
+        assert_eq!(pdfgen_doc_add_image_raw(doc, 2, 2, 3, px.as_ptr(), px.len(), 50.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_artifact_last(doc), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_add_page_break(doc), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_artifact_last(doc), PDFGEN_ERR_ARG, "page break");
+        assert_eq!(pdfgen_doc_alt_last(doc, cs("a").as_ptr()), PDFGEN_ERR_ARG, "page break");
+
+        let tagged = render(doc);
+        assert!(contains(&tagged, "/StructTreeRoot") && contains(&tagged, "/MarkInfo"));
+        assert!(contains(&tagged, "pdfuaid:part") && contains(&tagged, "/Alt (A grey gradient)"));
+        qpdf_check("ffi_pdfua.pdf", &tagged);
+
+        // Roles are ignored when PDF/UA is off, and the level can be turned off again.
+        assert_eq!(pdfgen_doc_set_pdfua(doc, PDFGEN_PDFUA_OFF), PDFGEN_OK);
+        let plain = render(doc);
+        assert!(!contains(&plain, "/StructTreeRoot") && !contains(&plain, "pdfuaid"));
+        assert_eq!(pdfgen_doc_set_pdfua(doc, PDFGEN_PDFUA_2), PDFGEN_OK);
+
+        // A document that cannot conform fails render with the core error naming the block.
+        let (mut data, mut len) = (ptr::null_mut(), 0usize);
+        let d2 = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_pdfua(d2, PDFGEN_PDFUA_2), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(d2, cs("built-in").as_ptr(), 0, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_render(d2, &mut data, &mut len), PDFGEN_ERR_CORE);
+        assert!(data.is_null() && len == 0);
+        assert!(last_error().contains("block 0 (text)"), "{}", last_error());
+
+        let d3 = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_pdfua(d3, PDFGEN_PDFUA_2), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_image_raw(d3, 2, 2, 3, px.as_ptr(), px.len(), 50.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_render(d3, &mut data, &mut len), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("no title") || last_error().contains("block 0 (image)"), "{}", last_error());
+
+        pdfgen_doc_free(doc);
+        pdfgen_doc_free(d2);
+        pdfgen_doc_free(d3);
+    }
+}
+
+#[test]
+fn annotations_and_fields_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let invalid = [0xffu8, 0];
+        let body = cs("A paragraph to mark.");
+        let tip = cs("tip");
+
+        // Null and UTF-8 errors.
+        assert_eq!(pdfgen_doc_annotate_last(ptr::null_mut(), PDFGEN_ANNOT_NOTE, cs("n").as_ptr()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_NOTE, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_NOTE, invalid.as_ptr().cast()), PDFGEN_ERR_UTF8);
+        let n = cs("n");
+        assert_eq!(pdfgen_doc_add_text_field(ptr::null_mut(), n.as_ptr(), ptr::null(), 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_text_field(doc, ptr::null(), ptr::null(), 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_text_field(doc, invalid.as_ptr().cast(), ptr::null(), 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+        assert_eq!(pdfgen_doc_add_text_field(doc, n.as_ptr(), invalid.as_ptr().cast(), 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+        assert_eq!(pdfgen_doc_add_text_field(doc, n.as_ptr(), ptr::null(), 100.0, 20.0, 0, invalid.as_ptr().cast()), PDFGEN_ERR_UTF8);
+        assert_eq!(pdfgen_doc_add_checkbox(ptr::null_mut(), n.as_ptr(), 0, 12.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_checkbox(doc, ptr::null(), 0, 12.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_checkbox(doc, invalid.as_ptr().cast(), 0, 12.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+        assert_eq!(pdfgen_doc_add_radio(ptr::null_mut(), n.as_ptr(), n.as_ptr(), 0, 12.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_radio(doc, ptr::null(), n.as_ptr(), 0, 12.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_radio(doc, n.as_ptr(), ptr::null(), 0, 12.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_radio(doc, n.as_ptr(), invalid.as_ptr().cast(), 0, 12.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+        let opts = [cs("a"), cs("b")];
+        let op: Vec<*const c_char> = opts.iter().map(|c| c.as_ptr()).collect();
+        assert_eq!(pdfgen_doc_add_dropdown(ptr::null_mut(), n.as_ptr(), op.as_ptr(), 2, -1, 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_dropdown(doc, ptr::null(), op.as_ptr(), 2, -1, 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_dropdown(doc, n.as_ptr(), ptr::null(), 2, -1, 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        let bad_opts: [*const c_char; 2] = [opts[0].as_ptr(), invalid.as_ptr().cast()];
+        assert_eq!(pdfgen_doc_add_dropdown(doc, n.as_ptr(), bad_opts.as_ptr(), 2, -1, 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+        let null_opt: [*const c_char; 2] = [opts[0].as_ptr(), ptr::null()];
+        assert_eq!(pdfgen_doc_add_dropdown(doc, n.as_ptr(), null_opt.as_ptr(), 2, -1, 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+
+        // Size, flag and index arguments are checked at once.
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(pdfgen_doc_add_text_field(doc, n.as_ptr(), ptr::null(), bad, 20.0, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+            assert_eq!(pdfgen_doc_add_text_field(doc, n.as_ptr(), ptr::null(), 100.0, bad, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+            assert_eq!(pdfgen_doc_add_checkbox(doc, n.as_ptr(), 0, bad, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+            assert_eq!(pdfgen_doc_add_radio(doc, n.as_ptr(), n.as_ptr(), 0, bad, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+            assert_eq!(pdfgen_doc_add_dropdown(doc, n.as_ptr(), op.as_ptr(), 2, -1, bad, 20.0, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+        }
+        for flags in [8, -1, 1 << 20] {
+            assert_eq!(pdfgen_doc_add_text_field(doc, n.as_ptr(), ptr::null(), 100.0, 20.0, flags, ptr::null()), PDFGEN_ERR_ARG, "{flags}");
+        }
+        assert_eq!(pdfgen_doc_add_checkbox(doc, n.as_ptr(), 0, 12.0, PDFGEN_FIELD_FLAG_MULTILINE, ptr::null()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_radio(doc, n.as_ptr(), n.as_ptr(), 0, 12.0, PDFGEN_FIELD_FLAG_MULTILINE, ptr::null()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_dropdown(doc, n.as_ptr(), op.as_ptr(), 2, -1, 100.0, 20.0, PDFGEN_FIELD_FLAG_MULTILINE, ptr::null()), PDFGEN_ERR_ARG);
+        for sel in [-2, i32::MIN] {
+            assert_eq!(pdfgen_doc_add_dropdown(doc, n.as_ptr(), op.as_ptr(), 2, sel, 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_ARG, "{sel}");
+        }
+        // None of the failures added a field.
+        assert!(!contains(&render(doc), "/AcroForm"));
+
+        // Annotations: kinds, targets, refusals leave the document unchanged.
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_NOTE, cs("n").as_ptr()), PDFGEN_ERR_ARG, "no block");
+        assert!(last_error().contains("bad annotation"), "{}", last_error());
+        assert_eq!(pdfgen_doc_add_text(doc, body.as_ptr(), 0, 12.0), PDFGEN_OK);
+        let plain = render(doc);
+        for kind in [4, -1] {
+            assert_eq!(pdfgen_doc_annotate_last(doc, kind, cs("x").as_ptr()), PDFGEN_ERR_ARG, "kind {kind}");
+        }
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_HIGHLIGHT, cs("").as_ptr()), PDFGEN_ERR_ARG, "empty");
+        let long = cs(&"x".repeat(4097));
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_HIGHLIGHT, long.as_ptr()), PDFGEN_ERR_ARG, "too long");
+        assert_eq!(render(doc), plain);
+        for (kind, name) in [(PDFGEN_ANNOT_HIGHLIGHT, "/Highlight"), (PDFGEN_ANNOT_UNDERLINE, "/Underline"), (PDFGEN_ANNOT_STRIKEOUT, "/StrikeOut"), (PDFGEN_ANNOT_NOTE, "/Text")] {
+            assert_eq!(pdfgen_doc_annotate_last(doc, kind, cs("c").as_ptr()), PDFGEN_OK, "{name}: {}", last_error());
+        }
+        let before = render(doc);
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_NOTE, cs("again").as_ptr()), PDFGEN_ERR_ARG, "repeated kind");
+        assert_eq!(render(doc), before);
+        let text = qdf_text("ffi_annots", &before);
+        for name in ["/Subtype /Highlight", "/Subtype /Underline", "/Subtype /StrikeOut", "/Subtype /Text"] {
+            assert!(text.contains(name), "{name}");
+        }
+
+        // A note on an image; a markup on an image is refused.
+        let px: Vec<u8> = (0..2 * 2 * 3).map(|i| i as u8).collect();
+        assert_eq!(pdfgen_doc_add_image_raw(doc, 2, 2, 3, px.as_ptr(), px.len(), 40.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_HIGHLIGHT, cs("c").as_ptr()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_NOTE, cs("c").as_ptr()), PDFGEN_OK);
+
+        // A form: text, check box, radio group, drop-down.
+        let flags = PDFGEN_FIELD_FLAG_REQUIRED | PDFGEN_FIELD_FLAG_READONLY;
+        assert_eq!(pdfgen_doc_add_text_field(doc, cs("full_name").as_ptr(), cs("Ann").as_ptr(), 200.0, 20.0, flags, tip.as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text_field(doc, cs("notes").as_ptr(), ptr::null(), 300.0, 60.0, PDFGEN_FIELD_FLAG_MULTILINE, ptr::null()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_checkbox(doc, cs("agree").as_ptr(), 1, 14.0, 0, tip.as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_radio(doc, cs("size").as_ptr(), cs("small").as_ptr(), 0, 14.0, 0, ptr::null()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_radio(doc, cs("size").as_ptr(), cs("large").as_ptr(), 1, 14.0, 0, ptr::null()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_dropdown(doc, cs("colour").as_ptr(), op.as_ptr(), 2, 1, 150.0, 20.0, 0, ptr::null()), PDFGEN_OK);
+        let bytes = render(doc);
+        let p = qpdf_check("ffi_form.pdf", &bytes);
+        let text = qdf_text("ffi_form", &bytes);
+        assert!(text.contains("/AcroForm"), "{text}");
+        for name in ["full_name", "notes", "agree", "size", "colour"] {
+            assert!(text.contains(&format!("/T ({name})")), "{name}");
+        }
+        assert!(text.contains("/TU (tip)"));
+        assert_eq!(npages(&p), 1);
+
+        // Rules only render can see fail it with the core error and name the field.
+        let broken = |build: &dyn Fn(*mut PdfgenDoc)| {
+            let d = pdfgen_doc_new();
+            build(d);
+            let mut data = ptr::null_mut();
+            let mut len = 0usize;
+            let rc = pdfgen_doc_render(d, &mut data, &mut len);
+            assert!(data.is_null() && len == 0);
+            pdfgen_doc_free(d);
+            rc
+        };
+        assert_eq!(broken(&|d| { pdfgen_doc_add_text_field(d, cs("a.b").as_ptr(), ptr::null(), 100.0, 20.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "dot");
+        assert!(last_error().contains("bad field"), "{}", last_error());
+        assert_eq!(broken(&|d| { pdfgen_doc_add_text_field(d, cs("").as_ptr(), ptr::null(), 100.0, 20.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "empty name");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_text_field(d, n.as_ptr(), ptr::null(), 5.0, 20.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "narrow");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_text_field(d, n.as_ptr(), ptr::null(), 600.0, 20.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "wider than the page");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_checkbox(d, n.as_ptr(), 0, 12.0, 0, ptr::null()); pdfgen_doc_add_checkbox(d, n.as_ptr(), 0, 12.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "duplicate name");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_text_field(d, n.as_ptr(), cs("a\nb").as_ptr(), 100.0, 20.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "LF in a single-line value");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_dropdown(d, n.as_ptr(), op.as_ptr(), 2, 2, 100.0, 20.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "selected out of range");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_dropdown(d, n.as_ptr(), ptr::null(), 0, -1, 100.0, 20.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "no options");
+        assert_eq!(broken(&|d| {
+            pdfgen_doc_add_radio(d, n.as_ptr(), cs("a").as_ptr(), 1, 12.0, 0, ptr::null());
+            pdfgen_doc_add_radio(d, n.as_ptr(), cs("b").as_ptr(), 1, 12.0, 0, ptr::null());
+        }), PDFGEN_ERR_CORE, "two selected radios");
+        assert_eq!(broken(&|d| {
+            pdfgen_doc_add_radio(d, n.as_ptr(), cs("a").as_ptr(), 0, 12.0, 0, ptr::null());
+            pdfgen_doc_add_radio(d, n.as_ptr(), cs("a").as_ptr(), 0, 12.0, 0, ptr::null());
+        }), PDFGEN_ERR_CORE, "repeated export value");
+        // PDF/A refuses every field; PDF/UA refuses a field with no tooltip.
+        assert_eq!(broken(&|d| { pdfgen_doc_set_pdfa(d, PDFGEN_PDFA_4); pdfgen_doc_add_checkbox(d, n.as_ptr(), 0, 12.0, 0, tip.as_ptr()); }), PDFGEN_ERR_CORE, "pdfa");
+
+        pdfgen_doc_free(doc);
+    }
+}
+
+unsafe fn add_html(doc: *mut PdfgenDoc, html: &str, flags: i32) -> i32 {
+    pdfgen_doc_add_html(doc, html.as_ptr(), html.len(), flags)
+}
+
+#[test]
+fn html_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let page = "<h1>Report</h1>\n<p>Hello world</p>\n<p><a href=\"https://example.com/x\">Read more</a></p>";
+
+        // NULL and UTF-8 errors. NULL with a zero length is an empty page.
+        assert_eq!(pdfgen_doc_add_html(ptr::null_mut(), page.as_ptr(), page.len(), 0), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_html(doc, ptr::null(), 5, 0), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_html(doc, ptr::null(), 0, 0), PDFGEN_OK, "{}", last_error());
+        let invalid = b"<p>ok</p><p>\xff\xfe</p>";
+        assert_eq!(pdfgen_doc_add_html(doc, invalid.as_ptr(), invalid.len(), 0), PDFGEN_ERR_UTF8);
+        let truncated = &"<p>caf\u{e9}</p>".as_bytes()[..7];
+        assert_eq!(pdfgen_doc_add_html(doc, truncated.as_ptr(), truncated.len(), 0), PDFGEN_ERR_UTF8, "a cut-off multi-byte character");
+        // Unknown flag bits, however they are combined with a known one.
+        for flags in [2, -1, 1 << 20, PDFGEN_HTML_BOOKMARKS | 2, i32::MIN] {
+            assert_eq!(add_html(doc, page, flags), PDFGEN_ERR_ARG, "{flags}");
+        }
+
+        // None of that added a block, so the document renders as an empty one does.
+        let empty = render(pdfgen_doc_new());
+        assert_eq!(render(doc), empty);
+
+        // A page: text, a link; the bookmarks flag adds an outline and nothing else changes it.
+        assert_eq!(add_html(doc, page, 0), PDFGEN_OK, "{}", last_error());
+        let plain = render(doc);
+        let text = qdf_text("ffi_html", &plain);
+        assert!(text.contains("(Report) Tj") && text.contains("(Hello world) Tj") && text.contains("(Read more) Tj"), "{text}");
+        assert!(text.contains("/URI (https://example.com/x)"), "{text}");
+        assert!(!text.contains("/Outlines"));
+        let marked = pdfgen_doc_new();
+        assert_eq!(add_html(marked, page, PDFGEN_HTML_BOOKMARKS), PDFGEN_OK, "{}", last_error());
+        let text = qdf_text("ffi_html_bookmarks", &render(marked));
+        assert!(text.contains("/Outlines") && text.contains("/Title (Report)"), "{text}");
+        pdfgen_doc_free(marked);
+
+        // A second page appends after the first one.
+        assert_eq!(add_html(doc, "<p>Second</p>", 0), PDFGEN_OK);
+        let text = qdf_text("ffi_html_two", &render(doc));
+        assert!(text.find("(Report) Tj").unwrap() < text.find("(Second) Tj").unwrap());
+
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn html_errors_carry_the_line_and_leave_the_document_unchanged() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_text(doc, cs("Existing").as_ptr(), 0, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_link_last(doc, PDFGEN_LINK_URI, cs("https://example.com").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_html(doc, b"<p>kept</p>".as_ptr(), 11, 0), PDFGEN_OK);
+        let before = render(doc);
+
+        // The error is in the last element, after a heading, a link, a title and a language were converted.
+        let pages = [
+            ("<html lang=\"fr\"><head><title>New</title></head><body>\n<h1>Title</h1>\n<p><a href=\"https://example.org\">l</a></p>\n<p style=\"color: red\">x</p></body></html>", "line 4", "color"),
+            ("<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>", "line 3", "script"),
+            ("<h1>Title</h1>\n<p>x <b>y</b> z</p>", "line 2", "split"),
+            ("<p>ok</p>\n<p>&bogus;</p>", "line 2", "bogus"),
+            ("<p>ok</p>\n\n<img src=\"http://example.com/a.jpg\" alt=\"a\">", "line 3", "http"),
+            ("<p>ok</p>\n<p>unclosed", "line 2", "p"),
+        ];
+        for (page, line, what) in pages {
+            assert_eq!(add_html(doc, page, PDFGEN_HTML_BOOKMARKS), PDFGEN_ERR_CORE, "{page}");
+            let m = last_error();
+            assert!(m.contains("bad html") && m.contains(line) && m.contains(what), "{page}: {m}");
+            assert_eq!(render(doc), before, "{page}");
+        }
+
+        // A bad argument is refused before the page is read, with the same result.
+        assert_eq!(add_html(doc, "<p>fine</p>", 4), PDFGEN_ERR_ARG);
+        assert_eq!(render(doc), before);
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn html_input_is_limited_to_16_mib() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_text(doc, cs("Existing").as_ptr(), 0, 12.0), PDFGEN_OK);
+        let before = render(doc);
+
+        let at_limit = format!("<p>{}</p>", "a".repeat(LIMIT - 7));
+        assert_eq!(at_limit.len(), LIMIT);
+        let big = pdfgen_doc_new();
+        assert_eq!(add_html(big, &at_limit, 0), PDFGEN_OK, "{}", last_error());
+        pdfgen_doc_free(big);
+
+        let over = format!("<p>{}</p>", "a".repeat(LIMIT - 6));
+        assert_eq!(add_html(doc, &over, 0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("bad html") && last_error().contains("limit"), "{}", last_error());
+        assert_eq!(render(doc), before);
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn name_font_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let other = pdfgen_doc_new();
+        let (mut regular, mut bold, mut foreign) = (0, 0, 0);
+        for out in [&mut regular, &mut bold] {
+            assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), out), PDFGEN_OK);
+        }
+        assert_eq!(pdfgen_doc_add_font(other, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut foreign), PDFGEN_OK);
+
+        // NULL and UTF-8 errors.
+        let invalid = [0xffu8, 0];
+        assert_eq!(pdfgen_doc_name_font(ptr::null_mut(), cs("Test").as_ptr(), regular), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_name_font(doc, ptr::null(), regular), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_name_font(doc, invalid.as_ptr().cast(), regular), PDFGEN_ERR_UTF8);
+
+        // Arguments the core refuses: a built-in or unknown font code, another document's font, a bad name.
+        for code in [0, 3, -1, regular.max(bold) + 1_000_000, foreign] {
+            assert_eq!(pdfgen_doc_name_font(doc, cs("Test").as_ptr(), code), PDFGEN_ERR_ARG, "code {code}");
+        }
+        for name in ["", "a,b", "a\"b", "a\u{1}b", &"x".repeat(65)] {
+            assert_eq!(pdfgen_doc_name_font(doc, cs(name).as_ptr(), regular), PDFGEN_ERR_ARG, "{name:?}");
+            assert!(last_error().contains("bad font"), "{}", last_error());
+        }
+
+        // Names are taken once, whatever the case or the spacing; a refusal changes nothing.
+        assert_eq!(pdfgen_doc_name_font(doc, cs("Test").as_ptr(), regular), PDFGEN_OK, "{}", last_error());
+        for name in ["Test", "test", " TEST "] {
+            assert_eq!(pdfgen_doc_name_font(doc, cs(name).as_ptr(), bold), PDFGEN_ERR_ARG, "{name:?}");
+            assert!(last_error().contains("bad font"), "{}", last_error());
+        }
+        assert_eq!(pdfgen_doc_name_font(doc, cs("Test Bold").as_ptr(), bold), PDFGEN_OK, "{}", last_error());
+
+        // The names reach font-family; an unknown family fails with the line, and the page is not added.
+        assert_eq!(add_html(doc, "<p style=\"font-family: Test\">ABC</p>\n<p style=\"font-family: Test Bold\">ABC</p>", 0), PDFGEN_OK, "{}", last_error());
+        let bytes = render(doc);
+        let text = qdf_text("ffi_named_font", &bytes);
+        assert!(text.contains("/Type0"), "the named font is embedded");
+        assert_eq!(add_html(doc, "<p>ok</p>\n<p style=\"font-family: Nowhere\">x</p>", 0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("line 2") && last_error().contains("Nowhere"), "{}", last_error());
+        assert_eq!(render(doc), bytes);
+
+        // A name is per document: `other` has not named its font, so the same family fails there.
+        assert_eq!(add_html(other, "<p style=\"font-family: Test\">ABC</p>", 0), PDFGEN_ERR_CORE);
+
+        pdfgen_doc_free(doc);
+        pdfgen_doc_free(other);
     }
 }

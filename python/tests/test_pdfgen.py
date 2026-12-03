@@ -21,6 +21,7 @@ from unittest import mock
 
 import pdfgen
 from pdfgen import (
+    AnnotKind,
     Band,
     CustomFont,
     Font,
@@ -30,6 +31,8 @@ from pdfgen import (
     PdfDocument,
     PdfError,
     PdfTable,
+    PdfaLevel,
+    PdfUaLevel,
     native_version,
 )
 from pdfgen import _native
@@ -386,6 +389,113 @@ class ImageTests(unittest.TestCase):
                 doc.add_raw_image(2**32, 4, 1, bytes(16), 40)
             with self.assertRaises(TypeError):
                 doc.add_raw_image(4, 4, 1, "pixels", 40)
+
+
+SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50">'
+    '<rect x="10" y="5" width="30" height="20" fill="#f00" fill-opacity="0.5"/>'
+    '<path d="M0 0 L100 50" stroke="blue"/><text x="5" y="45" font-size="8">Hi</text></svg>'
+)
+
+
+class SvgTests(unittest.TestCase):
+    def test_draws_an_svg_as_vector_operators_not_an_image(self):
+        path = checked("svg.pdf", render(lambda d: d.add_svg(SVG, 200)))
+        text = qdf(path)
+        # A 100 x 50 viewBox at 200 pt is 200 x 100 pt, clipped at the top margin (y 792 - 100).
+        self.assertIn("50 692 200 100 re W n", text)
+        self.assertIn("2 0 0 -2 50 792 cm", text)
+        self.assertIn("1 0 0 rg", text)
+        self.assertIn("0 0 1 RG", text)
+        self.assertIn("0 0 m\n100 50 l\nB", text)  # an open path is filled (black by default) as well as stroked
+        self.assertIn("(Hi) Tj", text)
+        self.assertIn("/Type /ExtGState", text)
+        self.assertNotIn("/Subtype /Image", text)
+        self.assertEqual(page_count(path), 1)
+
+    def test_accepts_str_bytes_bytearray_and_memoryview_alike(self):
+        data = SVG.encode("utf-8")
+        expected = render(lambda d: d.add_svg(SVG, 120))
+        for value in (data, bytearray(data), memoryview(data)):
+            self.assertEqual(render(lambda d: d.add_svg(value, 120)), expected, type(value).__name__)
+        checked("svg_alike.pdf", expected)
+
+    def test_a_str_is_sent_as_utf8(self):
+        svg = '<svg viewBox="0 0 100 20"><text x="1" y="15" font-size="10">caf\u00e9 \u4e2d</text></svg>'
+        text = qdf(checked("svg_utf8.pdf", render(lambda d: d.add_svg(svg, 100))))
+        # WinAnsi: e-acute is the byte E9 (qdf is read as Latin-1, so U+00E9); a character outside it is `?`.
+        self.assertIn("(caf\u00e9 ?) Tj", text)
+
+    def test_a_bytes_subclass_is_sent_with_its_real_length(self):
+        class Lying(bytes):
+            def __len__(self):
+                return 10_000_000
+
+        with PdfDocument() as doc:
+            doc.add_svg(Lying(SVG.encode()), 50)
+            self.assertTrue(doc.render().startswith(b"%PDF-2.0"))
+
+    def test_a_rejected_svg_raises_with_the_line_and_feature_and_changes_nothing(self):
+        with PdfDocument() as doc:
+            doc.add_text("kept", Font.HELVETICA, 12)
+            before = doc.render()
+            with self.assertRaises(PdfError) as cm:
+                doc.add_svg('<svg viewBox="0 0 10 10">\n<linearGradient id="g"/></svg>', 100)
+            self.assertEqual(cm.exception.code, -4)
+            self.assertIn("line 2", str(cm.exception))
+            self.assertIn("linearGradient", str(cm.exception))
+            with self.assertRaisesRegex(PdfError, "paint server"):
+                doc.add_svg('<svg viewBox="0 0 10 10"><rect width="1" height="1" fill="url(#g)"/></svg>', 100)
+            with self.assertRaisesRegex(PdfError, "DOCTYPE"):
+                doc.add_svg('<!DOCTYPE svg [<!ENTITY x "y">]><svg viewBox="0 0 1 1"/>', 100)
+            with self.assertRaisesRegex(PdfError, "UTF-8"):
+                doc.add_svg(b'<svg viewBox="0 0 1 1"><text>\xff</text></svg>', 100)
+            with self.assertRaisesRegex(PdfError, "bytes"):
+                doc.add_svg(b" " * ((8 << 20) + 1), 100)
+            self.assertEqual(doc.render(), before)
+
+    def test_a_bad_width_raises_code_minus_3_and_bad_arguments_raise_the_python_error(self):
+        with PdfDocument() as doc:
+            for width in (0, -1, float("nan"), float("inf")):
+                with self.assertRaises(PdfError) as cm:
+                    doc.add_svg(SVG, width)
+                self.assertEqual(cm.exception.code, -3, width)
+                self.assertIn("svg width", str(cm.exception))
+            with self.assertRaises(TypeError):
+                doc.add_svg(12, 100)
+            with self.assertRaises(TypeError):
+                doc.add_svg(None, 100)
+            with self.assertRaises(TypeError):
+                doc.add_svg([SVG], 100)
+            with self.assertRaises(UnicodeEncodeError):
+                doc.add_svg("<svg viewBox='0 0 1 1'>\ud800</svg>", 100)
+
+    def test_an_svg_block_can_be_a_link_and_a_bookmark_target(self):
+        def build(d):
+            d.add_bookmark("Figure", 1).add_anchor("fig").add_svg(SVG, 100).link_last_to_uri("https://example.com/f")
+            d.add_text("see the figure").link_last_to_anchor("fig")
+
+        text = qdf(checked("svg_links.pdf", render(build)))
+        self.assertEqual(text.count("/Subtype /Link"), 2)
+        self.assertIn("/URI (https://example.com/f)", text)
+        self.assertIn("/Outlines", text)
+
+    def test_blocks_stack_and_flow_to_new_pages_like_images(self):
+        def build(d):
+            for _ in range(5):
+                d.add_svg('<svg viewBox="0 0 400 300"/>', 400)
+
+        # 300 pt high and 8 pt apart: two to a page.
+        self.assertEqual(page_count(checked("svg_flow.pdf", render(build))), 3)
+
+    def test_is_byte_identical_for_identical_input(self):
+        self.assertEqual(render(lambda d: d.add_svg(SVG, 90)), render(lambda d: d.add_svg(SVG, 90)))
+
+    def test_closed_document_raises(self):
+        doc = PdfDocument()
+        doc.close()
+        with self.assertRaises(ValueError):
+            doc.add_svg(SVG, 100)
 
 
 class PageTests(unittest.TestCase):
@@ -1002,6 +1112,224 @@ class LinkBookmarkTests(unittest.TestCase):
                 call()
 
 
+PDFA_OUT = Path(__file__).resolve().parents[1] / "pdfa-output"
+
+
+class PdfaTests(unittest.TestCase):
+    """PDF/A files go to python/pdfa-output/, which CI validates with veraPDF. They stay out of test-output/:
+    the Arlington check run over it has no model for an output intent or a CID font."""
+
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(PDFA_OUT, ignore_errors=True)
+        PDFA_OUT.mkdir(parents=True)
+
+    def pdfa_doc(self):
+        doc = PdfDocument()
+        doc.set_pdfa(PdfaLevel.A4).set_metadata(MetadataField.LANGUAGE, "en-GB")
+        doc.set_metadata(MetadataField.TITLE, "PDF/A from Python")
+        doc.set_metadata(MetadataField.CREATED, "2026-11-29T14:45:26+08:00")
+        return doc, doc.add_font(font_bytes())
+
+    def test_renders_a_pdfa_file_with_xmp_an_output_intent_and_no_built_in_fonts(self):
+        doc, font = self.pdfa_doc()
+        with doc:
+            doc.add_text("ABC DEA BCD", font, 14)
+            table = PdfTable([100, 100], 10)
+            table.set_header("AB", "CD").add_row("A", "B")
+            with table:
+                self.assertIs(doc.add_table(table, font), doc)
+            doc.add_svg('<svg viewBox="0 0 10 10"><rect width="5" height="5" fill-opacity="0.5"/></svg>', 50)
+            doc.set_page_text(PageSlot.FOOTER_CENTER, "ABC").set_page_band_style(Band.FOOTER, font, 9)
+            pdf = doc.render()
+            self.assertEqual(pdf, doc.render())
+        text = pdf.decode("latin-1")
+        self.assertIn("<pdfaid:part>4</pdfaid:part>", text)
+        self.assertIn("<pdfaid:rev>2020</pdfaid:rev>", text)
+        self.assertIn("/OutputIntents", text)
+        self.assertIn("/Lang (en-GB)", text)
+        self.assertNotIn("/BaseFont /Helvetica", text)
+        self.assertNotIn("/CreationDate", text)
+        path = PDFA_OUT / "python_pdfa.pdf"
+        path.write_bytes(pdf)
+        status, output = qpdf("--check", str(path))
+        self.assertEqual(status, 0, output)
+
+    def test_refuses_a_built_in_face_and_names_the_block(self):
+        doc, font = self.pdfa_doc()
+        with doc:
+            doc.add_text("ABC", font, 12).add_text("built-in", Font.COURIER, 12)
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+            self.assertIn("block 1 (text)", str(cm.exception))
+        doc, font = self.pdfa_doc()
+        with doc, PdfTable([100], 10) as table:
+            table.add_row("A")
+            doc.add_table(table)
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertIn("block 0 (table)", str(cm.exception))
+        # A character the font lacks is refused too: PDF/A forbids .notdef.
+        doc, font = self.pdfa_doc()
+        with doc:
+            doc.add_text("ABC z", font, 12)
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertIn("block 0 (text)", str(cm.exception))
+            self.assertIn("U+007A", str(cm.exception))
+
+    def test_other_levels_are_rejected_and_off_turns_it_back_off(self):
+        doc, font = self.pdfa_doc()
+        with doc:
+            doc.add_text("ABC", font, 12)
+            for bad in (2, -1, 3, 5):
+                with self.assertRaises(PdfError) as cm:
+                    doc.set_pdfa(bad)
+                self.assertEqual(cm.exception.code, -3)
+                self.assertIn("PDF/A level", str(cm.exception))
+            self.assertIn(b"pdfaid", doc.render())
+            doc.set_pdfa(PdfaLevel.OFF)
+            plain = doc.render()
+            self.assertNotIn(b"pdfaid", plain)
+            self.assertNotIn(b"/OutputIntents", plain)
+            for bad in ("4", 1.5, None, True, 2**31):
+                with self.assertRaises((ValueError, TypeError), msg=repr(bad)):
+                    doc.set_pdfa(bad)
+        with self.assertRaises(ValueError):
+            doc.set_pdfa(PdfaLevel.A4)
+
+    def test_table_in_a_custom_font_checks_its_font(self):
+        with PdfDocument() as one, PdfDocument() as two, PdfTable([100], 10) as table:
+            font = one.add_font(font_bytes())
+            table.set_header("AB").add_row("A")
+            with self.assertRaises(ValueError):
+                two.add_table(table, font)
+            with self.assertRaises(PdfError) as cm:
+                one.add_table(table, Font.HELVETICA)
+            self.assertEqual(cm.exception.code, -3)
+            self.assertIn("built-in", str(cm.exception))
+            one.add_table(table, font)
+            self.assertIn("/Type0", check_outside_test_output(one.render()))
+
+
+PDFUA_OUT = Path(__file__).resolve().parents[1] / "pdfua-output"
+PDFUA_SVG = '<svg viewBox="0 0 10 10"><rect width="5" height="5"/></svg>'
+
+
+class PdfUaTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        shutil.rmtree(PDFUA_OUT, ignore_errors=True)
+        PDFUA_OUT.mkdir(parents=True)
+
+    def ua_doc(self):
+        doc = PdfDocument()
+        doc.set_pdfua(PdfUaLevel.UA2).set_metadata(MetadataField.LANGUAGE, "en-GB")
+        doc.set_metadata(MetadataField.TITLE, "PDF/UA from Python")
+        return doc, doc.add_font(font_bytes())
+
+    def test_renders_a_tagged_file_that_qpdf_accepts(self):
+        doc, font = self.ua_doc()
+        with doc:
+            self.assertIs(doc.add_text("ABC", font, 20).heading_last(1), doc)
+            doc.add_text("DEA BCD", font, 12)
+            self.assertIs(doc.add_svg(PDFUA_SVG, 50).alt_last("A square"), doc)
+            self.assertIs(doc.add_svg(PDFUA_SVG, 50).artifact_last(), doc)
+            pdf = doc.render()
+        text = pdf.decode("latin-1")
+        self.assertIn("/StructTreeRoot", text)
+        self.assertIn("/Lang (en-GB)", text)
+        path = PDFUA_OUT / "python_pdfua.pdf"
+        path.write_bytes(pdf)
+        status, output = qpdf("--check", str(path))
+        self.assertEqual(status, 0, output)
+
+    def test_render_refuses_and_names_the_block(self):
+        doc, font = self.ua_doc()
+        with doc:
+            doc.add_text("ABC", font, 12).add_svg(PDFUA_SVG, 50)
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+            self.assertIn("block 1 (", str(cm.exception))
+
+    def test_roles_are_ignored_when_pdfua_is_off(self):
+        with PdfDocument() as doc:
+            doc.add_text("plain").heading_last(2)  # would skip level 1 under PDF/UA
+            doc.add_svg(PDFUA_SVG, 50)
+            doc.add_svg(PDFUA_SVG, 50).alt_last("x")
+            doc.add_svg(PDFUA_SVG, 50).artifact_last()
+            self.assertNotIn(b"/StructTreeRoot", doc.render())
+
+    def test_set_pdfua_levels(self):
+        with PdfDocument() as doc:
+            for bad in (1, 3, -1):
+                with self.assertRaises(PdfError) as cm:
+                    doc.set_pdfua(bad)
+                self.assertEqual(cm.exception.code, -3)
+            for bad in ("2", 1.5, None, True, 2**31):
+                with self.assertRaises((ValueError, TypeError), msg=repr(bad)):
+                    doc.set_pdfua(bad)
+            doc.add_text("x")
+            doc.set_pdfua(PdfUaLevel.UA2).set_pdfua(PdfUaLevel.OFF)
+            self.assertNotIn(b"/StructTreeRoot", doc.render())
+
+    def test_role_errors(self):
+        with PdfDocument() as doc:
+            for call in (
+                lambda: doc.heading_last(1),
+                lambda: doc.alt_last("x"),
+                doc.artifact_last,
+            ):
+                with self.assertRaises(PdfError) as cm:  # no block yet
+                    call()
+                self.assertEqual(cm.exception.code, -3)
+                self.assertTrue(str(cm.exception))
+            doc.add_text("t")
+            for bad in (0, 7):
+                with self.assertRaises(PdfError) as cm:
+                    doc.heading_last(bad)
+                self.assertEqual(cm.exception.code, -3)
+            with self.assertRaises(PdfError):
+                doc.alt_last("x")  # text block
+            doc.heading_last(1)
+            for call in (lambda: doc.heading_last(1), doc.artifact_last):
+                with self.assertRaises(PdfError) as cm:  # double role
+                    call()
+                self.assertEqual(cm.exception.code, -3)
+            doc.add_svg(PDFUA_SVG, 50)
+            with self.assertRaises(PdfError):
+                doc.heading_last(1)  # SVG block
+            for bad in ("", "a" * 1025, "a\x01b"):
+                with self.assertRaises(PdfError, msg=repr(bad)):
+                    doc.alt_last(bad)
+            doc.alt_last("ok")
+            with self.assertRaises(PdfError):
+                doc.alt_last("again")
+            with self.assertRaises(PdfError):
+                doc.artifact_last()
+
+    def test_argument_checks_and_closed_document(self):
+        with PdfDocument() as doc:
+            doc.add_text("x")
+            with self.assertRaises(TypeError):
+                doc.alt_last(None)
+            with self.assertRaises(ValueError):
+                doc.alt_last("a\0b")
+            for bad in ("1", None, True, 2**31):
+                with self.assertRaises((ValueError, TypeError), msg=repr(bad)):
+                    doc.heading_last(bad)
+        for call in (
+            lambda: doc.set_pdfua(PdfUaLevel.UA2),
+            lambda: doc.heading_last(1),
+            lambda: doc.alt_last("x"),
+            doc.artifact_last,
+        ):
+            with self.assertRaisesRegex(ValueError, "closed"):
+                call()
+
+
 class LibraryPathTests(unittest.TestCase):
     """The default library path is used only for the real checkout layout <repo>/python/pdfgen."""
 
@@ -1166,6 +1494,322 @@ class LifecycleTests(unittest.TestCase):
             t.join()
         with self.assertRaisesRegex(ValueError, "closed"):
             doc.render()
+
+
+class ConcurrencyStressTests(unittest.TestCase):
+    WORKERS = 8
+    ITERATIONS = 25
+
+    @staticmethod
+    def build(doc: PdfDocument, i: int, j: int) -> None:
+        tag = f"w{i}i{j}"
+        doc.set_metadata(MetadataField.TITLE, f"Title {tag}").set_metadata(MetadataField.AUTHOR, f"Author {i}")
+        doc.set_page_text(PageSlot.HEADER_LEFT, f"Header {tag}")
+        doc.set_page_text(PageSlot.FOOTER_CENTER, "Page {page} of {pages}")
+        doc.add_bookmark(f"Chapter {tag}", 1).add_anchor(f"a{tag}")
+        doc.add_text(f"Heading {tag}", Font.HELVETICA_BOLD, 14 + (i % 5))
+        doc.link_last_to_uri(f"https://example.com/{tag}")
+        doc.add_text(f"Body {tag} " * (10 + j), Font.COURIER, 9 + (j % 4))
+        with PdfTable([80, 120], 9 + (i % 3)) as table:
+            table.set_header("Col A", f"Col {tag}")
+            for r in range(1 + (j % 4)):
+                table.add_row(f"r{r} {i}", f"cell {tag} {r}")
+            doc.add_table(table)
+        doc.add_page_break()
+        doc.add_raw_image(4 + i, 4 + j, 3, gradient(4 + i, 4 + j, 3), 40 + i + j)
+        doc.add_text(f"Back {tag}", Font.COURIER_BOLD, 11).link_last_to_anchor(f"a{tag}")
+
+    def test_concurrent_generation_is_deterministic_isolated_and_valid(self):
+        keys = [(i, j) for i in range(self.WORKERS) for j in range(self.ITERATIONS)]
+        expected = {k: render(lambda d, k=k: self.build(d, *k)) for k in keys}
+        self.assertGreater(len(set(expected.values())), len(keys) - 1)  # content differs per worker and iteration
+
+        results: dict[tuple[int, int], bytes] = {}
+        problems: list[str] = []
+        barrier = threading.Barrier(self.WORKERS)
+
+        def worker(i: int) -> None:
+            try:
+                barrier.wait(30)
+                for j in range(self.ITERATIONS):
+                    # A deliberate error that echoes a worker-unique token, in both a call and a render.
+                    token = f"tok{i}x{j}x"
+                    others = [f"tok{o}x{j}x" for o in range(self.WORKERS) if o != i]
+                    with PdfDocument() as bad:
+                        with self.assertRaises(PdfError) as cm:
+                            bad.set_page_text(PageSlot.HEADER_LEFT, "{" + token + "}")
+                        self.assertEqual(cm.exception.code, -3)
+                        self.assertIn(token, str(cm.exception))
+                        for other in others:
+                            self.assertNotIn(other, str(cm.exception))
+                        bad.add_text("x").link_last_to_anchor(token)
+                        with self.assertRaises(PdfError) as cm:
+                            bad.render()
+                        self.assertEqual(cm.exception.code, -4)
+                        self.assertIn(token, str(cm.exception))
+                        for other in others:
+                            self.assertNotIn(other, str(cm.exception))
+                    # Closing documents here overlaps other workers' renders.
+                    doc = PdfDocument()
+                    try:
+                        self.build(doc, i, j)
+                        results[(i, j)] = doc.render()
+                    finally:
+                        doc.close()
+            except BaseException as e:  # reported on the main thread
+                problems.append(f"worker {i}: {e!r}")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(self.WORKERS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(problems, [])
+        self.assertEqual(len(results), len(keys))
+        for k in keys:
+            self.assertEqual(results[k], expected[k], f"worker {k[0]} iteration {k[1]} differs from sequential")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(self.WORKERS):
+                path = Path(tmp) / f"stress{i}.pdf"
+                path.write_bytes(results[(i, (i * 3) % self.ITERATIONS)])
+                status, output = qpdf("--check", str(path))
+                self.assertEqual(status, 0, output)
+
+
+class AnnotationFormTests(unittest.TestCase):
+    def test_annotated_blocks_and_a_form_render_and_pass_qpdf(self):
+        with PdfDocument() as doc:
+            doc.add_text("A marked paragraph.").link_last_to_uri("https://example.com/a")
+            for kind in (AnnotKind.HIGHLIGHT, AnnotKind.UNDERLINE, AnnotKind.STRIKEOUT, AnnotKind.NOTE):
+                self.assertIs(doc.annotate_last(kind, "comment"), doc)
+            doc.add_raw_image(2, 2, 3, gradient(2, 2, 3), 40).annotate_last(3, "an image note")
+            doc.add_text_field("full_name", "Ann", width=200, height=20, required=True, tooltip="Your name")
+            doc.add_text_field("notes", "a\nb", width=300, height=60, multiline=True, read_only=True)
+            self.assertIs(doc.add_checkbox("agree", checked=True, size=14), doc)
+            doc.add_radio("size", "small", selected=False).add_radio("size", "large", selected=True)
+            doc.add_dropdown("colour", ["red", "green", "blue"], selected=1, width=150)
+            text = qdf(checked("annotations_form.pdf", doc.render()))
+        for needle in ("/Subtype /Highlight", "/Subtype /Underline", "/Subtype /StrikeOut", "/Subtype /Text", "/AcroForm"):
+            self.assertIn(needle, text)
+        for name in ("full_name", "notes", "agree", "size", "colour"):
+            self.assertIn(f"/T ({name})", text)
+        self.assertIn("/TU (Your name)", text)
+        self.assertEqual(text.count("/Subtype /Widget"), 6)
+        self.assertIn("/V /large", text)
+
+    def test_a_document_without_them_is_unchanged_by_a_refused_call(self):
+        with PdfDocument() as doc:
+            doc.add_text("x")
+            before = doc.render()
+            with self.assertRaises(PdfError):
+                doc.annotate_last(AnnotKind.HIGHLIGHT, "")
+            with self.assertRaises(PdfError):
+                doc.add_text_field("t", width=0)
+            self.assertEqual(doc.render(), before)
+        self.assertNotIn(b"/AcroForm", before)
+
+    def test_annotation_refusals_use_the_arg_code_and_say_why(self):
+        with PdfDocument() as doc:
+            with self.assertRaisesRegex(PdfError, "bad annotation") as cm:
+                doc.annotate_last(AnnotKind.NOTE, "n")  # no block
+            self.assertEqual(cm.exception.code, -3)
+            doc.add_raw_image(2, 2, 3, gradient(2, 2, 3), 40)
+            with self.assertRaisesRegex(PdfError, "bad annotation") as cm:
+                doc.annotate_last(AnnotKind.UNDERLINE, "n")  # markup on an image
+            self.assertEqual(cm.exception.code, -3)
+            doc.annotate_last(AnnotKind.NOTE, "n")
+            with self.assertRaisesRegex(PdfError, "bad annotation"):
+                doc.annotate_last(AnnotKind.NOTE, "again")
+            doc.add_text("t")
+            for kind, contents in ((4, "x"), (-1, "x"), (AnnotKind.NOTE, ""), (AnnotKind.NOTE, "x" * 4097)):
+                with self.subTest(kind=kind, n=len(contents)), self.assertRaises(PdfError) as cm:
+                    doc.annotate_last(kind, contents)
+                self.assertEqual(cm.exception.code, -3)
+            for call in (lambda: doc.annotate_last(AnnotKind.NOTE, None), lambda: doc.annotate_last("x", "y")):
+                with self.assertRaises((TypeError, ValueError)):
+                    call()
+            with self.assertRaises(ValueError):
+                doc.annotate_last(AnnotKind.NOTE, "a\0b")
+
+    def test_field_arguments_are_checked_at_once(self):
+        with PdfDocument() as doc:
+            for bad in (0, -1, float("nan"), float("inf")):
+                for call in (
+                    lambda: doc.add_text_field("t", width=bad),
+                    lambda: doc.add_text_field("t", height=bad),
+                    lambda: doc.add_checkbox("c", size=bad),
+                    lambda: doc.add_radio("g", "a", size=bad),
+                    lambda: doc.add_dropdown("d", ["a"], width=bad),
+                ):
+                    with self.subTest(bad=bad), self.assertRaises(PdfError) as cm:
+                        call()
+                    self.assertEqual(cm.exception.code, -3)
+            for sel in (-2, -(2**31)):
+                with self.assertRaises(PdfError) as cm:
+                    doc.add_dropdown("d", ["a"], selected=sel)
+                self.assertEqual(cm.exception.code, -3)
+            for call in (
+                lambda: doc.add_text_field(None),
+                lambda: doc.add_text_field("t", 5),
+                lambda: doc.add_text_field("t", tooltip=b"x"),
+                lambda: doc.add_checkbox(None),
+                lambda: doc.add_radio("g", None),
+                lambda: doc.add_dropdown("d", "abc"),
+                lambda: doc.add_dropdown("d", [1]),
+            ):
+                with self.assertRaises(TypeError):
+                    call()
+            for call in (
+                lambda: doc.add_text_field("a\0b"),
+                lambda: doc.add_dropdown("d", ["a"], selected=2**31),
+                lambda: doc.add_dropdown("d", ["a"], selected=True),
+            ):
+                with self.assertRaises(ValueError):
+                    call()
+            self.assertNotIn(b"/AcroForm", doc.render())
+
+    def test_invalid_utf8_surrogates_and_closed_documents_raise(self):
+        with PdfDocument() as doc:
+            doc.add_text("x")
+            with self.assertRaises(UnicodeEncodeError):
+                doc.annotate_last(AnnotKind.NOTE, "\ud800")
+        with self.assertRaisesRegex(ValueError, "closed"):
+            doc.add_checkbox("c")
+
+    def test_form_rules_are_checked_by_render_with_the_block_message(self):
+        def build(f):
+            with PdfDocument() as doc:
+                f(doc)
+                with self.assertRaises(PdfError) as cm:
+                    doc.render()
+                self.assertEqual(cm.exception.code, -4)
+                return str(cm.exception)
+
+        msg = build(lambda d: d.add_text_field("a").add_checkbox("a"))
+        self.assertIn("bad field", msg)
+        self.assertIn("block 1", msg)
+        self.assertIn('"a"', msg)
+        self.assertIn("a.b", build(lambda d: d.add_text_field("a.b")))
+        self.assertIn("single-line", build(lambda d: d.add_text_field("t", "a\nb")))
+        self.assertIn("out of range", build(lambda d: d.add_dropdown("d", ["a"], selected=1)))
+        self.assertIn("options", build(lambda d: d.add_dropdown("d", [])))
+        self.assertIn("495", build(lambda d: d.add_text_field("t", width=500)))
+        self.assertIn("selected", build(lambda d: d.add_radio("g", "a", selected=True).add_radio("g", "b", selected=True)))
+        self.assertIn("twice", build(lambda d: d.add_radio("g", "a").add_radio("g", "a")))
+
+    def test_form_modes_refuse_fields(self):
+        with PdfDocument() as doc:
+            doc.add_checkbox("c", tooltip="box")
+            doc.set_pdfa(PdfaLevel.A4)
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+            self.assertIn("Helvetica", str(cm.exception))
+
+
+HTML_PAGE = '<h1>Report</h1>\n<p>Hello world</p>\n<p><a href="https://example.com/x">Read more</a></p>'
+
+
+class HtmlTests(unittest.TestCase):
+    def test_a_page_renders_and_its_text_and_link_read_back(self):
+        with PdfDocument() as doc:
+            self.assertIs(doc.add_html(HTML_PAGE), doc)
+            path = checked("html.pdf", doc.render())
+            self.assertEqual(page_count(path), 1)
+            text = qdf(path)
+            for shown in ("(Report) Tj", "(Hello world) Tj", "(Read more) Tj", "/URI (https://example.com/x)"):
+                self.assertIn(shown, text)
+            self.assertNotIn("/Outlines", text)
+            doc.add_html("<p>Second</p>")
+            both = qdf(checked("html_two.pdf", doc.render()))
+            self.assertLess(both.index("(Report) Tj"), both.index("(Second) Tj"))
+
+    def test_str_bytes_bytearray_and_memoryview_give_the_same_page(self):
+        expected = render(lambda d: d.add_html(HTML_PAGE))
+        for value in (HTML_PAGE.encode(), bytearray(HTML_PAGE.encode()), memoryview(HTML_PAGE.encode())):
+            self.assertEqual(render(lambda d: d.add_html(value)), expected, type(value).__name__)
+
+    def test_bookmarks_add_an_outline_for_the_headings(self):
+        text = qdf(checked("html_bookmarks.pdf", render(lambda d: d.add_html(HTML_PAGE, bookmarks=True))))
+        self.assertIn("/Outlines", text)
+        self.assertIn("/Title (Report)", text)
+        plain = render(lambda d: d.add_html(HTML_PAGE))
+        self.assertEqual(render(lambda d: d.add_html(HTML_PAGE, bookmarks=False)), plain)
+        self.assertEqual(render(lambda d: d.add_html(HTML_PAGE, True)), render(lambda d: d.add_html(HTML_PAGE, bookmarks=True)))
+
+    def test_an_error_names_the_line_and_the_feature_and_changes_nothing(self):
+        cases = [
+            ('<html lang="fr"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style="color: red">x</p></body></html>', "line 3", "color"),
+            ("<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>", "line 3", "script"),
+            ("<h1>T</h1>\n<p>x <b>y</b> z</p>", "line 2", "split"),
+            ("<p>ok</p>\n<p>unclosed", "line 2", "p"),
+        ]
+        with PdfDocument() as doc:
+            doc.add_text("Existing").add_html("<p>kept</p>")
+            before = doc.render()
+            for page, line, what in cases:
+                with self.subTest(page=page):
+                    with self.assertRaises(PdfError) as cm:
+                        doc.add_html(page, bookmarks=True)
+                    self.assertEqual(cm.exception.code, -4)
+                    for part in ("bad html", line, what):
+                        self.assertIn(part, str(cm.exception))
+                    self.assertEqual(doc.render(), before)
+            with self.assertRaisesRegex(PdfError, "limit") as cm:
+                doc.add_html(b" " * (16 * 1024 * 1024 + 1))
+            self.assertEqual(cm.exception.code, -4)
+            with self.assertRaises(PdfError) as cm:
+                doc.add_html(b"<p>\xff</p>")
+            self.assertEqual(cm.exception.code, -2)
+            self.assertEqual(doc.render(), before)
+
+    def test_bad_arguments_raise_the_python_error(self):
+        with PdfDocument() as doc:
+            for bad in (12, None, ["<p>x</p>"]):
+                with self.assertRaises(TypeError):
+                    doc.add_html(bad)
+            with self.assertRaises(UnicodeEncodeError):
+                doc.add_html("<p>\ud800</p>")
+        with self.assertRaisesRegex(ValueError, "closed"):
+            doc.add_html(HTML_PAGE)
+
+    def test_name_font_makes_font_family_find_an_added_font_and_refuses_a_duplicate(self):
+        with PdfDocument() as doc:
+            regular = doc.add_font(font_bytes())
+            bold = doc.add_font(font_bytes())
+            self.assertIs(doc.name_font("Test", regular), doc)
+            for name in ("test", "a,b", ""):
+                with self.assertRaises(PdfError, msg=name) as cm:
+                    doc.name_font(name, bold)
+                self.assertEqual(cm.exception.code, -3)
+                self.assertIn("bad font", str(cm.exception))
+            doc.name_font("Test Bold", bold)
+            doc.add_html('<p style="font-family: Test">ABC</p>\n<p style="font-family: Test Bold">ABC</p>')
+            pdf = doc.render()
+            self.assertIn("/Type0", check_outside_test_output(pdf))
+            with self.assertRaises(PdfError) as cm:
+                doc.add_html('<p>ok</p>\n<p style="font-family: Nowhere">x</p>')
+            self.assertEqual(cm.exception.code, -4)
+            self.assertIn("line 2", str(cm.exception))
+            self.assertIn("Nowhere", str(cm.exception))
+            self.assertEqual(doc.render(), pdf)
+
+    def test_name_font_checks_its_arguments(self):
+        with PdfDocument() as one, PdfDocument() as two:
+            font = one.add_font(font_bytes())
+            with self.assertRaisesRegex(ValueError, "different document"):
+                two.name_font("Test", font)
+            with self.assertRaises(TypeError):
+                one.name_font("Test", int(Font.HELVETICA))
+            with self.assertRaises(TypeError):
+                one.name_font(12, font)
+            with self.assertRaises(ValueError):
+                one.name_font("Te\0st", font)
+        with self.assertRaisesRegex(ValueError, "closed"):
+            one.name_font("Test", font)
+
+
 
 
 if __name__ == "__main__":

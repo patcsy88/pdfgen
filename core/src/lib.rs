@@ -1,5 +1,6 @@
-//! Minimal PDF report generation: wrapped text, fonts, tables, images (raw RGB/gray and JPEG) and explicit
-//! page breaks.
+//! Minimal PDF report generation: wrapped text, fonts, tables, images (raw RGB/gray and JPEG), SVG vector graphics,
+//! annotations (highlights, underlines, strike-outs and notes), interactive form fields, explicit page breaks, and an
+//! HTML/CSS front end (`Document::add_html`) that builds all of these blocks from a documented subset of HTML.
 //!
 //! Text uses the PDF base-14 faces Helvetica, Helvetica-Bold, Courier and Courier-Bold with WinAnsi encoding
 //! (ASCII and Latin-1; other characters render as `?`), or a TrueType font added with `Document::add_font`.
@@ -9,12 +10,23 @@
 //! There is no text shaping: no kerning, ligatures, bidirectional text or complex-script support.
 
 mod fontdata;
+mod forms;
+mod html;
+mod icc;
+mod svg;
+mod tagged;
 mod truetype;
 
 /// Largest font file `Document::add_font` accepts.
 pub use truetype::MAX_FONT_BYTES;
+pub use svg::{Svg, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS, MAX_SVG_SEGMENTS};
+pub use forms::{
+    AnnotKind, Field, FieldKind, MAX_ANNOTS_PER_BLOCK, MAX_ANNOT_CONTENTS_BYTES, MAX_DROPDOWN_OPTIONS, MAX_FIELD_EXPORT_BYTES, MAX_FIELD_NAME_BYTES,
+    MAX_FIELD_VALUE_BYTES, MAX_OPTION_BYTES, MAX_RADIO_BUTTONS, MAX_TOOLTIP_BYTES,
+};
 
 use fontdata::Metrics;
+use tagged::{Rec, Sk, NONE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +57,8 @@ const MAX_PAGES: usize = 10_000;
 const MAX_CONTENT_BYTES: usize = 256 << 20;
 /// Ceiling and default of [`Limits::max_fonts`]: most fonts one document holds.
 const MAX_FONTS: usize = 64;
+/// Most distinct (fill, stroke) opacity pairs the SVGs of one document use; each is one `ExtGState` object.
+const MAX_EXTGSTATES: usize = 256;
 /// Resource number of the first added font on a page (`/F5`); `/F1` to `/F4` are the built-in faces.
 const CUSTOM_FONT_FIRST: usize = 5;
 // The xref writes every offset in the 10 digits the format fixes, so a file may not reach 10^10 bytes. The
@@ -135,7 +149,7 @@ pub enum Error {
     BadDimension(String),
     /// The document would exceed `MAX_PAGES` (10 000) pages, or `MAX_CONTENT_BYTES` (256 MiB) bytes of
     /// uncompressed page content, image data and font data (the files of the added fonts text uses, and
-    /// the subsets written from them).
+    /// the subsets written from them), or the SVGs use more than 256 distinct pairs of fill and stroke opacity.
     TooLarge(String),
     /// An added font is not a usable TrueType font (wrong format, a required or duplicate table, an
     /// out-of-range offset, an `OS/2` licence that forbids embedding or subsetting), or exceeds a font limit.
@@ -157,13 +171,55 @@ pub enum Error {
     BadHeaderFooter(String),
     /// A [`Link`] is not valid: a `link_last` target that is not a printable-ASCII `http`, `https` or `mailto`
     /// URI of 1 to `MAX_URI_BYTES` (2048) bytes or an anchor name of 1 to `MAX_ANCHOR_NAME_BYTES` (64) bytes of
-    /// `A-Z a-z 0-9 . _ -`; no block, or no text or image block, to link; a block that is already a link. `render`
+    /// `A-Z a-z 0-9 . _ -`; no block, or no text, image or svg block, to link; a block that is already a link. `render`
     /// returns it too for a bad or repeated anchor name and for a link to an anchor that is never added.
     BadLink(String),
     /// A bookmark is not valid, found by `render`: an empty title, a title over `MAX_BOOKMARK_TITLE_BYTES` (1024)
     /// bytes or with a control character other than TAB, LF and CR, a level outside 1 to 8, or a level more than
     /// one deeper than the bookmark before it (the first is 1).
     BadBookmark(String),
+    /// An [`Svg`] is not valid: malformed XML, an element, attribute or value outside the supported subset, a
+    /// number to write beyond 32767 in magnitude, or a limit ([`MAX_SVG_BYTES`], [`MAX_SVG_DEPTH`],
+    /// [`MAX_SVG_ELEMENTS`], [`MAX_SVG_SEGMENTS`]). The message names the feature and the line. `render` returns it
+    /// too when the box the viewBox is mapped into needs a coordinate beyond 32767.
+    BadSvg(String),
+    /// A document in PDF/A mode ([`Document::set_pdfa`]) holds something that cannot be a PDF/A-4 file: a text
+    /// block or table in a built-in face, a header or footer band in a built-in face, an SVG with text, or a
+    /// character that the added font used for it has no glyph for (PDF/A forbids the `.notdef` glyph, which a
+    /// missing character would be written as). The message names the block (its zero-based position among the
+    /// blocks added, and its kind) or the band, and the character.
+    BadPdfa(String),
+    /// A document in PDF/UA mode ([`Document::set_pdfua`]) holds something that cannot be a PDF/UA-2 file, or a
+    /// role is not valid. `render` returns it for text or a table in a built-in face, a header or footer band in a
+    /// built-in face, an SVG with text, a missing title or language, an image or SVG with neither alternative
+    /// text nor a decorative mark, a heading level that skips (the first is H1) or a heading with no text, a link
+    /// on a block with no text or alternative text (or a decorative one), and a character that the added font used
+    /// for it has no glyph for. `heading_last`, `alt_last` and `artifact_last` return it for a level outside 1 to
+    /// 6, alternative text that is empty, blank, over [`MAX_ALT_BYTES`] bytes or has a control character, no
+    /// block, a block of the wrong kind, or a block that already has a role. The message names the block (its
+    /// zero-based position among the blocks added, and its kind) or the band.
+    BadPdfUa(String),
+    /// An annotation passed to `Document::annotate_last` is not valid: no block, a block of the wrong kind (text
+    /// markup needs a text block with some text; a note needs text, an image or an svg), a block that already has
+    /// that kind of annotation or [`MAX_ANNOTS_PER_BLOCK`] annotations, or contents that are blank, not 1 to
+    /// [`MAX_ANNOT_CONTENTS_BYTES`] bytes, or hold a control character other than TAB, LF and CR.
+    BadAnnotation(String),
+    /// A [`Field`] is not valid, found by `render` before layout: a name that is not 1 to [`MAX_FIELD_NAME_BYTES`]
+    /// bytes of printable ASCII without `.`, a name used twice (radio buttons share their group, which is the
+    /// name), a text value over [`MAX_FIELD_VALUE_BYTES`] or with a control character or a line break in a
+    /// single-line field, a bad export value, a group with two selected buttons, over [`MAX_RADIO_BUTTONS`]
+    /// buttons or buttons that disagree on `required` or `read_only`, a drop-down with no option, over
+    /// [`MAX_DROPDOWN_OPTIONS`], an option outside 1 to [`MAX_OPTION_BYTES`] bytes or repeated, or `selected` out of
+    /// range, a tooltip outside 1 to [`MAX_TOOLTIP_BYTES`] bytes, or a size outside its range (text field and
+    /// drop-down 8 to 495 by 8 to 700 pt; check box and radio button a square of 8 to 100 pt). The message names the
+    /// block and the field.
+    BadField(String),
+    /// An HTML page passed to `Document::add_html` is outside the supported subset or malformed: an element, attribute,
+    /// CSS property or value, entity or image source that is not accepted, an inline format that covers only part of a
+    /// paragraph, a nesting or size limit, or an SVG, JPEG, link, alternative text or metadata value in the page that
+    /// is not valid. The message starts with the line of the page (`line 12: ...`) and names the feature. The
+    /// document is unchanged.
+    BadHtml(String),
 }
 
 impl fmt::Display for Error {
@@ -181,6 +237,12 @@ impl fmt::Display for Error {
             Error::BadHeaderFooter(m) => write!(f, "bad header/footer: {m}"),
             Error::BadLink(m) => write!(f, "bad link: {m}"),
             Error::BadBookmark(m) => write!(f, "bad bookmark: {m}"),
+            Error::BadSvg(m) => write!(f, "bad svg: {m}"),
+            Error::BadPdfa(m) => write!(f, "bad pdfa: {m}"),
+            Error::BadPdfUa(m) => write!(f, "bad pdfua: {m}"),
+            Error::BadAnnotation(m) => write!(f, "bad annotation: {m}"),
+            Error::BadField(m) => write!(f, "bad field: {m}"),
+            Error::BadHtml(m) => write!(f, "bad html: {m}"),
         }
     }
 }
@@ -318,7 +380,8 @@ impl Timestamp {
 /// (`[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*`, at most 35 characters), not checked against the registry.
 ///
 /// `render` writes the fields to an XMP metadata stream; `created` and `modified` also go to the `/Info`
-/// dictionary, and `language` to the catalog's `/Lang`.
+/// dictionary, and `language` to the catalog's `/Lang`. In PDF/A mode ([`Document::set_pdfa`]) the XMP stream
+/// is written even with no metadata, and there is no `/Info` dictionary: the dates are in the XMP only.
 ///
 /// `Metadata` is `non_exhaustive`: build one from `Metadata::default()` and assign the fields.
 ///
@@ -442,14 +505,29 @@ fn pdf_text_string(s: &str) -> String {
 }
 
 impl Metadata {
-    /// The XMP packet for `self`, which must not be empty.
-    fn xmp(&self) -> String {
+    /// The XMP packet for `self`. `pdfa` adds the PDF/A-4 identification (`pdfaid:part` 4, `pdfaid:rev` 2020) and
+    /// `pdfua` the PDF/UA-2 identification (`pdfuaid:part` 2, `pdfuaid:rev` 2024), both in the one description;
+    /// without either `self` must not be empty.
+    fn xmp(&self, pdfa: bool, pdfua: bool) -> String {
         let mut x = String::from(concat!(
             "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n",
             "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n",
             "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n",
-            "<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\n",
+            "<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"",
         ));
+        if pdfa {
+            x.push_str(" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"");
+        }
+        if pdfua {
+            x.push_str(" xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\"");
+        }
+        x.push_str(">\n");
+        if pdfa {
+            x.push_str("<pdfaid:part>4</pdfaid:part>\n<pdfaid:rev>2020</pdfaid:rev>\n");
+        }
+        if pdfua {
+            x.push_str("<pdfuaid:part>2</pdfuaid:part>\n<pdfuaid:rev>2024</pdfuaid:rev>\n");
+        }
         let mut prop = |name: &str, wrap: Option<(&str, &str)>, v: &str| {
             x.push_str(&format!("<{name}>"));
             if let Some((container, li)) = wrap {
@@ -710,14 +788,21 @@ pub enum Block {
     /// Text in a font added with [`Document::add_font`].
     FontText { text: String, font: FontId, size: f32 },
     Table(Table),
+    /// A table set in the added font `font`, for the header and the body. See [`Document::add_table_with_font`].
+    FontTable { table: Table, font: FontId },
     /// `width` in points; height follows the aspect ratio.
     Image { image: Image, width: f32 },
+    /// An SVG drawn as vector graphics. `width` in points; the height follows the aspect ratio, as for an image.
+    Svg { svg: Svg, width: f32 },
     PageBreak,
-    /// Names the place of the next content (the top of its first line, row or image) for [`Link::Anchor`].
+    /// Names the place of the next content (the top of its first line, row, image or svg) for [`Link::Anchor`].
     /// Add it before the block it names. See [`Document::add_anchor`].
     Anchor { name: String },
     /// A bookmark for the place of the next content, nested by `level` (1 to 8). See [`Document::add_bookmark`].
     Bookmark { title: String, level: u8 },
+    /// A form field, placed like an image (at the left margin, on a new page if it does not fit, 8 pt below it).
+    /// See [`Document::add_field`].
+    Field(Field),
 }
 
 /// Most bytes of a [`Link::Uri`].
@@ -1019,6 +1104,104 @@ impl fmt::Debug for CustomFont {
 /// Source of `CustomFont::uid`.
 static NEXT_FONT_UID: AtomicU64 = AtomicU64::new(1);
 
+/// A PDF/A conformance level, for [`Document::set_pdfa`].
+///
+/// `PdfaLevel` is `non_exhaustive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PdfaLevel {
+    /// PDF/A-4 (ISO 19005-4:2020), base level: the part defined on PDF 2.0.
+    A4,
+}
+
+/// A PDF/UA conformance level, for [`Document::set_pdfua`].
+///
+/// `PdfuaLevel` is `non_exhaustive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PdfuaLevel {
+    /// PDF/UA-2 (ISO 14289-2:2024): the part defined on PDF 2.0.
+    Ua2,
+}
+
+/// Most bytes of the alternative text of [`Document::alt_last`].
+pub const MAX_ALT_BYTES: usize = 1024;
+
+/// What a block is in the structure tree, set with [`Document::heading_last`], [`Document::alt_last`] or
+/// [`Document::artifact_last`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Role {
+    Heading(u8),
+    Alt(String),
+    Artifact,
+}
+
+impl Role {
+    fn describe(&self) -> String {
+        match self {
+            Role::Heading(l) => format!("heading {l}"),
+            Role::Alt(_) => "alternative text".to_string(),
+            Role::Artifact => "decorative".to_string(),
+        }
+    }
+}
+
+fn check_alt(t: &str) -> Result<(), Error> {
+    let bad = |m: String| Err(Error::BadPdfUa(format!("alt_last: alternative text {m}")));
+    if t.is_empty() || t.len() > MAX_ALT_BYTES {
+        return bad(format!("is {} bytes, not 1 to {MAX_ALT_BYTES}", t.len()));
+    }
+    if t.trim().is_empty() {
+        return bad("is blank".into());
+    }
+    if let Some(c) = t.chars().find(|&c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
+        return bad(format!("holds the character U+{:04X}", c as u32));
+    }
+    Ok(())
+}
+
+/// The marked-content tag of each heading level.
+const HEADING_TAGS: [&str; 6] = ["H1", "H2", "H3", "H4", "H5", "H6"];
+
+/// The `/Contents` string of the annotation of a linked block in PDF/UA mode: the first 256 bytes of its text with
+/// whitespace collapsed (cut on a character boundary), or its alternative text, as a PDF text string.
+fn ua_link_contents(b: &Block, role: Option<&Role>) -> String {
+    let s = match (b, role) {
+        (Block::Text { text, .. } | Block::FontText { text, .. }, _) => {
+            let mut s = String::new();
+            for w in text.split_whitespace() {
+                if !s.is_empty() {
+                    s.push(' ');
+                }
+                s.push_str(w);
+                if s.len() >= 256 {
+                    break;
+                }
+            }
+            let mut n = s.len().min(256);
+            while !s.is_char_boundary(n) {
+                n -= 1;
+            }
+            s.truncate(n);
+            s
+        }
+        (_, Some(Role::Alt(a))) => a.clone(),
+        _ => String::new(),
+    };
+    pdf_text_string(&s)
+}
+
+/// Options of [`Document::add_html`].
+///
+/// `HtmlOptions` is `non_exhaustive`: build one from `HtmlOptions::default()` and assign the fields to change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HtmlOptions {
+    /// Add a bookmark for each heading (`h1` to `h6`), at the level of the heading. A level that skips (an `h3`
+    /// straight after an `h1`) is raised to the level of the bookmark before it plus one. Default `false`.
+    pub bookmarks: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Document {
     blocks: Vec<Block>,
@@ -1028,6 +1211,14 @@ pub struct Document {
     header_footer: HeaderFooter,
     /// `(block index, link)`, ascending by index.
     links: Vec<(usize, Link)>,
+    pdfa: Option<PdfaLevel>,
+    /// `(block index, role)`, ascending by index, at most one per block.
+    roles: Vec<(usize, Role)>,
+    pdfua: Option<PdfuaLevel>,
+    /// `(block index, kind, contents)`, ascending by index, at most one of each kind per block.
+    annots: Vec<(usize, AnnotKind, String)>,
+    /// `(normalised name, font)` of [`Document::name_font`], for the CSS `font-family` of [`Document::add_html`].
+    font_names: Vec<(String, FontId)>,
 }
 
 impl Document {
@@ -1162,15 +1353,132 @@ impl Document {
         self.add(Block::Table(table))
     }
 
+    /// Adds a table set in the added font `font`, for the header and the body. Widths come from the font's
+    /// advances and cells wrap as text does. An added font is one face, so the header is not bold: the grey
+    /// shading of its cells marks it, as for [`Document::add_table`]. A [`FontId`] from another document fails
+    /// `render` with [`Error::BadFont`].
+    pub fn add_table_with_font(&mut self, table: Table, font: FontId) -> &mut Self {
+        self.add(Block::FontTable { table, font })
+    }
+
+    /// The PDF/A level `render` conforms to; `None` (the default) writes an ordinary PDF 2.0 file.
+    pub fn pdfa(&self) -> Option<PdfaLevel> {
+        self.pdfa
+    }
+
+    /// Makes `render` write a PDF/A-4 file (`Some`), or an ordinary PDF 2.0 file (`None`, the default). A
+    /// PDF/A document needs an added font for all text, since the built-in faces are not embedded: `render`
+    /// fails with [`Error::BadPdfa`] for a text block, table, header or footer in a built-in face, an SVG
+    /// with text, or a character the added font has no glyph for (including each digit of a `{page}` the font
+    /// cannot draw), rather than write a file that claims PDF/A and is not. `render` then also writes an XMP
+    /// stream with the PDF/A identification (even with no [`Metadata`]), no `/Info` dictionary (the dates are
+    /// in the XMP), an sRGB output intent, and the Print flag on link annotations; the four built-in fonts
+    /// are not written at all. A clone keeps the level. Set [`Metadata::language`] as well: PDF/A-4
+    /// recommends the catalog `/Lang`. Annotations added with [`Document::annotate_last`] are allowed (they carry
+    /// the Print flag and an appearance stream); a form field is refused, because the appearance of a field is
+    /// drawn in the built-in face Helvetica, which cannot be embedded.
+    pub fn set_pdfa(&mut self, level: Option<PdfaLevel>) {
+        self.pdfa = level;
+    }
+
+    /// The PDF/UA level `render` conforms to; `None` (the default) writes an untagged file.
+    pub fn pdfua(&self) -> Option<PdfuaLevel> {
+        self.pdfua
+    }
+
+    /// Makes `render` write a tagged PDF 2.0 file that conforms to PDF/UA-2 (`Some`), or an untagged file (`None`,
+    /// the default). Text, table cells, images and SVGs are marked content in a structure tree in block order
+    /// (`Document`, `H1` to `H6`, `P`, `Table` with `TR`, `TH` and `TD`, `Figure`, `Link`); headers, footers, the
+    /// shading and borders of tables and a repeated table header row are artifacts. The catalog gets `MarkInfo`,
+    /// `ViewerPreferences` with `DisplayDocTitle`, and the XMP stream the PDF/UA identification (also in PDF/A
+    /// mode, in the same packet). Link annotations get `/Contents`, `/StructParent` and the Print flag. Roles
+    /// are set with [`Document::heading_last`], [`Document::alt_last`] and [`Document::artifact_last`], which
+    /// are accepted and ignored while this is off.
+    ///
+    /// `render` fails with [`Error::BadPdfUa`], naming the block, for text, a table, an SVG with text, a header or
+    /// footer in a built-in face (fonts must be embedded: use an added font), a missing [`Metadata::title`] or
+    /// [`Metadata::language`], an image or SVG with neither alternative text nor [`Document::artifact_last`], a
+    /// heading level that skips (the first is H1), a heading with no text, a link on a block with no text or
+    /// alternative text (a decorative block cannot be a link), and a character the added font has no glyph for.
+    /// The checks are for presence, not quality. A clone keeps the level and the roles.
+    ///
+    /// Annotations and form fields are tagged: a note or text-markup annotation is an `Annot` element and a field
+    /// a `Form` element, each holding an object reference to its annotation or widget (`/StructParent` and the
+    /// parent tree), placed in reading order after the block it belongs to. A field needs a tooltip (its `/TU`,
+    /// repeated as `/Contents`), and only check boxes and radio buttons are accepted: the text of a text field
+    /// or a drop-down is drawn and typed in the built-in face Helvetica, which PDF/UA requires to be embedded, so
+    /// they fail `render` with [`Error::BadPdfUa`].
+    pub fn set_pdfua(&mut self, level: Option<PdfuaLevel>) {
+        self.pdfua = level;
+    }
+
+    /// The index of the last block if it satisfies `ok`, for a role. Fails with [`Error::BadPdfUa`] if there is
+    /// no block, `ok` is false (`wanted` says what the call takes) or the block already has a role.
+    fn role_target(&self, call: &str, wanted: &str, ok: fn(&Block) -> bool) -> Result<usize, Error> {
+        let Some(i) = self.blocks.len().checked_sub(1) else {
+            return Err(Error::BadPdfUa(format!("{call}: there is no block")));
+        };
+        if !ok(&self.blocks[i]) {
+            return Err(Error::BadPdfUa(format!("{call}: the last block (block {i}) is not {wanted}")));
+        }
+        if let Some((_, r)) = self.roles.last().filter(|(b, _)| *b == i) {
+            return Err(Error::BadPdfUa(format!("{call}: block {i} already has a role ({})", r.describe())));
+        }
+        Ok(i)
+    }
+
+    /// Makes the most recently added text block a heading of `level` 1 to 6 (the default is a paragraph). Fails
+    /// with [`Error::BadPdfUa`], leaving the document unchanged, if the level is outside 1 to 6, there is no block,
+    /// the last block is not text, or it already has a role. Whether the levels in order are valid (no skipped
+    /// level, the first is 1) is checked by `render` in PDF/UA mode. Accepted and ignored while PDF/UA is off.
+    pub fn heading_last(&mut self, level: u8) -> Result<(), Error> {
+        if !(1..=6).contains(&level) {
+            return Err(Error::BadPdfUa(format!("heading_last: level {level} is not 1 to 6")));
+        }
+        let i = self.role_target("heading_last", "a text block", |b| matches!(b, Block::Text { .. } | Block::FontText { .. }))?;
+        self.roles.push((i, Role::Heading(level)));
+        Ok(())
+    }
+
+    /// Gives the most recently added image or SVG block alternative text: 1 to [`MAX_ALT_BYTES`] bytes, not
+    /// blank, with no control character but TAB, LF and CR. Fails with [`Error::BadPdfUa`], leaving the document
+    /// unchanged, if the text is invalid, there is no block, the last block is not an image or an SVG, or it
+    /// already has a role. Accepted and ignored while PDF/UA is off.
+    pub fn alt_last(&mut self, text: &str) -> Result<(), Error> {
+        check_alt(text)?;
+        let i = self.role_target("alt_last", "an image or svg block", |b| matches!(b, Block::Image { .. } | Block::Svg { .. }))?;
+        self.roles.push((i, Role::Alt(text.to_string())));
+        Ok(())
+    }
+
+    /// Marks the most recently added image, SVG or text block as decorative: an artifact, skipped by assistive
+    /// technology (a decorative block cannot be a link). Fails with [`Error::BadPdfUa`], leaving the document
+    /// unchanged, if there is no block, the last block is not an image, an SVG or text, or it already has a role.
+    /// Accepted and ignored while PDF/UA is off.
+    pub fn artifact_last(&mut self) -> Result<(), Error> {
+        let i = self.role_target("artifact_last", "an image, svg or text block", |b| {
+            matches!(b, Block::Text { .. } | Block::FontText { .. } | Block::Image { .. } | Block::Svg { .. })
+        })?;
+        self.roles.push((i, Role::Artifact));
+        Ok(())
+    }
+
     pub fn add_image(&mut self, image: Image, width: f32) -> &mut Self {
         self.add(Block::Image { image, width })
+    }
+
+    /// Adds a parsed [`Svg`] as vector graphics, `width` points wide (scaled down to the text area when wider)
+    /// and as tall as its aspect ratio makes it. It is placed like an image: at the left margin, on a new page
+    /// when it does not fit, with 8 pt below it. A document without an SVG renders as before.
+    pub fn add_svg(&mut self, svg: Svg, width: f32) -> &mut Self {
+        self.add(Block::Svg { svg, width })
     }
 
     pub fn add_page_break(&mut self) -> &mut Self {
         self.add(Block::PageBreak)
     }
 
-    /// Names the place of the next content (the top of the next text line, table or image) as an anchor for
+    /// Names the place of the next content (the top of the next text line, table, image or svg) as an anchor for
     /// [`Link::Anchor`]. Add it before the block it names. The name is checked by `render`.
     pub fn add_anchor(&mut self, name: &str) -> &mut Self {
         self.add(Block::Anchor { name: name.to_string() })
@@ -1183,22 +1491,93 @@ impl Document {
         self.add(Block::Bookmark { title: title.to_string(), level })
     }
 
-    /// Makes the most recently added block a link to `link`: the whole text block or image is clickable. Fails
+    /// Makes the most recently added block a link to `link`: the whole text block, image or svg is clickable. Fails
     /// with [`Error::BadLink`], leaving the document unchanged, if `link` is not valid, there is no block, the
-    /// last block is not text or an image, or it is already a link. A link to an anchor is resolved by `render`.
+    /// last block is not text, an image or an svg, or it is already a link. A link to an anchor is resolved by `render`.
     pub fn link_last(&mut self, link: Link) -> Result<(), Error> {
         link.check()?;
         let Some(i) = self.blocks.len().checked_sub(1) else {
             return Err(Error::BadLink("there is no block to link".into()));
         };
-        if !matches!(self.blocks[i], Block::Text { .. } | Block::FontText { .. } | Block::Image { .. }) {
-            return Err(Error::BadLink("the last block is not text or an image".into()));
+        if !matches!(self.blocks[i], Block::Text { .. } | Block::FontText { .. } | Block::Image { .. } | Block::Svg { .. }) {
+            return Err(Error::BadLink("the last block is not text, an image or an svg".into()));
         }
         if self.links.last().is_some_and(|(b, _)| *b == i) {
             return Err(Error::BadLink("the last block is already a link".into()));
         }
         self.links.push((i, link));
         Ok(())
+    }
+
+    /// Adds an annotation to the most recently added block. `contents` is its text (1 to
+    /// [`MAX_ANNOT_CONTENTS_BYTES`] bytes, not blank, no control character but TAB, LF and CR).
+    ///
+    /// [`AnnotKind::Highlight`], [`AnnotKind::Underline`] and [`AnnotKind::StrikeOut`] mark the lines of a text
+    /// block that has some text (one annotation per page it spans, with a quad per line) and may be combined with a
+    /// link. [`AnnotKind::Note`] puts a 20 x 20 pt note icon in the left margin, level with the top of a text,
+    /// image or svg block. A block takes at most one annotation of each kind. Every annotation has an appearance
+    /// stream and the Print flag; none carries a date.
+    ///
+    /// Fails with [`Error::BadAnnotation`], leaving the document unchanged, if `contents` is not valid, there is
+    /// no block, the last block is of the wrong kind or already has an annotation of this kind (or
+    /// [`MAX_ANNOTS_PER_BLOCK`] annotations).
+    pub fn annotate_last(&mut self, kind: AnnotKind, contents: &str) -> Result<(), Error> {
+        forms::check_contents(contents)?;
+        let bad = |m: String| Err(Error::BadAnnotation(m));
+        let Some(i) = self.blocks.len().checked_sub(1) else {
+            return bad("there is no block to annotate".into());
+        };
+        match (&self.blocks[i], kind.is_markup()) {
+            (Block::Text { text, .. } | Block::FontText { text, .. }, true) if text.trim().is_empty() => {
+                return bad(format!("block {i} has no text to mark"));
+            }
+            (Block::Text { .. } | Block::FontText { .. }, true) => {}
+            (_, true) => return bad(format!("block {i} is not a text block, which text markup needs")),
+            (Block::Text { .. } | Block::FontText { .. } | Block::Image { .. } | Block::Svg { .. }, false) => {}
+            (_, false) => return bad(format!("block {i} is not text, an image or an svg, which a note needs")),
+        }
+        let held = self.annots.iter().rev().take_while(|a| a.0 == i).collect::<Vec<_>>();
+        if held.iter().any(|a| a.1 == kind) {
+            return bad(format!("block {i} already has a {kind:?} annotation"));
+        }
+        if held.len() >= MAX_ANNOTS_PER_BLOCK {
+            return bad(format!("block {i} already has {MAX_ANNOTS_PER_BLOCK} annotations"));
+        }
+        self.annots.push((i, kind, contents.to_string()));
+        Ok(())
+    }
+
+    /// Adds a form field as a block: a text field, check box, radio button, or drop-down list, `width` by `height`
+    /// points, at the left margin (on a new page if it does not fit), with 8 pt below it. Radio buttons with the
+    /// same group name form one group. Every field has an appearance stream, so it looks right in any viewer, and
+    /// `render` writes the `AcroForm` dictionary. The rules (see [`Field`] and [`Error::BadField`]) are checked by
+    /// `render`. No action or script is ever written. A field cannot be linked, anchored or annotated.
+    pub fn add_field(&mut self, field: Field) -> &mut Self {
+        self.add(Block::Field(field))
+    }
+
+    /// Gives an added font a name that the CSS `font-family` of [`Document::add_html`] can use: 1 to 64 bytes
+    /// with no control character, comma, quote or backslash. Names compare without regard to ASCII case or to runs
+    /// of white space. A regular and a bold face of one family are two names, `Name` and `Name Bold`. A name that is
+    /// also a built-in one (`Helvetica`, `Arial`, `sans-serif`, `Courier`, `monospace`) takes precedence over it.
+    ///
+    /// Fails with [`Error::BadFont`], leaving the document unchanged, if the name is not valid or is already
+    /// taken, `font` is not a font of this document, or the document already holds 256 names.
+    pub fn name_font(&mut self, name: &str, font: FontId) -> Result<(), Error> {
+        html::name_font(self, name, font)
+    }
+
+    /// Parses `html`, a page or a fragment, and appends its blocks to the document, in order. The accepted subset
+    /// of HTML and CSS and what each element becomes is in `docs/design/html-css.md`: headings, paragraphs, line
+    /// breaks, lists, rules, tables, `data:` JPEG and SVG images, inline `svg`, links, anchors, form controls and
+    /// page breaks. Everything else is rejected by name and line, and nothing is read from files or the network.
+    /// `title` and `html lang` set the metadata title and language if the document has none.
+    ///
+    /// All-or-nothing: the page is parsed and converted completely before the document is touched, so on error the
+    /// document (blocks, links, roles and metadata) is unchanged. Fails with [`Error::BadHtml`]. The blocks are
+    /// then checked like hand-added ones by `render` (a duplicate anchor, a field name, a PDF/UA rule).
+    pub fn add_html(&mut self, html: &str, options: &HtmlOptions) -> Result<(), Error> {
+        html::add_html(self, html, options)
     }
 
     /// Checks anchors, links to anchors and bookmarks before layout.
@@ -1239,6 +1618,120 @@ impl Document {
         Ok(())
     }
 
+    /// PDF/A mode: refuses what cannot be embedded, naming it. Checked before layout, so a refused document
+    /// costs none. Everything else PDF/A-4 requires is written by `render` for every document it writes.
+    fn check_pdfa(&self) -> Result<(), Error> {
+        let bad = |m: String| Err(Error::BadPdfa(m));
+        for (i, b) in self.blocks.iter().enumerate() {
+            match b {
+                Block::Text { .. } => {
+                    return bad(format!("block {i} (text) is set in a built-in face, which PDF/A requires to be embedded and pdfgen does not embed; add a TrueType font with add_font and set the text in it"))
+                }
+                Block::Table(_) => {
+                    return bad(format!("block {i} (table) is set in a built-in face, which PDF/A requires to be embedded and pdfgen does not embed; add a TrueType font with add_font and use add_table_with_font"))
+                }
+                Block::Svg { svg, .. } if svg.has_text() => {
+                    return bad(format!("block {i} (svg) has text, which is drawn in a built-in face that PDF/A requires to be embedded and pdfgen does not embed; remove the text elements"))
+                }
+                Block::Field(_) => {
+                    return bad(format!("block {i} (field) draws its text in the built-in face Helvetica, which PDF/A requires to be embedded and pdfgen does not embed; remove the form field"))
+                }
+                _ => {}
+            }
+        }
+        for (name, band) in [("header", &self.header_footer.header), ("footer", &self.header_footer.footer)] {
+            if band.has_text() && matches!(band.font, FontRef::Standard(_)) {
+                return bad(format!("the {name} band has text in a built-in face, which PDF/A requires to be embedded and pdfgen does not embed; set Band::font to an added font"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The role of block `i`, if one was set.
+    fn role_at(&self, i: usize) -> Option<&Role> {
+        self.roles.binary_search_by_key(&i, |(b, _)| *b).ok().map(|k| &self.roles[k].1)
+    }
+
+    /// PDF/UA mode: refuses what cannot be a PDF/UA-2 file, naming the block, in the order of the table of
+    /// `docs/design/pdfua.md` section 2. Checked before layout, so a refused document costs none. The check is
+    /// for presence: a heading that is not a heading, or poor alternative text, passes.
+    fn check_pdfua(&self) -> Result<(), Error> {
+        let bad = |m: String| Err(Error::BadPdfUa(m));
+        for (i, b) in self.blocks.iter().enumerate() {
+            match b {
+                Block::Text { .. } => {
+                    return bad(format!("block {i} (text) is set in a built-in face, which PDF/UA requires to be embedded and pdfgen does not embed; add a TrueType font with add_font and set the text in it"))
+                }
+                Block::Table(_) => {
+                    return bad(format!("block {i} (table) is set in a built-in face, which PDF/UA requires to be embedded and pdfgen does not embed; add a TrueType font with add_font and use add_table_with_font"))
+                }
+                Block::Svg { svg, .. } if svg.has_text() => {
+                    return bad(format!("block {i} (svg) has text, which is drawn in a built-in face that PDF/UA requires to be embedded and pdfgen does not embed; remove the text elements"))
+                }
+                _ => {}
+            }
+        }
+        for (name, band) in [("header", &self.header_footer.header), ("footer", &self.header_footer.footer)] {
+            if band.has_text() && matches!(band.font, FontRef::Standard(_)) {
+                return bad(format!("the {name} band has text in a built-in face, which PDF/UA requires to be embedded and pdfgen does not embed; set Band::font to an added font"));
+            }
+        }
+        if self.metadata.title.is_none() {
+            return bad("the document has no title; PDF/UA requires one (the XMP dc:title and DisplayDocTitle); set Metadata::title".into());
+        }
+        if self.metadata.language.is_none() {
+            return bad("the document has no language; PDF/UA requires one; set Metadata::language".into());
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            let kind = match b {
+                Block::Image { .. } => "image",
+                Block::Svg { .. } => "svg",
+                _ => continue,
+            };
+            if !matches!(self.role_at(i), Some(Role::Alt(_) | Role::Artifact)) {
+                return bad(format!("block {i} ({kind}) has neither alternative text nor a decorative mark; call alt_last to describe it or artifact_last to mark it decorative"));
+            }
+        }
+        let mut prev = 0u8;
+        for (i, b) in self.blocks.iter().enumerate() {
+            let (Block::Text { text, .. } | Block::FontText { text, .. }, Some(Role::Heading(level))) = (b, self.role_at(i)) else { continue };
+            if text.trim().is_empty() {
+                return bad(format!("block {i} (text) is a heading with no text"));
+            }
+            if *level > prev + 1 {
+                let before = if prev == 0 { "the first heading".to_string() } else { format!("a heading after H{prev}") };
+                return bad(format!("block {i} (text) is H{level}, but {before} may be at most H{}; PDF/UA forbids skipped heading levels and the first heading is H1", prev + 1));
+            }
+            prev = *level;
+        }
+        for (i, _) in &self.links {
+            let (kind, named) = match (&self.blocks[*i], self.role_at(*i)) {
+                (Block::Text { text, .. } | Block::FontText { text, .. }, role) => ("text", !text.trim().is_empty() && role != Some(&Role::Artifact)),
+                (Block::Image { .. }, role) => ("image", matches!(role, Some(Role::Alt(_)))),
+                (Block::Svg { .. }, role) => ("svg", matches!(role, Some(Role::Alt(_)))),
+                _ => continue,
+            };
+            if !named {
+                return bad(format!("block {i} ({kind}) is a link but has no text or alternative text for the annotation's /Contents (a decorative block cannot be a link)"));
+            }
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            if let Block::Field(f) = b {
+                let name = match &f.kind {
+                    FieldKind::Radio { group, .. } => group,
+                    _ => &f.name,
+                };
+                if matches!(f.kind, FieldKind::Text { .. } | FieldKind::Dropdown { .. }) {
+                    return bad(format!("block {i} (field {name:?}) is a text field or drop-down, whose text is drawn (and typed) in the built-in face Helvetica, which PDF/UA requires to be embedded and pdfgen does not embed; use a check box or radio button, or turn PDF/UA off"));
+                }
+                if f.tooltip.is_none() {
+                    return bad(format!("block {i} (field {name:?}) has no tooltip; PDF/UA requires a description for a form field (set Field::tooltip)"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Index into `self.fonts` for `id`, or [`Error::BadFont`] if this document does not hold that font.
     fn font_index(&self, id: FontId) -> Result<usize, Error> {
         match self.fonts.get(id.index as usize) {
@@ -1252,13 +1745,13 @@ impl Document {
     /// Fails with [`Error::BadDimension`] before any layout if a text size is not in `[1, 618.33]` (one line
     /// as tall as the page's text area), a table font size is not in `[1, 1000]`, a column width is not
     /// finite and above 8 (twice the cell padding), the columns together reach beyond x = 32767, a table
-    /// has more than `max_columns` columns (default 256), or an image width is not positive and finite. An image wider than the text
+    /// has more than `max_columns` columns (default 256), or an image or svg width is not positive and finite. An image or svg wider than the text
     /// area is scaled down.
     ///
     /// Fails with [`Error::RowTooTall`] if a table row, together with the table's header if it has one,
     /// is taller than a page.
     ///
-    /// Fails with [`Error::BadDimension`] during layout if an image would render with a side that
+    /// Fails with [`Error::BadDimension`] during layout if an image or svg would render with a side that
     /// underflows to zero.
     ///
     /// Fails with [`Error::TooLarge`] if the layout needs more pages than `max_pages` or more bytes of
@@ -1271,8 +1764,26 @@ impl Document {
     ///
     /// Fails with [`Error::BadLink`] or [`Error::BadBookmark`] before any layout for an anchor or bookmark that
     /// is not valid, an anchor name added twice, or a link to an anchor that was never added.
+    ///
+    /// In PDF/A mode ([`Document::set_pdfa`]) fails with [`Error::BadPdfa`] before any layout for a text block
+    /// or table in a built-in face, a header or footer band with text in a built-in face, or an SVG with text,
+    /// and during layout for a character an added font has no glyph for.
+    ///
+    /// In PDF/UA mode ([`Document::set_pdfua`]) fails with [`Error::BadPdfUa`] before any layout for what cannot
+    /// be a tagged PDF/UA-2 file (see that method), and during layout for a character an added font has no glyph
+    /// for.
+    ///
+    /// Fails with [`Error::BadField`] before any layout for a field that breaks a rule (see [`Field`] and
+    /// [`Document::add_field`]); in PDF/A mode with [`Error::BadPdfa`] for any field.
     pub fn render(&self) -> Result<Vec<u8>, Error> {
         self.check_nav()?;
+        forms::check_fields(&self.blocks)?;
+        if self.pdfa.is_some() {
+            self.check_pdfa()?;
+        }
+        if self.pdfua.is_some() {
+            self.check_pdfua()?;
+        }
         for b in &self.blocks {
             match b {
                 Block::Text { size, .. } => check_dim("text size", *size, MIN_FONT_SIZE, MAX_TEXT_SIZE)?,
@@ -1281,9 +1792,15 @@ impl Document {
                     check_dim("text size", *size, MIN_FONT_SIZE, MAX_TEXT_SIZE)?
                 }
                 Block::Table(t) => check_table_dims(t, self.limits.max_columns)?,
+                Block::FontTable { table, font } => {
+                    self.font_index(*font)?;
+                    check_table_dims(table, self.limits.max_columns)?
+                }
                 Block::Image { width, .. } => check_dim("image width", *width, 0.0, f32::MAX)?,
+                Block::Svg { width, .. } => check_dim("svg width", *width, 0.0, f32::MAX)?,
                 Block::PageBreak => {}
                 Block::Anchor { .. } | Block::Bookmark { .. } => {}
+                Block::Field(_) => {}
             }
         }
         let fonts = self
@@ -1292,23 +1809,71 @@ impl Document {
             .map(|f| Ok(FontRt { data: &f.data, info: &f.info, glyphs: truetype::Glyphs::new(&f.data)?, referenced: false, gids: BTreeSet::new(), unicode: BTreeMap::new() }))
             .collect::<Result<Vec<_>, Error>>()?;
         let mut lay = Layout::new(fonts, self.limits);
-        lay.metadata = if self.metadata.is_empty() { None } else { Some(&self.metadata) };
-        let mut next_link = 0;
+        // PDF/A and PDF/UA always have an XMP stream, even with no metadata.
+        lay.metadata = if self.metadata.is_empty() && self.pdfa.is_none() && self.pdfua.is_none() { None } else { Some(&self.metadata) };
+        lay.pdfa = self.pdfa.is_some();
+        if self.pdfua.is_some() {
+            lay.enable_ua();
+        }
+        let (mut next_link, mut next_role) = (0, 0);
+        let mut next_annot = 0;
         for (i, b) in self.blocks.iter().enumerate() {
+            let role = self.roles.get(next_role).filter(|(at, _)| *at == i).map(|(_, r)| {
+                next_role += 1;
+                r
+            });
             if let Some((_, l)) = self.links.get(next_link).filter(|(at, _)| *at == i) {
                 lay.links.push(l);
+                lay.link_recs.push(NONE);
+                if lay.ua {
+                    lay.link_contents.push(ua_link_contents(b, role));
+                }
                 lay.active = Some(lay.links.len() - 1);
                 next_link += 1;
             }
+            let held = self.annots[next_annot..].iter().take_while(|a| a.0 == i).count();
+            lay.begin_annots(&self.annots[next_annot..next_annot + held]);
+            next_annot += held;
+            if lay.ua {
+                match (b, role) {
+                    (_, Some(Role::Artifact)) => lay.mc = Mc::Artifact,
+                    (Block::Text { .. } | Block::FontText { .. }, Some(Role::Heading(l))) => {
+                        lay.begin(Sk::Heading(*l), Mc::Content(HEADING_TAGS[usize::from(*l) - 1]), 0)
+                    }
+                    (Block::Text { .. } | Block::FontText { .. }, _) => lay.begin(Sk::P, Mc::Content("P"), 0),
+                    (Block::Table(_) | Block::FontTable { .. }, _) => lay.begin(Sk::Table, Mc::Off, 0),
+                    (Block::Image { .. } | Block::Svg { .. }, Some(Role::Alt(a))) => {
+                        lay.nav_bytes += pdf_text_string(a).len();
+                        lay.alts.push(a.as_str());
+                        lay.begin(Sk::Figure, Mc::Content("Figure"), (lay.alts.len() - 1) as u32)
+                    }
+                    _ => {}
+                }
+            }
             match b {
                 Block::Text { text, font, size } => lay.text(text, Face::Std(*font), *size)?,
-                Block::FontText { text, font, size } => lay.text(text, Face::Custom(self.font_index(*font)?), *size)?,
-                Block::Table(t) => lay.table(t)?,
+                Block::FontText { text, font, size } => {
+                    if lay.pdfa || lay.ua {
+                        lay.at = format!("block {i} (text)");
+                    }
+                    lay.text(text, Face::Custom(self.font_index(*font)?), *size)?
+                }
+                Block::Table(t) => lay.table(t, None)?,
+                Block::FontTable { table, font } => {
+                    if lay.pdfa || lay.ua {
+                        lay.at = format!("block {i} (table)");
+                    }
+                    lay.table(table, Some(self.font_index(*font)?))?
+                }
                 Block::Image { image, width } => lay.image(image, *width)?,
+                Block::Svg { svg, width } => lay.svg(svg, *width)?,
                 Block::PageBreak => lay.new_page()?,
                 Block::Anchor { name } => lay.mark(MarkKind::Anchor(name))?,
                 Block::Bookmark { title, level } => lay.mark(MarkKind::Bookmark { title, level: *level })?,
+                Block::Field(f) => lay.field(f)?,
             }
+            lay.end_block();
+            lay.end_annots();
             lay.active = None;
         }
         let (page, top) = (lay.last(), lay.y);
@@ -1363,15 +1928,14 @@ fn check_table_dims(t: &Table, max_columns: usize) -> Result<(), Error> {
 ///
 /// Wrapping stops at the first cell that already needs more than a page: the row is rejected as
 /// [`Error::RowTooTall`] whatever its other cells hold, so they are neither wrapped nor allocated.
-fn layout_row(row: &[String], is_header: bool, t: &Table) -> (Vec<Vec<String>>, f32) {
-    let font = if is_header { Font::HelveticaBold } else { Font::Helvetica };
+fn layout_cells(row: &[String], t: &Table, mut width_of: impl FnMut(char) -> u32) -> (Vec<Vec<String>>, f32) {
     let size = t.font_size;
     // One line more than fits a page: enough lines to be certain the row is too tall.
     let max_lines = ((PAGE_H - 2.0 * MARGIN) / (size * LEADING)) as usize + 2;
     let mut cells = Vec::with_capacity(t.column_widths.len());
     let mut lines = 1;
     for (i, w) in t.column_widths.iter().enumerate() {
-        let cell = wrap(row.get(i).map(String::as_str).unwrap_or(""), size, w - 2.0 * CELL_PAD, max_lines, |c| font.char_width(c));
+        let cell = wrap(row.get(i).map(String::as_str).unwrap_or(""), size, w - 2.0 * CELL_PAD, max_lines, &mut width_of);
         let n = cell.len();
         lines = lines.max(n);
         cells.push(cell);
@@ -1385,6 +1949,10 @@ fn layout_row(row: &[String], is_header: bool, t: &Table) -> (Vec<Vec<String>>, 
 struct PageBuf {
     content: Vec<u8>,
     images: Vec<usize>,
+    /// Indices into `Layout::gs` of the opacity states the page uses.
+    gs: Vec<usize>,
+    /// MCIDs handed out on this page so far.
+    mcid: u32,
 }
 
 /// A face for one block of text: a built-in font or the index of an added font.
@@ -1392,6 +1960,20 @@ struct PageBuf {
 enum Face {
     Std(Font),
     Custom(usize),
+}
+
+/// How the content drawn next is marked in PDF/UA mode.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mc {
+    /// Not marked (outside PDF/UA mode).
+    Off,
+    /// Part of the structure tree: a marked-content sequence tagged with the structure type and a new MCID.
+    Content(&'static str),
+    /// A page artifact (`/Artifact BMC`).
+    Artifact,
+    /// A pagination artifact of the header or footer band.
+    Header,
+    Footer,
 }
 
 /// An added font during one `render`: glyph lookup plus what the pages used of it.
@@ -1414,10 +1996,11 @@ enum MarkKind<'a> {
     Bookmark { title: &'a str, level: u8 },
 }
 
-/// An anchor or bookmark and, once content follows it, its `(page index, top y)`.
+/// An anchor or bookmark and, once content follows it, where it is.
 struct Mark<'a> {
     kind: MarkKind<'a>,
-    place: (usize, f32),
+    /// `(page index, top y, structure element record)`; the record is for a PDF/UA structure destination.
+    place: (usize, f32, u32),
 }
 
 /// One clickable rectangle of a linked block (a text line or an image) on one page.
@@ -1445,6 +2028,11 @@ struct Layout<'a> {
     limits: Limits,
     /// Set by `render` when the document has any metadata.
     metadata: Option<&'a Metadata>,
+    /// PDF/A mode: written by `finish` with an output intent and without the built-in fonts or `/Info`.
+    pdfa: bool,
+    /// PDF/A mode: what is being written (`block 3 (text)`, `the footer band`), for the error of a character the
+    /// font has no glyph for.
+    at: String,
     /// Anchors and bookmarks in document order; the first `marks_placed` have a place.
     marks: Vec<Mark<'a>>,
     marks_placed: usize,
@@ -1454,12 +2042,42 @@ struct Layout<'a> {
     quads: Vec<Quad>,
     /// Bytes charged for annotations and bookmarks; counted against `limits.max_content_bytes`.
     nav_bytes: usize,
+    /// Distinct (fill, stroke) opacity pairs of the SVGs laid out so far, in ten-thousandths; each is an `ExtGState`.
+    gs: Vec<(u16, u16)>,
+    /// PDF/UA mode: marked content and a structure tree are written (see `tagged`).
+    ua: bool,
+    /// How the content drawn next is marked; `Mc::Off` outside PDF/UA mode.
+    mc: Mc,
+    /// The structure records in reading order; the first is the `Document`.
+    recs: Vec<Rec>,
+    /// Alternative texts of the `Figure` records, by their `aux`.
+    alts: Vec<&'a str>,
+    /// The record marked content drawn now belongs to: a paragraph, a `Link`, a table cell.
+    parent: u32,
+    /// The record of the block being laid out (none for an artifact) and how many marked-content references
+    /// it has so far.
+    block_rec: Option<usize>,
+    block_mcrs: usize,
+    /// `marks_placed` when the block began: the markers placed since belong to it.
+    marks_at_begin: usize,
+    /// Per link of `links`: its `Link` record (`NONE` until it has one) and its encoded `/Contents` string.
+    link_recs: Vec<u32>,
+    link_contents: Vec<String>,
+    /// The annotations of the blocks laid out so far and of the one being laid out (`active_annots`), and the
+    /// rectangles they cover (see `forms`).
+    annots: Vec<forms::AnnotRt<'a>>,
+    aquads: Vec<forms::AQuad>,
+    active_annots: std::ops::Range<usize>,
+    /// The block being laid out has a note that has no place yet.
+    note_pending: bool,
+    /// The form fields laid out so far.
+    fields: Vec<forms::FieldPlace<'a>>,
 }
 
 impl<'a> Layout<'a> {
     fn new(fonts: Vec<FontRt<'a>>, limits: Limits) -> Self {
         Layout {
-            pages: vec![PageBuf { content: Vec::new(), images: Vec::new() }],
+            pages: vec![PageBuf { content: Vec::new(), images: Vec::new(), gs: Vec::new(), mcid: 0 }],
             done_bytes: 0,
             y: PAGE_H - MARGIN,
             images: Vec::new(),
@@ -1468,12 +2086,30 @@ impl<'a> Layout<'a> {
             font_bytes: 0,
             limits,
             metadata: None,
+            pdfa: false,
+            at: String::new(),
             marks: Vec::new(),
             marks_placed: 0,
             links: Vec::new(),
             active: None,
             quads: Vec::new(),
             nav_bytes: 0,
+            gs: Vec::new(),
+            ua: false,
+            mc: Mc::Off,
+            recs: Vec::new(),
+            alts: Vec::new(),
+            parent: 0,
+            block_rec: None,
+            block_mcrs: 0,
+            marks_at_begin: 0,
+            link_recs: Vec::new(),
+            link_contents: Vec::new(),
+            annots: Vec::new(),
+            aquads: Vec::new(),
+            active_annots: 0..0,
+            note_pending: false,
+            fields: Vec::new(),
         }
     }
 
@@ -1486,7 +2122,7 @@ impl<'a> Layout<'a> {
             return Err(Error::TooLarge(format!("more than {} pages", self.limits.max_pages)));
         }
         self.done_bytes += self.cur().content.len();
-        self.pages.push(PageBuf { content: Vec::new(), images: Vec::new() });
+        self.pages.push(PageBuf { content: Vec::new(), images: Vec::new(), gs: Vec::new(), mcid: 0 });
         self.y = PAGE_H - MARGIN;
         Ok(())
     }
@@ -1532,20 +2168,103 @@ impl<'a> Layout<'a> {
         self.pages.len() - 1
     }
 
+    /// PDF/UA mode: turns marked content and the structure tree on, starting with the `Document` element.
+    fn enable_ua(&mut self) {
+        self.ua = true;
+        self.recs.push(Rec { kind: Sk::Document, parent: NONE, page: NONE, aux: 0 });
+    }
+
+    /// Appends a structure record, charging its bytes to the content cap (the caller checks the size), and
+    /// returns its index.
+    fn push_rec(&mut self, kind: Sk, parent: u32, page: u32, aux: u32) -> u32 {
+        self.nav_bytes += kind.cost();
+        self.recs.push(Rec { kind, parent, page, aux });
+        (self.recs.len() - 1) as u32
+    }
+
+    /// PDF/UA mode: opens the structure element `kind` of the block about to be laid out, a child of the
+    /// `Document`, with `aux` its alternative text index if it is a figure. A linked block gets a `Link` element
+    /// inside it (a table cannot be linked), and the marked content then belongs to that. `mc` is how content
+    /// is marked until [`Layout::end_block`].
+    fn begin(&mut self, kind: Sk, mc: Mc, aux: u32) {
+        let el = self.push_rec(kind, 0, NONE, aux);
+        self.block_rec = Some(el as usize);
+        self.block_mcrs = 0;
+        self.marks_at_begin = self.marks_placed;
+        self.parent = el;
+        if let (Some(l), false) = (self.active, kind == Sk::Table) {
+            let link = self.push_rec(Sk::Link, el, NONE, 0);
+            self.link_recs[l] = link;
+            self.parent = link;
+        }
+        self.mc = mc;
+    }
+
+    /// PDF/UA mode: closes the block opened by [`Layout::begin`]. A paragraph or heading that wrote no line (its
+    /// text is empty) and a table with no row are dropped from the tree rather than left as empty elements.
+    fn end_block(&mut self) {
+        self.mc = Mc::Off;
+        self.parent = 0;
+        let Some(el) = self.block_rec.take() else { return };
+        let empty = match self.recs[el].kind {
+            Sk::Table => self.recs.len() == el + 1,
+            Sk::Figure => false,
+            _ => self.block_mcrs == 0,
+        };
+        if empty {
+            self.recs.truncate(el);
+            // A bookmark or anchor placed in this block points at the `Document` instead.
+            for m in &mut self.marks[self.marks_at_begin..self.marks_placed] {
+                if m.place.2 == el as u32 {
+                    m.place.2 = 0;
+                }
+            }
+            if let Some(l) = self.active {
+                self.link_recs[l] = NONE;
+            }
+        }
+    }
+
+    /// The marked-content operators around the next drawing on `page`: `("", "")` outside PDF/UA mode. Tagged
+    /// content takes the next MCID of the page and a reference record.
+    fn mc_wrap(&mut self, page: usize) -> (String, &'static str) {
+        let pre = match self.mc {
+            Mc::Off => {
+                debug_assert!(!self.ua, "content drawn outside marked content in a tagged document");
+                return (String::new(), "");
+            }
+            Mc::Content(tag) => {
+                let mcid = self.pages[page].mcid;
+                self.pages[page].mcid += 1;
+                self.push_rec(Sk::Mcr, self.parent, page as u32, mcid);
+                self.block_mcrs += 1;
+                format!("/{tag} << /MCID {mcid} >> BDC\n")
+            }
+            Mc::Artifact => "/Artifact BMC\n".to_string(),
+            Mc::Header => "/Artifact << /Type /Pagination /Subtype /Header >> BDC\n".to_string(),
+            Mc::Footer => "/Artifact << /Type /Pagination /Subtype /Footer >> BDC\n".to_string(),
+        };
+        (pre, "EMC\n")
+    }
+
     /// Adds an anchor or bookmark; its place is set by the next content. A bookmark is charged to the cap.
     fn mark(&mut self, kind: MarkKind<'a>) -> Result<(), Error> {
         if let MarkKind::Bookmark { title, .. } = kind {
-            self.nav_bytes += 192 + pdf_text_string(title).len();
+            // PDF/UA writes a GoTo action with a structure destination (/SD) instead of /Dest.
+            self.nav_bytes += 192 + if self.ua { 64 } else { 0 } + pdf_text_string(title).len();
             self.check_size()?;
         }
-        self.marks.push(Mark { kind, place: (0, 0.0) });
+        self.marks.push(Mark { kind, place: (0, 0.0, 0) });
         Ok(())
     }
 
     /// Gives every marker without a place the top of the content about to be put on `page`.
     fn place_marks(&mut self, page: usize, top: f32) {
+        // The element of the block being laid out, for a structure destination; the `Document` for decorative
+        // content and for markers at the end of the document.
+        let elem = self.block_rec.map_or(0, |r| r as u32);
         for m in &mut self.marks[self.marks_placed..] {
-            m.place = (page, top);
+            m.place = (page, top, elem);
         }
         self.marks_placed = self.marks.len();
     }
@@ -1553,6 +2272,7 @@ impl<'a> Layout<'a> {
     /// Records a clickable rectangle for the linked block being laid out, if there is one, and charges it to the
     /// cap (the caller checks the size).
     fn quad(&mut self, page: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.markup_quad(page, x0, y0, x1, y1);
         let Some(link) = self.active else { return };
         let first_on_page = self.quads.last().map_or(true, |q| q.link != link || q.page != page);
         self.nav_bytes += 96;
@@ -1562,6 +2282,10 @@ impl<'a> Layout<'a> {
                     Link::Uri(u) => pdf_text_string(u).len(),
                     Link::Anchor(_) => 0,
                 };
+            if self.ua {
+                // The annotation's `/Contents` and `/StructParent`, and its `OBJR`.
+                self.nav_bytes += 128 + self.link_contents[link].len() + Sk::Objr.cost();
+            }
         }
         self.quads.push(Quad { link, page, x0, y0, x1, y1 });
     }
@@ -1569,7 +2293,8 @@ impl<'a> Layout<'a> {
     /// Writes `s` in built-in `font` to page `page`.
     fn put_text(&mut self, page: usize, x: f32, y: f32, font: Font, size: f32, s: &str) -> Result<(), Error> {
         const TAIL: &[u8] = b") Tj ET\n";
-        let head = format!("BT /F{} {} Tf {:.2} {:.2} Td (", font.index() + 1, size, x, y);
+        let (pre, post) = self.mc_wrap(page);
+        let head = format!("{pre}BT /F{} {} Tf {:.2} {:.2} Td (", font.index() + 1, size, x, y);
         // Exact output length, so the cap is checked before a byte is written.
         let body: usize = s
             .chars()
@@ -1579,7 +2304,7 @@ impl<'a> Layout<'a> {
                 _ => 1,
             })
             .sum();
-        let total = head.len() + body + TAIL.len();
+        let total = head.len() + body + TAIL.len() + post.len();
         self.room(total)?;
         if page + 1 < self.pages.len() {
             self.done_bytes += total;
@@ -1599,15 +2324,17 @@ impl<'a> Layout<'a> {
             }
         }
         c.extend_from_slice(TAIL);
+        c.extend_from_slice(post.as_bytes());
         Ok(())
     }
 
     /// Writes `s` in added font `i` as two-byte glyph ids (Identity-H) and records the glyphs it uses.
     fn put_custom(&mut self, page: usize, x: f32, y: f32, i: usize, size: f32, s: &str) -> Result<(), Error> {
         const TAIL: &[u8] = b"> Tj ET\n";
-        let head = format!("BT /F{} {} Tf {:.2} {:.2} Td <", CUSTOM_FONT_FIRST + i, size, x, y);
+        let (pre, post) = self.mc_wrap(page);
+        let head = format!("{pre}BT /F{} {} Tf {:.2} {:.2} Td <", CUSTOM_FONT_FIRST + i, size, x, y);
         // Every character is four hex digits, so the output length is known before anything is written.
-        let total = head.len() + 4 * s.chars().count() + TAIL.len();
+        let total = head.len() + 4 * s.chars().count() + TAIL.len() + post.len();
         self.room(total)?;
         if page + 1 < self.pages.len() {
             self.done_bytes += total;
@@ -1618,6 +2345,13 @@ impl<'a> Layout<'a> {
         let f = &mut self.fonts[i];
         for ch in s.chars() {
             let (gid, _) = f.glyphs.glyph(ch);
+            if gid == 0 && (self.pdfa || self.ua) {
+                // PDF/A-4 6.2.10.9: no text-showing operator may reference the .notdef glyph. PDF/UA needs the text
+                // to map to Unicode, which glyph 0 does not.
+                let std = if self.pdfa { "PDF/A" } else { "PDF/UA" };
+                let m = format!("{} has the character U+{:04X}, which its font has no glyph for; {std} does not allow the .notdef glyph", self.at, ch as u32);
+                return Err(if self.pdfa { Error::BadPdfa(m) } else { Error::BadPdfUa(m) });
+            }
             f.gids.insert(gid);
             if gid != 0 {
                 f.unicode.entry(gid).or_insert(ch);
@@ -1627,6 +2361,7 @@ impl<'a> Layout<'a> {
             }
         }
         c.extend_from_slice(TAIL);
+        c.extend_from_slice(post.as_bytes());
         Ok(())
     }
 
@@ -1665,13 +2400,16 @@ impl<'a> Layout<'a> {
             if self.marks_placed < self.marks.len() {
                 self.place_marks(self.last(), top);
             }
+            self.note_here(self.last(), top);
             self.y -= lh;
             let y = self.y + size * 0.2;
-            match face {
-                Face::Std(font) => self.put_text(self.last(), MARGIN, y, font, size, &line)?,
-                Face::Custom(i) => self.put_custom(self.last(), MARGIN, y, i, size, &line)?,
+            if !(self.ua && line.is_empty()) {
+                match face {
+                    Face::Std(font) => self.put_text(self.last(), MARGIN, y, font, size, &line)?,
+                    Face::Custom(i) => self.put_custom(self.last(), MARGIN, y, i, size, &line)?,
+                }
             }
-            if self.active.is_some() {
+            if self.active.is_some() || !self.active_annots.is_empty() {
                 let w = match face {
                     Face::Std(font) => font.text_width(&line, size),
                     Face::Custom(i) => {
@@ -1689,7 +2427,21 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
-    fn table(&mut self, t: &Table) -> Result<(), Error> {
+    /// Wraps the cells of `row` in `face` (a table cell is wrapped as text is) and returns the lines and height.
+    fn layout_row(&mut self, row: &[String], t: &Table, face: Face) -> (Vec<Vec<String>>, f32) {
+        match face {
+            Face::Std(font) => layout_cells(row, t, |c| font.char_width(c)),
+            // A zero advance still counts as 1/1000 em, as in `text`.
+            Face::Custom(i) => {
+                let g = &mut self.fonts[i].glyphs;
+                layout_cells(row, t, |c| g.glyph(c).1.max(1))
+            }
+        }
+    }
+
+    /// Lays out a table. `custom` is the index of an added font for the header and the body ([`Block::FontTable`]);
+    /// `None` sets the header in Helvetica-Bold and the body in Helvetica.
+    fn table(&mut self, t: &Table, custom: Option<usize>) -> Result<(), Error> {
         let ncols = t.column_widths.len();
         if ncols == 0 {
             return Err(Error::BadTable("no columns".into()));
@@ -1698,28 +2450,39 @@ impl<'a> Layout<'a> {
         if t.header.iter().any(too_wide) || t.rows.iter().any(too_wide) {
             return Err(Error::BadTable("row has more cells than columns".into()));
         }
+        let (head_face, body_face) = match custom {
+            Some(i) => {
+                self.use_font(i);
+                self.check_size()?;
+                (Face::Custom(i), Face::Custom(i))
+            }
+            None => (Face::Std(Font::HelveticaBold), Face::Std(Font::Helvetica)),
+        };
         let size = t.font_size;
         let max_row_h = PAGE_H - 2.0 * MARGIN;
 
-        let header = t.header.as_ref().map(|h| layout_row(h, true, t));
+        let header = t.header.as_ref().map(|h| self.layout_row(h, t, head_face));
         let header_h = header.as_ref().map_or(0.0, |(_, h)| *h);
         if header_h > max_row_h {
             return Err(Error::RowTooTall);
         }
-        let mut rows = t.rows.iter().map(|r| layout_row(r, false, t)).peekable();
+        // Rows are laid out one at a time, as they are drawn, so a table whose rows are too tall stops early.
+        let mut rows = t.rows.iter();
+        let mut first = None;
         if let Some((cells, h)) = &header {
             // The header goes with the first row: drawn alone at the bottom of a page it would be repeated
             // above that row on the next one. A pair that cannot fit even a fresh page is rejected in the
             // row loop below, so it is not worth a new page here.
-            let first_h = rows.peek().map_or(0.0, |(_, rh)| *rh);
+            first = rows.next().map(|r| self.layout_row(r, t, body_face));
+            let first_h = first.as_ref().map_or(0.0, |(_, rh)| *rh);
             // Subtract in the order the row loop below does, `(y - header) - row`: float32 rounds `y - (header +
             // row)` differently when the pair fills the space exactly, and the header would be drawn anyway.
             if self.y - h - first_h < MARGIN && !self.at_top() && h + first_h <= max_row_h {
                 self.new_page()?;
             }
-            self.draw_row(cells, Font::HelveticaBold, size, *h, &t.column_widths, true)?;
+            self.draw_row(cells, head_face, size, *h, &t.column_widths, true, false)?;
         }
-        for (cells, h) in rows {
+        while let Some((cells, h)) = first.take().or_else(|| rows.next().map(|r| self.layout_row(r, t, body_face))) {
             // A row that cannot fit under the header repeated on a fresh page can never be placed.
             if header_h + h > max_row_h {
                 return Err(Error::RowTooTall);
@@ -1727,40 +2490,71 @@ impl<'a> Layout<'a> {
             if self.y - h < MARGIN && !self.at_top() {
                 self.new_page()?;
                 if let Some((hc, hh)) = &header {
-                    self.draw_row(hc, Font::HelveticaBold, size, *hh, &t.column_widths, true)?;
+                    self.draw_row(hc, head_face, size, *hh, &t.column_widths, true, true)?;
                 }
             }
-            self.draw_row(&cells, Font::Helvetica, size, h, &t.column_widths, false)?;
+            self.draw_row(&cells, body_face, size, h, &t.column_widths, false, false)?;
         }
         self.y -= size * 0.6;
         Ok(())
     }
 
-    fn draw_row(&mut self, cells: &[Vec<String>], font: Font, size: f32, h: f32, widths: &[f32], shade: bool) -> Result<(), Error> {
+    /// Draws one row. `shade` marks a header row (grey cells, `TH` cells); `repeat` is a header row drawn again
+    /// at the top of a later page. In PDF/UA mode the shading and borders are artifacts, a row is a `TR` and a
+    /// cell a `TH` or `TD` holding one marked-content sequence per non-empty line, and a repeated header row is
+    /// an artifact altogether.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row(&mut self, cells: &[Vec<String>], face: Face, size: f32, h: f32, widths: &[f32], shade: bool, repeat: bool) -> Result<(), Error> {
         let top = self.y;
         if self.marks_placed < self.marks.len() {
             self.place_marks(self.last(), top);
         }
         let lh = size * LEADING;
+        let table = self.parent;
+        let row = (self.ua && !repeat).then(|| self.push_rec(Sk::Tr, table, NONE, 0));
         let mut x = MARGIN;
         for (i, lines) in cells.iter().enumerate() {
             let w = widths[i];
+            if let Some(tr) = row {
+                let (kind, tag) = if shade { (Sk::Th, "TH") } else { (Sk::Td, "TD") };
+                self.parent = self.push_rec(kind, tr, NONE, 0);
+                self.mc = Mc::Content(tag);
+            } else if self.ua {
+                self.mc = Mc::Artifact;
+            }
             let mut op = String::new();
+            if self.ua {
+                op.push_str("/Artifact BMC\n");
+            }
             if shade {
                 op.push_str(&format!("0.9 g {:.2} {:.2} {:.2} {:.2} re f 0 g\n", x, top - h, w, h));
             }
             op.push_str(&format!("0.5 w {:.2} {:.2} {:.2} {:.2} re S\n", x, top - h, w, h));
+            if self.ua {
+                op.push_str("EMC\n");
+            }
             self.append(op.as_bytes())?;
             for (n, line) in lines.iter().enumerate() {
+                if self.ua && line.is_empty() {
+                    continue;
+                }
                 let y = top - CELL_PAD - (n as f32 + 1.0) * lh + size * 0.2 + (lh - size) / 2.0;
-                self.put_text(self.last(), x + CELL_PAD, y, font, size, line)?;
+                match face {
+                    Face::Std(font) => self.put_text(self.last(), x + CELL_PAD, y, font, size, line)?,
+                    Face::Custom(i) => self.put_custom(self.last(), x + CELL_PAD, y, i, size, line)?,
+                }
                 // Checked per line: a cell holds up to hundreds of lines of ~0.5 MB each, and the cap must stop
                 // the writing before the whole cell is in memory.
                 self.check_size()?;
             }
             x += w;
         }
+        self.parent = table;
+        self.mc = Mc::Off;
         self.y = top - h;
+        if self.ua {
+            self.check_size()?;
+        }
         Ok(())
     }
 
@@ -1782,6 +2576,7 @@ impl<'a> Layout<'a> {
         if self.marks_placed < self.marks.len() {
             self.place_marks(self.last(), self.y);
         }
+        self.note_here(self.last(), self.y);
         // Every block owns its own `Image`, so a pointer-identity lookup never hits: one XObject per block.
         self.images.push(img);
         self.image_bytes += match &img.data {
@@ -1793,11 +2588,78 @@ impl<'a> Layout<'a> {
         self.cur().images.push(idx);
         // Two decimals, except for a side under 0.01 pt: `{:.2}` would print 0.00, a singular matrix.
         let side = |v: f32| if v >= 0.01 { format!("{v:.2}") } else { format!("{v}") };
-        let op = format!("q {} 0 0 {} {:.2} {:.2} cm /Im{} Do Q\n", side(w), side(h), MARGIN, y, idx + 1);
+        let (pre, post) = self.mc_wrap(self.last());
+        let op = format!("{pre}q {} 0 0 {} {:.2} {:.2} cm /Im{} Do Q\n{post}", side(w), side(h), MARGIN, y, idx + 1);
         self.append(op.as_bytes())?;
         self.quad(self.last(), MARGIN, y, MARGIN + w, y + h);
         self.y = y - 8.0;
         self.check_size()
+    }
+
+    /// Lays out an SVG like an image: at the left margin, scaled down to fit the text area, on a new page when it
+    /// does not fit, with 8 pt below it. The box, then each element, is appended through `append`, so the content
+    /// cap holds and is checked per element.
+    fn svg(&mut self, svg: &Svg, width: f32) -> Result<(), Error> {
+        let max_h = f64::from(PAGE_H - 2.0 * MARGIN);
+        let max_w = f64::from(PAGE_W - 2.0 * MARGIN);
+        let (sw, sh) = svg.size();
+        let mut w = f64::from(width).min(max_w);
+        let mut h = w * sh / sw;
+        if h > max_h {
+            h = max_h;
+            w = h * sw / sh;
+        }
+        let (w, h) = (w as f32, h as f32);
+        if !(w > 0.0 && h > 0.0) {
+            return Err(Error::BadDimension(format!("svg renders with a zero-sized side ({w} x {h})")));
+        }
+        if self.y - h < MARGIN && !self.at_top() {
+            self.new_page()?;
+        }
+        if self.marks_placed < self.marks.len() {
+            self.place_marks(self.last(), self.y);
+        }
+        self.note_here(self.last(), self.y);
+        let y = self.y - h;
+        let open = svg.open(f64::from(MARGIN), f64::from(y), f64::from(w), f64::from(h)).map_err(Error::BadSvg)?;
+        let (pre, post) = self.mc_wrap(self.last());
+        if !pre.is_empty() {
+            self.append(pre.as_bytes())?;
+        }
+        self.append(open.as_bytes())?;
+        let mut buf = String::new();
+        // `emit` calls for an opacity state and for each element's bytes in turn, never both at once.
+        let this = std::cell::RefCell::new(&mut *self);
+        svg.emit(&mut buf, &mut |fill, stroke| this.borrow_mut().gs_index(fill, stroke), |s| this.borrow_mut().append(s.as_bytes()))?;
+        self.append(b"Q\n")?;
+        if !post.is_empty() {
+            self.append(post.as_bytes())?;
+        }
+        self.quad(self.last(), MARGIN, y, MARGIN + w, y + h);
+        self.y = y - 8.0;
+        self.check_size()
+    }
+
+    /// The number minus one of the `ExtGState` for a (fill, stroke) opacity pair, adding it on first use, and
+    /// records that the current page uses it.
+    fn gs_index(&mut self, fill: u16, stroke: u16) -> Result<usize, Error> {
+        let k = match self.gs.iter().position(|p| *p == (fill, stroke)) {
+            Some(k) => k,
+            None => {
+                if self.gs.len() >= MAX_EXTGSTATES {
+                    return Err(Error::TooLarge(format!("more than {MAX_EXTGSTATES} distinct pairs of fill and stroke opacity")));
+                }
+                self.gs.push((fill, stroke));
+                self.nav_bytes += 64;
+                self.check_size()?;
+                self.gs.len() - 1
+            }
+        };
+        let page = self.cur();
+        if !page.gs.contains(&k) {
+            page.gs.push(k);
+        }
+        Ok(k)
     }
 
     /// Draws the headers and footers on every page (the only place that does), after the last block. `faces`
@@ -1822,6 +2684,9 @@ impl<'a> Layout<'a> {
         for page in hf.skip_first_page as usize..pages {
             let no = u64::from(hf.first_page_number) + page as u64;
             for ((name, band, face, y), slots) in bands.iter().zip(&parsed) {
+                if self.pdfa || self.ua {
+                    self.at = format!("the {name} band");
+                }
                 // (x, width, text) of each present slot, left to right.
                 let mut placed: Vec<(f32, f32, String)> = Vec::with_capacity(3);
                 for (k, parts) in slots.iter().enumerate() {
@@ -1850,6 +2715,11 @@ impl<'a> Layout<'a> {
                 if placed.windows(2).any(|p| p[1].0 < p[0].0 + p[0].1) {
                     return Err(Error::BadDimension(format!("{name} texts overlap on page {}", page + 1)));
                 }
+                self.mc = match (self.ua, *name) {
+                    (false, _) => Mc::Off,
+                    (true, "header") => Mc::Header,
+                    (true, _) => Mc::Footer,
+                };
                 for (x, _, s) in &placed {
                     match *face {
                         Face::Std(f) => self.put_text(page, *x, *y, f, band.size, s)?,
@@ -1857,22 +2727,24 @@ impl<'a> Layout<'a> {
                     }
                     self.check_size()?;
                 }
+                self.mc = Mc::Off;
             }
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<Vec<u8>, Error> {
-        // Object ids: 1 catalog, 2 pages, 3..=6 fonts, 7..=10 font descriptors, then images, then five
-        // objects per added font that text used (Type0, CIDFont, descriptor, FontFile2, ToUnicode), then
-        // (content, page) pairs.
-        let first_image = 11usize;
+    fn finish(mut self) -> Result<Vec<u8>, Error> {
+        // Object ids: 1 catalog, 2 pages, 3..=6 fonts, 7..=10 font descriptors (PDF/A mode writes none of
+        // these four faces and starts the images at 3), then images, then five objects per added font that text
+        // used (Type0, CIDFont, descriptor, FontFile2, ToUnicode), then (content, page) pairs.
+        let nobuiltin = self.pdfa || self.ua;
+        let first_image = if nobuiltin { 3usize } else { 11 };
         let first_font = first_image + self.images.len();
         let first_page = first_font + 5 * self.fonts.iter().filter(|f| f.referenced).count();
         let mut w = Writer::new();
 
         let next_id = first_page + 2 * self.pages.len();
-        let has_dates = self.metadata.is_some_and(|m| m.created.is_some() || m.modified.is_some());
+        let has_dates = !self.pdfa && self.metadata.is_some_and(|m| m.created.is_some() || m.modified.is_some());
         let info_id = has_dates.then_some(next_id);
         let xmp_id = self.metadata.map(|_| next_id + has_dates as usize);
         let mut catalog = String::from("<< /Type /Catalog /Pages 2 0 R");
@@ -1898,7 +2770,19 @@ impl<'a> Layout<'a> {
                 page_annots[self.quads[g.start].page].push_str(&format!("{} 0 R ", nav_first + k));
             }
         }
-        let bookmarks: Vec<(&str, (usize, f32), u8)> = self
+        // PDF/UA mode: each link annotation is also an object reference in the `Link` element of its block.
+        let mut recs = std::mem::take(&mut self.recs);
+        let mut annot_keys: Vec<(usize, u32)> = Vec::new();
+        if self.ua {
+            for (k, g) in groups.iter().enumerate() {
+                let q = &self.quads[g.start];
+                let link = self.link_recs[q.link];
+                debug_assert!(link != tagged::NONE, "a linked block that drew an annotation has a Link element");
+                recs.push(tagged::Rec { kind: tagged::Sk::Objr, parent: link, page: q.page as u32, aux: (nav_first + k) as u32 });
+                annot_keys.push((self.pages.len() + k, link));
+            }
+        }
+        let bookmarks: Vec<(&str, (usize, f32, u32), u8)> = self
             .marks
             .iter()
             .filter_map(|m| match m.kind {
@@ -1910,36 +2794,41 @@ impl<'a> Layout<'a> {
         if !bookmarks.is_empty() {
             catalog.push_str(&format!(" /Outlines {outline_root} 0 R /PageMode /UseOutlines"));
         }
+        // The ExtGState objects of SVG opacity follow the outline items, so no other id moves.
+        let first_gs = outline_root + if bookmarks.is_empty() { 0 } else { 1 + bookmarks.len() };
+        // PDF/A mode: the output intent and its sRGB profile are the last two objects.
+        let intent = self.pdfa.then(|| first_gs + self.gs.len());
+        if let Some(id) = intent {
+            catalog.push_str(&format!(" /OutputIntents [{id} 0 R]"));
+        }
+        let link_flags = if self.pdfa || self.ua { " /F 4" } else { "" };
+        let builtin: &[Font] = if nobuiltin { &[] } else { &Font::ALL };
+        // PDF/UA mode: the structure tree objects are the last ones, after the output intent (two objects in
+        // PDF/A mode), so no id of a document without PDF/UA moves.
+        let ua_first = first_gs + self.gs.len() + if self.pdfa { 2 } else { 0 };
+        if self.ua {
+            catalog.push_str(&format!(" /MarkInfo << /Marked true >> /StructTreeRoot {ua_first} 0 R /ViewerPreferences << /DisplayDocTitle true >>"));
+        }
+        // Annotations and fields are numbered after everything else, the structure tree included.
+        let n_elems = recs.iter().filter(|r| r.kind.is_elem()).count();
+        let extra_first = ua_first + if self.ua { 3 + n_elems } else { 0 };
+        let ex = self.plan_extras(extra_first, !nobuiltin, &mut recs, &mut annot_keys, self.pages.len() + groups.len());
+        if let Some(id) = ex.acroform() {
+            catalog.push_str(&format!(" /AcroForm {id} 0 R"));
+        }
+        if !ex.page_objs.is_empty() && page_annots.is_empty() {
+            page_annots.resize(self.pages.len(), String::new());
+        }
+        for &(page, id) in &ex.page_objs {
+            page_annots[page].push_str(&format!("{id} 0 R "));
+        }
+        let ids = if self.ua { tagged::element_ids(&recs, ua_first) } else { Vec::new() };
         catalog.push_str(" >>");
         w.obj(1, catalog.into_bytes());
         let kids: String = (0..self.pages.len()).map(|i| format!("{} 0 R ", first_page + 2 * i + 1)).collect();
         w.obj(2, format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids, self.pages.len()).into_bytes());
-        for f in Font::ALL {
-            let m = f.metrics();
-            // ISO 32000-2 Table 109: FontDescriptor is required, also for the
-            // standard 14 fonts. FirstChar/LastChar/Widths cover WinAnsi 32..=255;
-            // codes this crate never emits (127..=159) have width 0.
-            let widths: String = m.widths[32..=255].iter().map(|w| format!("{w} ")).collect();
-            w.obj(
-                3 + f.index(),
-                format!(
-                    "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 255 /Widths [{}] /FontDescriptor {} 0 R >>",
-                    f.base_name(),
-                    widths,
-                    7 + f.index()
-                )
-                .into_bytes(),
-            );
-            let flags = if matches!(f, Font::Courier | Font::CourierBold) { 33 } else { 32 }; // FixedPitch? + Nonsymbolic
-            w.obj(
-                7 + f.index(),
-                format!(
-                    "<< /Type /FontDescriptor /FontName /{} /Flags {} /FontBBox [{} {} {} {}] /ItalicAngle {} /Ascent {} /Descent {} /CapHeight {} /StemV {} /MissingWidth 0 >>",
-                    f.base_name(), flags, m.bbox[0], m.bbox[1], m.bbox[2], m.bbox[3],
-                    m.italic_angle, m.ascent, m.descent, m.cap_height, m.stem_v
-                )
-                .into_bytes(),
-            );
+        for &f in builtin {
+            write_builtin_font(&mut w, f, 3 + f.index(), 7 + f.index());
         }
         for (i, img) in self.images.iter().enumerate() {
             let (cs, filter, data) = match &img.data {
@@ -1957,7 +2846,7 @@ impl<'a> Layout<'a> {
             );
             w.stream(first_image + i, dict, data);
         }
-        let mut fonts: String = Font::ALL.iter().map(|f| format!("/F{} {} 0 R ", f.index() + 1, 3 + f.index())).collect();
+        let mut fonts: String = builtin.iter().map(|f| format!("/F{} {} 0 R ", f.index() + 1, 3 + f.index())).collect();
         // Subsets are charged against the cap too: hinting tables and glyph data are copied from the file, and a
         // font may be built so that several directory entries claim the same bytes.
         let mut subset_bytes = 0usize;
@@ -2004,15 +2893,24 @@ impl<'a> Layout<'a> {
             let data = deflate(&p.content);
             w.stream(cid, format!("<< /Filter /FlateDecode /Length {} >>", data.len()), data);
             let xo: String = p.images.iter().map(|&k| format!("/Im{} {} 0 R ", k + 1, first_image + k)).collect();
+            let gsres = if p.gs.is_empty() {
+                String::new()
+            } else {
+                let mut used = p.gs.clone();
+                used.sort_unstable();
+                let list: String = used.iter().map(|&k| format!("/GS{} {} 0 R ", k + 1, first_gs + k)).collect();
+                format!(" /ExtGState << {list}>>")
+            };
             let annots = match page_annots.get(i) {
                 Some(s) if !s.is_empty() => format!(" /Annots [{}]", s.trim_end()),
                 _ => String::new(),
             };
+            let ua_page = if self.ua { format!(" /StructParents {i} /Tabs /S") } else { String::new() };
             w.obj(
                 cid + 1,
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << /Font << {}>> /XObject << {}>> >>{} >>",
-                    PAGE_W, PAGE_H, cid, fonts, xo, annots
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << /Font << {}>> /XObject << {}>>{} >>{}{} >>",
+                    PAGE_W, PAGE_H, cid, fonts, xo, gsres, annots, ua_page
                 )
                 .into_bytes(),
             );
@@ -2029,12 +2927,22 @@ impl<'a> Layout<'a> {
                 info.push_str(" >>");
                 w.obj(id, info.into_bytes());
             }
-            let xmp = m.xmp().into_bytes();
+            let xmp = m.xmp(self.pdfa, self.ua).into_bytes();
             w.stream(xmp_id, format!("<< /Type /Metadata /Subtype /XML /Length {} >>", xmp.len()), xmp);
         }
-        let dest = |(page, y): (usize, f32)| format!("[{} 0 R /XYZ 0 {:.2} null]", first_page + 2 * page + 1, y);
+        // A destination is a page position. In PDF/UA mode it is a GoTo action: `/D` is the page destination, so
+        // viewers navigate, and `/SD` the structure destination (ISO 14289-2 8.8), the element of the block at
+        // that place with the same position. The key is `/Dest` or `/A` accordingly.
+        let dest = |(page, y, elem): (usize, f32, u32)| {
+            let d = format!("[{} 0 R /XYZ 0 {:.2} null]", first_page + 2 * page + 1, y);
+            if self.ua {
+                format!("/A << /S /GoTo /D {d} /SD [{} 0 R /XYZ 0 {:.2} null] >>", ids[elem as usize], y)
+            } else {
+                format!("/Dest {d}")
+            }
+        };
         if !groups.is_empty() {
-            let anchors: BTreeMap<&str, (usize, f32)> = self
+            let anchors: BTreeMap<&str, (usize, f32, u32)> = self
                 .marks
                 .iter()
                 .filter_map(|m| match m.kind {
@@ -2051,12 +2959,13 @@ impl<'a> Layout<'a> {
                     .collect();
                 let target = match self.links[qs[0].link] {
                     Link::Uri(u) => format!("/A << /S /URI /URI {} >>", pdf_text_string(u)),
-                    Link::Anchor(n) => format!("/Dest {}", dest(anchors[n.as_str()])),
+                    Link::Anchor(n) => dest(anchors[n.as_str()]),
                 };
+                let ua_annot = if self.ua { format!(" /Contents {} /StructParent {}", self.link_contents[qs[0].link], self.pages.len() + k) } else { String::new() };
                 w.obj(
                     nav_first + k,
                     format!(
-                        "<< /Type /Annot /Subtype /Link /Rect [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] /QuadPoints [{}] /Border [0 0 0] {target} >>",
+                        "<< /Type /Annot /Subtype /Link /Rect [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] /QuadPoints [{}] /Border [0 0 0]{link_flags}{ua_annot} {target} >>",
                         points.trim_end()
                     )
                     .into_bytes(),
@@ -2127,16 +3036,73 @@ impl<'a> Layout<'a> {
                 if let (Some(f), Some(l)) = (n.first, n.last) {
                     d.push_str(&format!(" /First {} 0 R /Last {} 0 R /Count {}", id(f), id(l), n.count));
                 }
-                d.push_str(&format!(" /Dest {} >>", dest(*place)));
+                d.push_str(&format!(" {} >>", dest(*place)));
                 w.obj(id(i), d.into_bytes());
             }
         }
+        for (k, &(fill, stroke)) in self.gs.iter().enumerate() {
+            w.obj(first_gs + k, format!("<< /Type /ExtGState /ca {} /CA {} >>", svg::opacity(fill), svg::opacity(stroke)).into_bytes());
+        }
+        if let Some(id) = intent {
+            w.obj(
+                id,
+                format!("<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB) /Info (sRGB IEC61966-2.1) /DestOutputProfile {} 0 R >>", id + 1).into_bytes(),
+            );
+            let profile = icc::srgb_profile();
+            w.stream(id + 1, format!("<< /N 3 /Length {} >>", profile.len()), profile);
+        }
+        if self.ua {
+            let mcids: Vec<u32> = self.pages.iter().map(|p| p.mcid).collect();
+            tagged::write(
+                &mut w,
+                &tagged::Input {
+                    recs: &recs,
+                    ids: &ids,
+                    alts: &self.alts,
+                    mcids: &mcids,
+                    root: ua_first,
+                    first_page,
+                    annots: &annot_keys,
+                    next_key: ex.next_key,
+                },
+            );
+        }
+        self.write_extras(&mut w, &ex, first_page);
         Ok(w.finish(info_id))
     }
 }
 
 fn deflate(data: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+}
+
+/// Writes the built-in face `f` as object `id` with its descriptor `desc`.
+fn write_builtin_font(w: &mut Writer, f: Font, id: usize, desc: usize) {
+    let m = f.metrics();
+    // ISO 32000-2 Table 109: FontDescriptor is required, also for the
+    // standard 14 fonts. FirstChar/LastChar/Widths cover WinAnsi 32..=255;
+    // codes this crate never emits (127..=159) have width 0.
+    let widths: String = m.widths[32..=255].iter().map(|w| format!("{w} ")).collect();
+    w.obj(
+        id,
+        format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 255 /Widths [{}] /FontDescriptor {} 0 R >>",
+            f.base_name(),
+            widths,
+            desc
+        )
+        .into_bytes(),
+    );
+    let flags = if matches!(f, Font::Courier | Font::CourierBold) { 33 } else { 32 }; // FixedPitch? + Nonsymbolic
+    w.obj(
+        desc,
+        format!(
+            "<< /Type /FontDescriptor /FontName /{} /Flags {} /FontBBox [{} {} {} {}] /ItalicAngle {} /Ascent {} /Descent {} /CapHeight {} /StemV {} /MissingWidth 0 >>",
+            f.base_name(), flags, m.bbox[0], m.bbox[1], m.bbox[2], m.bbox[3],
+            m.italic_angle, m.ascent, m.descent, m.cap_height, m.stem_v
+        )
+        .into_bytes(),
+    );
 }
 
 /// Greedy word wrap; hard-breaks words wider than `max_w`. Returns between 1 and `max_lines` lines
@@ -2265,6 +3231,26 @@ mod tests {
         let mut limits = Limits::default();
         limits.max_content_bytes = cap;
         Layout::new(Vec::new(), limits)
+    }
+
+    /// An SVG is appended element by element through `append`, so the page buffer never passes the cap: the
+    /// write that exactly fills it fits, one byte less fails, and nothing is written past the cap on the way.
+    #[test]
+    fn an_svg_never_writes_past_the_content_cap() {
+        let rects = r#"<rect width="1" height="1" stroke="red" fill-opacity="0.5"/>"#.repeat(300);
+        let svg = Svg::parse(format!(r#"<svg viewBox="0 0 10 10">{rects}</svg>"#).as_bytes()).unwrap();
+        let mut lay = capped(1 << 20);
+        lay.svg(&svg, 100.0).unwrap();
+        let n = lay.content_total();
+        assert!(n > 10_000);
+        let mut lay = capped(n);
+        lay.svg(&svg, 100.0).unwrap();
+        assert_eq!(lay.content_total(), n);
+        for cap in [0, 1, 40, 500, n / 2, n - 1] {
+            let mut lay = capped(cap.max(1));
+            assert!(matches!(lay.svg(&svg, 100.0), Err(Error::TooLarge(_))), "cap {cap}");
+            assert!(lay.content_total() <= cap.max(1), "cap {cap}: {} bytes written", lay.content_total());
+        }
     }
 
     /// A line is checked before it is written: a failed write leaves the page buffer untouched, so the buffer

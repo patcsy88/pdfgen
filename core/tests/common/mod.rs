@@ -22,6 +22,7 @@ const STD14: [&str; 14] = [
     "Courier-BoldOblique", "Symbol", "ZapfDingbats",
 ];
 
+#[derive(Clone)]
 struct Row {
     key: String,
     types: String,
@@ -88,8 +89,24 @@ fn load_models() -> HashMap<String, Model> {
             out.insert(name.clone(), Model { name, rows });
         }
     }
+    // Arlington models a widget annotation and a form field apart, but a field with one widget is one dictionary
+    // holding the keys of both (ISO 32000-2 12.7.4.1). `AnnotWidget+FieldTx` and the like are the two models in one:
+    // the field's row wins for a key both define (`Ff`, `Parent`, `Kids`, `T`, `TU`).
+    if let Some(widget) = out.get("AnnotWidget").map(|m| m.rows.clone()) {
+        for f in MERGED_FIELDS {
+            let Some(field) = out.get(f) else { continue };
+            let mut rows = field.rows.clone();
+            rows.extend(widget.iter().filter(|w| !field.rows.iter().any(|r| r.key == w.key)).cloned());
+            let name = format!("AnnotWidget+{f}");
+            out.insert(name.clone(), Model { name, rows });
+        }
+    }
     out
 }
+
+/// The field models that merge with `AnnotWidget`, in a fixed order (ties between equally fitting models go to the
+/// first).
+const MERGED_FIELDS: [&str; 7] = ["Field", "FieldTx", "FieldBtnPush", "FieldBtnCheckbox", "FieldBtnRadio", "FieldChoice", "FieldSig"];
 
 /// Splits on `sep` outside (), [].
 fn split_top(s: &str, sep: char) -> Vec<&str> {
@@ -274,6 +291,10 @@ enum V {
     S(String),
     /// Indeterminate: missing operand or unsupported predicate.
     U,
+    /// A clause conditioned on a version other than this one (`fn:IsPDFVersion(1.1, ...)` under PDF 2.0): it does
+    /// not apply. In a validity predicate (possible values, special cases) it is vacuously true and drops out of
+    /// `&&` and `||`; in a `Required` predicate it is false.
+    NA,
 }
 
 fn to_v(o: &Object) -> V {
@@ -332,6 +353,8 @@ impl<'a> Cx<'a> {
         if seg == "*" {
             // A wildcard segment (`AP::N::*`) names any entry that is present.
             return match o {
+                // A stream's own keys (`Length`, `Filter`) are not entries of a subdictionary.
+                Object::Stream(_) => None,
                 Object::Array(a) => a.iter().find_map(|x| self.deref(x)),
                 o => dict_of(o)?.iter().find_map(|(_, x)| self.deref(x)),
             };
@@ -401,6 +424,8 @@ impl<'a> Cx<'a> {
             E::Bin(op, l, r) => {
                 let (l, r) = (self.ev(l)?, self.ev(r)?);
                 Ok(match (op.as_str(), &l, &r) {
+                    ("&&" | "||", V::NA, other) | ("&&" | "||", other, V::NA) => other.clone(),
+                    (_, V::NA, _) | (_, _, V::NA) => V::NA,
                     ("&&", V::B(false), _) | ("&&", _, V::B(false)) => V::B(false),
                     ("&&", V::B(true), V::B(true)) => V::B(true),
                     ("||", V::B(true), _) | ("||", _, V::B(true)) => V::B(true),
@@ -438,13 +463,13 @@ impl<'a> Cx<'a> {
             },
             ("fn:SinceVersion", 1) => V::B(PDF_VERSION >= ver(0)?),
             ("fn:SinceVersion", 2) if PDF_VERSION >= ver(0)? => self.ev(&args[1])?,
-            ("fn:SinceVersion", 2) => V::B(false),
+            ("fn:SinceVersion", 2) => V::NA,
             ("fn:BeforeVersion", 1) => V::B(PDF_VERSION < ver(0)?),
             ("fn:BeforeVersion", 2) if PDF_VERSION < ver(0)? => self.ev(&args[1])?,
-            ("fn:BeforeVersion", 2) => V::B(false),
+            ("fn:BeforeVersion", 2) => V::NA,
             ("fn:IsPDFVersion", 1) => V::B(PDF_VERSION == ver(0)?),
             ("fn:IsPDFVersion", 2) if PDF_VERSION == ver(0)? => self.ev(&args[1])?,
-            ("fn:IsPDFVersion", 2) => V::B(false),
+            ("fn:IsPDFVersion", 2) => V::NA,
             // No extensions are declared, so extension-only rules never apply.
             ("fn:Extension", 1 | 2) => V::B(false),
             // `fn:Ignore(cond)` only says when a value is not checked; nothing else is required of it.
@@ -504,6 +529,27 @@ impl<'a> Cx<'a> {
             {
                 V::B(false)
             }
+            // A page has structure content items when its content stream holds a marked-content sequence with an
+            // MCID (an object reference needs the annotation's own `StructParent`, which this crate always writes).
+            ("fn:PageContainsStructContentItems", 0) => {
+                let d = dict_of(self.cur).ok_or("PageContainsStructContentItems outside a page")?;
+                let mut streams = Vec::new();
+                match d.get(b"Contents").ok().and_then(|c| self.deref(c)) {
+                    Some(Object::Array(a)) => streams.extend(a.iter().filter_map(|x| self.deref(x))),
+                    Some(o) => streams.push(o),
+                    None => {}
+                }
+                V::B(streams.iter().any(|o| match o {
+                    Object::Stream(s) => {
+                        let c = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+                        c.windows(5).any(|w| w == b"/MCID")
+                    }
+                    _ => false,
+                }))
+            }
+            // An image is a structure content item when an object reference names it. This crate tags images as
+            // marked content (`MCR`) and never writes an `OBJR` for an image, only for link annotations.
+            ("fn:ImageIsStructContentItem", 0) => V::B(false),
             _ => return Err(format!("unsupported predicate {name} with {n} argument(s)")),
         })
     }
@@ -511,8 +557,19 @@ impl<'a> Cx<'a> {
     /// Evaluates a predicate cell that must hold; `Err` explains why it does not.
     fn holds(&self, src: &str) -> Result<(), String> {
         match self.ev(&parse(src)?)? {
+            V::NA => Ok(()),
             V::B(true) => Ok(()),
             V::B(false) => Err(format!("violates `{src}`")),
+            v => Err(format!("cannot decide `{src}` (got {v:?})")),
+        }
+    }
+
+    /// Evaluates a predicate that says what is valid (a possible value): a version-conditioned clause that does
+    /// not apply to PDF 2.0 is vacuously true, as in a requirement of an older version that no longer binds.
+    fn valid(&self, src: &str) -> Result<bool, String> {
+        match self.ev(&parse(src)?)? {
+            V::B(b) => Ok(b),
+            V::NA => Ok(true),
             v => Err(format!("cannot decide `{src}` (got {v:?})")),
         }
     }
@@ -523,6 +580,8 @@ impl<'a> Cx<'a> {
             "FALSE" | "" => Ok(false),
             _ => match self.ev(&parse(src)?)? {
                 V::B(b) => Ok(b),
+                // A condition that applies only to another version is not met.
+                V::NA => Ok(false),
                 v => Err(format!("cannot decide `{src}` (got {v:?})")),
             },
         }
@@ -566,6 +625,8 @@ struct Walker<'a> {
     size: usize,
     errs: Vec<String>,
     seen: HashSet<(ObjectId, String)>,
+    /// Number and name tree nodes reached (they are checked by `tree`, not against a model).
+    tree_nodes: std::cell::RefCell<Vec<ObjectId>>,
 }
 
 impl<'a> Walker<'a> {
@@ -573,7 +634,15 @@ impl<'a> Walker<'a> {
         self.doc.dereference(o).ok().map(|x| x.1).filter(|x| !matches!(x, Object::Null))
     }
 
-    fn visit(&mut self, c: Child<'a>, parents: &mut Vec<&'a Object>) {
+    fn visit(&mut self, mut c: Child<'a>, parents: &mut Vec<&'a Object>) {
+        // A widget annotation is also a form field when it has a field's keys: check it against the merged models.
+        let is_widget = dict_of(c.obj).is_some_and(|d| d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Widget".as_slice()));
+        if is_widget && c.cands.iter().any(|n| n == "AnnotWidget" || n.starts_with("Field")) {
+            let merged: Vec<String> = MERGED_FIELDS.iter().map(|f| format!("AnnotWidget+{f}")).filter(|n| self.models.contains_key(n)).collect();
+            if !merged.is_empty() {
+                c.cands = merged;
+            }
+        }
         let vendored: Vec<&'a Model> = c.cands.iter().filter_map(|n| self.models.get(n)).collect();
         let model = match vendored.len() {
             0 => {
@@ -581,14 +650,35 @@ impl<'a> Walker<'a> {
                 return;
             }
             1 => vendored[0],
-            // Several possible models (e.g. page tree node vs page): the one the
-            // object satisfies; if none does, the closest one reports its errors.
-            _ => *vendored.iter().min_by_key(|m| self.check(c.obj, m, &c.path, parents).0.len()).unwrap(),
+            // Several possible models (e.g. page tree node vs page): the one the object satisfies; if none does,
+            // the closest one reports its errors. Models that fit equally well are told apart by how well the
+            // linked children fit their own first model (a structure destination and a page destination differ
+            // only in what element 0 is).
+            _ => {
+                let own: Vec<usize> = vendored.iter().map(|m| self.check(c.obj, m, &c.path, parents).0.len()).collect();
+                let best = *own.iter().min().unwrap();
+                let tied: Vec<&&Model> = vendored.iter().zip(&own).filter(|(_, n)| **n == best).map(|(m, _)| m).collect();
+                **tied
+                    .iter()
+                    .min_by_key(|m| {
+                        self.check(c.obj, m, &c.path, parents)
+                            .1
+                            .iter()
+                            .map(|k| k.cands.iter().filter_map(|n| self.models.get(n)).map(|km| self.check(k.obj, km, &k.path, parents).0.len()).min().unwrap_or(0))
+                            .sum::<usize>()
+                    })
+                    .unwrap()
+            }
         };
         if let Some(id) = c.id {
             if !self.seen.insert((id, model.name.clone())) {
                 return;
             }
+        }
+        // `_UniversalDictionary` and `_UniversalArray` stand for any object (an `OBJR` may name any annotation or
+        // form): nothing is checked inside, the object has its own model where it is used.
+        if model.name.starts_with("_Universal") {
+            return;
         }
         let (errs, kids) = self.check(c.obj, model, &c.path, parents);
         self.errs.extend(errs);
@@ -597,6 +687,80 @@ impl<'a> Walker<'a> {
             self.visit(k, parents);
         }
         parents.pop();
+    }
+
+    /// Expands a node of a number tree (`numbers`) or name tree (ISO 32000-2 7.9.6/7.9.7): Arlington has no model
+    /// for the nodes, only the value models in the row's link. Checks the node's keys, that exactly one of `Kids`
+    /// and the leaf array is present, `Limits` (absent on the root, matching the keys on a leaf), and that the
+    /// keys ascend; every value becomes a child to check against `cands`.
+    #[allow(clippy::too_many_arguments)]
+    fn tree(&self, node: &'a Object, id: Option<ObjectId>, numbers: bool, cands: &[String], path: &str, depth: usize, errs: &mut Vec<String>, kids: &mut Vec<Child<'a>>) {
+        // The node is checked here, not against a model, but it has been reached.
+        self.tree_nodes.borrow_mut().extend(id);
+        let Some(d) = dict_of(node) else {
+            errs.push(format!("{path}: tree node is not a dictionary"));
+            return;
+        };
+        if depth > 8 {
+            errs.push(format!("{path}: tree is deeper than 8 levels"));
+            return;
+        }
+        let leaf: &[u8] = if numbers { b"Nums" } else { b"Names" };
+        for (k, _) in d.iter() {
+            if k.as_slice() != leaf && k.as_slice() != b"Kids" && k.as_slice() != b"Limits" {
+                errs.push(format!("{path}/{}: key not defined in a tree node", String::from_utf8_lossy(k)));
+            }
+        }
+        let (has_kids, has_leaf) = (d.has(b"Kids"), d.has(leaf));
+        if has_kids == has_leaf {
+            errs.push(format!("{path}: a tree node holds exactly one of Kids and {}", String::from_utf8_lossy(leaf)));
+        }
+        let limits = d.get(b"Limits").ok().and_then(|l| self.deref(l)).and_then(|l| l.as_array().ok());
+        if (depth == 0 && limits.is_some()) || (depth > 0 && limits.is_none()) {
+            errs.push(format!("{path}: Limits is {} on a {} node", if depth == 0 { "present" } else { "missing" }, if depth == 0 { "root" } else { "non-root" }));
+        }
+        if let Some(Object::Array(a)) = d.get(b"Kids").ok().and_then(|k| self.deref(k)) {
+            for (j, kid) in a.iter().enumerate() {
+                match self.deref(kid) {
+                    Some(n) if matches!(kid, Object::Reference(_)) => {
+                        let id = if let Object::Reference(r) = kid { Some(*r) } else { None };
+                        self.tree(n, id, numbers, cands, &format!("{path}/Kids/{j}"), depth + 1, errs, kids)
+                    }
+                    _ => errs.push(format!("{path}/Kids/{j}: must be an indirect reference to a tree node")),
+                }
+            }
+        }
+        let Some(Object::Array(pairs)) = d.get(leaf).ok().and_then(|k| self.deref(k)) else { return };
+        if pairs.len() % 2 != 0 {
+            errs.push(format!("{path}/{}: {} entries is not a multiple of 2", String::from_utf8_lossy(leaf), pairs.len()));
+        }
+        let mut prev: Option<(i64, Vec<u8>)> = None;
+        let (mut first, mut last) = (None, None);
+        for pair in pairs.chunks_exact(2) {
+            let key = match (&pair[0], numbers) {
+                (Object::Integer(i), true) => (*i, Vec::new()),
+                (Object::String(s, _), false) => (0, s.clone()),
+                (k, _) => {
+                    errs.push(format!("{path}: tree key {k:?} has the wrong type"));
+                    continue;
+                }
+            };
+            if prev.as_ref().is_some_and(|p| *p >= key) {
+                errs.push(format!("{path}: tree keys do not ascend at {key:?}"));
+            }
+            first.get_or_insert_with(|| pair[0].clone());
+            last = Some(pair[0].clone());
+            if let Some(v) = self.deref(&pair[1]) {
+                let id = if let Object::Reference(id) = &pair[1] { Some(*id) } else { None };
+                kids.push(Child { obj: v, id, cands: cands.to_vec(), path: format!("{path}/{}/{:?}", String::from_utf8_lossy(leaf), key.0) });
+            }
+            prev = Some(key);
+        }
+        if let (Some(l), Some(f), Some(la)) = (limits, first, last) {
+            if l.len() != 2 || l[0] != f || l[1] != la {
+                errs.push(format!("{path}: Limits {l:?} do not match the first and last keys"));
+            }
+        }
     }
 
     fn possible(&self, c: &Cx, pv: &str, val: &Object) -> Result<(), String> {
@@ -615,7 +779,7 @@ impl<'a> Walker<'a> {
                     return Err(format!("value {v:?} must be {req} because `{cond}`"));
                 }
             } else if item.starts_with("fn:Eval(") {
-                ok |= c.truth(item)?;
+                ok |= c.valid(item)?;
             } else if let Some(lit) = unwrap_ver(item) {
                 if lit.starts_with(['[', '(']) || lit.starts_with("fn:") {
                     return Err(format!("unsupported possible value `{item}`"));
@@ -715,6 +879,11 @@ impl<'a> Walker<'a> {
                     .map(String::from)
                     .collect();
                 if !cands.is_empty() {
+                    if matches!(ty, "number-tree" | "name-tree") {
+                        let node = if let Object::Reference(id) = raw { Some(*id) } else { None };
+                        self.tree(val, node, ty == "number-tree", &cands, &p, 0, &mut errs, &mut kids);
+                        continue;
+                    }
                     let id = if let Object::Reference(id) = raw { Some(*id) } else { None };
                     kids.push(Child { obj: val, id, cands, path: p });
                 } else if !matches!(ty, "rectangle" | "matrix") {
@@ -762,11 +931,12 @@ pub fn arlington_errors(bytes: &[u8]) -> Vec<String> {
         errs.push(format!("header is not %PDF-2.0 (lopdf read {:?})", doc.version));
     }
     let trailer = Object::Dictionary(doc.trailer.clone());
-    let mut w = Walker { doc: &doc, models: &models, trailer: &trailer, size: bytes.len(), errs, seen: HashSet::new() };
+    let mut w = Walker { doc: &doc, models: &models, trailer: &trailer, size: bytes.len(), errs, seen: HashSet::new(), tree_nodes: Default::default() };
     let root = Child { obj: &trailer, id: None, cands: vec!["FileTrailer".into()], path: "trailer".into() };
     w.visit(root, &mut Vec::new());
     // Objects the walk never reached were never checked against any model.
-    let reached: HashSet<ObjectId> = w.seen.iter().map(|(id, _)| *id).collect();
+    let mut reached: HashSet<ObjectId> = w.seen.iter().map(|(id, _)| *id).collect();
+    reached.extend(w.tree_nodes.borrow().iter().copied());
     for id in doc.objects.keys().filter(|id| !reached.contains(id)) {
         w.errs.push(format!("object {} {} R is not reachable from the trailer, so it was not checked", id.0, id.1));
     }
@@ -778,4 +948,189 @@ pub fn assert_conformant(name: &str, bytes: &[u8]) {
     let mut errs = arlington_errors(bytes);
     errs.extend(content::content_errors(bytes));
     assert!(errs.is_empty(), "{name}: {} conformance violation(s):\n  {}", errs.len(), errs.join("\n  "));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Helpers shared by the annotation and form tests
+// ---------------------------------------------------------------------------------------------------------
+
+/// `qpdf --check` on `bytes`, written to `target/test-pdfs/<name>.pdf`.
+pub fn qpdf_check(name: &str, bytes: &[u8]) {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/test-pdfs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.pdf"));
+    std::fs::write(&path, bytes).unwrap();
+    let r = std::process::Command::new("qpdf").args(["--check", path.to_str().unwrap()]).output().expect("qpdf must be installed");
+    assert!(r.status.success(), "qpdf --check failed for {name}: {}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+}
+
+/// Arlington and content-stream conformance plus `qpdf --check`.
+pub fn check_all(name: &str, bytes: &[u8]) {
+    assert_conformant(name, bytes);
+    qpdf_check(name, bytes);
+}
+
+pub fn load(bytes: &[u8]) -> Document {
+    Document::load_mem(bytes).expect("lopdf loads the PDF")
+}
+
+/// Follows a reference.
+pub fn deref<'a>(d: &'a Document, o: &'a Object) -> &'a Object {
+    match o {
+        Object::Reference(id) => d.get_object(*id).expect("reference resolves"),
+        o => o,
+    }
+}
+
+pub fn num(o: &Object) -> f32 {
+    match o {
+        Object::Integer(i) => *i as f32,
+        Object::Real(r) => *r,
+        other => panic!("expected a number, got {other:?}"),
+    }
+}
+
+pub fn nums(d: &Document, o: &Object) -> Vec<f32> {
+    deref(d, o).as_array().expect("an array").iter().map(|x| num(deref(d, x))).collect()
+}
+
+pub fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.011
+}
+
+/// The name a `Name` object holds.
+pub fn name(o: &Object) -> String {
+    String::from_utf8_lossy(o.as_name().expect("a name")).into_owned()
+}
+
+/// `(id, dictionary)` of each entry of the `/Annots` of 1-based page `n`, in order.
+pub fn page_annots(d: &Document, n: u32) -> Vec<(ObjectId, Dictionary)> {
+    let page = d.get_object(d.get_pages()[&n]).unwrap().as_dict().unwrap();
+    match page.get(b"Annots") {
+        Ok(a) => deref(d, a)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let id = r.as_reference().expect("Annots holds references");
+                (id, d.get_object(id).unwrap().as_dict().unwrap().clone())
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The annotations of page `n` whose `/Subtype` is `subtype`.
+pub fn annots_of(d: &Document, n: u32, subtype: &str) -> Vec<Dictionary> {
+    page_annots(d, n).into_iter().map(|(_, a)| a).filter(|a| name(a.get(b"Subtype").unwrap()) == subtype).collect()
+}
+
+/// The decompressed content of a stream object (or the stream the reference names).
+pub fn stream_text(d: &Document, o: &Object) -> String {
+    match deref(d, o) {
+        Object::Stream(s) => String::from_utf8_lossy(&s.decompressed_content().unwrap_or_else(|_| s.content.clone())).into_owned(),
+        other => panic!("expected a stream, got {other:?}"),
+    }
+}
+
+pub fn catalog(d: &Document) -> Dictionary {
+    let root = d.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    d.get_object(root).unwrap().as_dict().unwrap().clone()
+}
+
+/// Every object reference (`OBJR`) in the structure tree: `(element, its /S, annotation object, page object)`.
+pub fn objr_refs(d: &Document) -> Vec<(ObjectId, String, ObjectId, ObjectId)> {
+    let mut out = Vec::new();
+    for (id, o) in &d.objects {
+        let Ok(dict) = o.as_dict() else { continue };
+        if dict.get(b"Type").ok().and_then(|t| t.as_name().ok()) != Some(b"StructElem".as_slice()) {
+            continue;
+        }
+        let kids: Vec<&Object> = match dict.get(b"K") {
+            Ok(Object::Array(a)) => a.iter().collect(),
+            Ok(o) => vec![o],
+            Err(_) => vec![],
+        };
+        for k in kids {
+            if let Object::Dictionary(kd) = k {
+                if kd.get(b"Type").ok().and_then(|t| t.as_name().ok()) == Some(b"OBJR".as_slice()) {
+                    out.push((*id, name(dict.get(b"S").unwrap()), kd.get(b"Obj").unwrap().as_reference().unwrap(), kd.get(b"Pg").unwrap().as_reference().unwrap()));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The parent tree's entries that are a single element (the annotation keys): `key -> element`.
+pub fn parent_tree_elements(d: &Document) -> std::collections::BTreeMap<i64, ObjectId> {
+    let root = d.get_object(catalog(d).get(b"StructTreeRoot").unwrap().as_reference().unwrap()).unwrap().as_dict().unwrap().clone();
+    let tree = deref(d, root.get(b"ParentTree").unwrap()).as_dict().unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    let nums = tree.get(b"Nums").unwrap().as_array().unwrap();
+    for pair in nums.chunks(2) {
+        if let Object::Reference(r) = &pair[1] {
+            out.insert(pair[0].as_i64().unwrap(), *r);
+        }
+    }
+    out
+}
+
+/// `/S` of each child of the `Document` element, in order, with its object id.
+pub fn document_children(d: &Document) -> Vec<(ObjectId, String)> {
+    let root = d.get_object(catalog(d).get(b"StructTreeRoot").unwrap().as_reference().unwrap()).unwrap().as_dict().unwrap().clone();
+    let doc_id = match root.get(b"K").unwrap() {
+        Object::Array(a) => a[0].as_reference().unwrap(),
+        o => o.as_reference().unwrap(),
+    };
+    let doc = d.get_object(doc_id).unwrap().as_dict().unwrap();
+    doc.get(b"K")
+        .map(|k| k.as_array().unwrap().iter().map(|r| r.as_reference().unwrap()).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| (id, name(d.get_object(id).unwrap().as_dict().unwrap().get(b"S").unwrap())))
+        .collect()
+}
+
+/// Object numbers the font resources of the pages reach, transitively (a Type0 font, its descendant, descriptor,
+/// font file and `ToUnicode` map).
+pub fn font_objects(doc: &Document) -> std::collections::BTreeSet<ObjectId> {
+    fn refs(o: &Object, out: &mut Vec<ObjectId>) {
+        match o {
+            Object::Reference(r) => out.push(*r),
+            Object::Array(a) => a.iter().for_each(|x| refs(x, out)),
+            Object::Dictionary(d) => d.iter().for_each(|(_, x)| refs(x, out)),
+            Object::Stream(s) => s.dict.iter().for_each(|(_, x)| refs(x, out)),
+            _ => {}
+        }
+    }
+    let mut todo = Vec::new();
+    for pid in doc.get_pages().values() {
+        let page = doc.get_object(*pid).unwrap().as_dict().unwrap();
+        if let Some(fonts) = page.get(b"Resources").ok().and_then(|r| r.as_dict().ok()).and_then(|r| r.get(b"Font").ok()) {
+            refs(fonts, &mut todo);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = todo.pop() {
+        if seen.insert(id) {
+            refs(doc.get_object(id).unwrap(), &mut todo);
+        }
+    }
+    seen
+}
+
+/// The Arlington violations of `bytes` other than those inside the page font resources: the vendored models have
+/// none for Type0 and CID fonts (decisions 26 and 33 of the decision log).
+pub fn arlington_without_fonts(bytes: &[u8]) -> Vec<String> {
+    let doc = load(bytes);
+    let fonts = font_objects(&doc);
+    arlington_errors(bytes)
+        .into_iter()
+        .filter(|e| {
+            let unreached = e.strip_prefix("object ").and_then(|r| r.split(' ').next()).and_then(|n| n.parse::<u32>().ok());
+            !(e.contains("/Resources/Font/") || unreached.is_some_and(|n| fonts.iter().any(|f| f.0 == n)))
+        })
+        .collect()
 }

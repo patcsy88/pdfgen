@@ -68,11 +68,26 @@ final class Native {
     private final MethodHandle docAddPageBreak;
     private final MethodHandle docAddImageRaw;
     private final MethodHandle docAddImageJpeg;
+    private final MethodHandle docAddSvg;
+    private final MethodHandle docNameFont;
+    private final MethodHandle docAddHtml;
+    static final int HTML_BOOKMARKS = 1;
     private final MethodHandle tableNew;
     private final MethodHandle tableFree;
     private final MethodHandle tableSetHeader;
     private final MethodHandle tableAddRow;
     private final MethodHandle docAddTable;
+    private final MethodHandle docAddTableWithFont;
+    private final MethodHandle docSetPdfa;
+    private final MethodHandle docSetPdfua;
+    private final MethodHandle docHeadingLast;
+    private final MethodHandle docAltLast;
+    private final MethodHandle docArtifactLast;
+    private final MethodHandle docAnnotateLast;
+    private final MethodHandle docAddTextField;
+    private final MethodHandle docAddCheckbox;
+    private final MethodHandle docAddRadio;
+    private final MethodHandle docAddDropdown;
     private final MethodHandle docRender;
     private final MethodHandle bufferFree;
 
@@ -113,6 +128,11 @@ final class Native {
                 JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_LONG, JAVA_FLOAT));
         docAddImageJpeg = handle("pdfgen_doc_add_image_jpeg",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, JAVA_FLOAT));
+        docAddSvg = handle("pdfgen_doc_add_svg",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, JAVA_FLOAT));
+        docNameFont = handle("pdfgen_doc_name_font", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
+        docAddHtml = handle("pdfgen_doc_add_html",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, JAVA_INT));
         tableNew = handle("pdfgen_table_new", FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_LONG, JAVA_FLOAT));
         tableFree = handle("pdfgen_table_free", FunctionDescriptor.ofVoid(ADDRESS));
         tableSetHeader = handle("pdfgen_table_set_header",
@@ -120,6 +140,23 @@ final class Native {
         tableAddRow = handle("pdfgen_table_add_row",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG));
         docAddTable = handle("pdfgen_doc_add_table", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        docAddTableWithFont = handle("pdfgen_doc_add_table_with_font",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
+        docSetPdfa = handle("pdfgen_doc_set_pdfa", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        docSetPdfua = handle("pdfgen_doc_set_pdfua", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        docHeadingLast = handle("pdfgen_doc_heading_last", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        docAltLast = handle("pdfgen_doc_alt_last", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        docArtifactLast = handle("pdfgen_doc_artifact_last", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+        docAnnotateLast = handle("pdfgen_doc_annotate_last",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
+        docAddTextField = handle("pdfgen_doc_add_text_field", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT, ADDRESS));
+        docAddCheckbox = handle("pdfgen_doc_add_checkbox", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_FLOAT, JAVA_INT, ADDRESS));
+        docAddRadio = handle("pdfgen_doc_add_radio", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_FLOAT, JAVA_INT, ADDRESS));
+        docAddDropdown = handle("pdfgen_doc_add_dropdown", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG, JAVA_INT, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT, ADDRESS));
         docRender = handle("pdfgen_doc_render", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
         bufferFree = handle("pdfgen_buffer_free", FunctionDescriptor.ofVoid(ADDRESS, JAVA_LONG));
     }
@@ -291,6 +328,30 @@ final class Native {
         }
     }
 
+    int docAddSvg(MemorySegment doc, MemorySegment data, long len, float widthPt) {
+        try {
+            return (int) docAddSvg.invokeExact(doc, data, len, widthPt);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docNameFont(MemorySegment doc, MemorySegment name, int font) {
+        try {
+            return (int) docNameFont.invokeExact(doc, name, font);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddHtml(MemorySegment doc, MemorySegment html, long len, int flags) {
+        try {
+            return (int) docAddHtml.invokeExact(doc, html, len, flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     MemorySegment tableNew(MemorySegment widths, long count, float fontSize) {
         try {
             return (MemorySegment) tableNew.invokeExact(widths, count, fontSize);
@@ -326,6 +387,99 @@ final class Native {
     int docAddTable(MemorySegment doc, MemorySegment table) {
         try {
             return (int) docAddTable.invokeExact(doc, table);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddTableWithFont(MemorySegment doc, MemorySegment table, int font) {
+        try {
+            return (int) docAddTableWithFont.invokeExact(doc, table, font);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docSetPdfa(MemorySegment doc, int level) {
+        try {
+            return (int) docSetPdfa.invokeExact(doc, level);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docSetPdfua(MemorySegment doc, int level) {
+        try {
+            return (int) docSetPdfua.invokeExact(doc, level);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docHeadingLast(MemorySegment doc, int level) {
+        try {
+            return (int) docHeadingLast.invokeExact(doc, level);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAltLast(MemorySegment doc, MemorySegment text) {
+        try {
+            return (int) docAltLast.invokeExact(doc, text);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docArtifactLast(MemorySegment doc) {
+        try {
+            return (int) docArtifactLast.invokeExact(doc);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAnnotateLast(MemorySegment doc, int kind, MemorySegment contents) {
+        try {
+            return (int) docAnnotateLast.invokeExact(doc, kind, contents);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddTextField(MemorySegment doc, MemorySegment name, MemorySegment value, float widthPt, float heightPt,
+            int flags, MemorySegment tooltip) {
+        try {
+            return (int) docAddTextField.invokeExact(doc, name, value, widthPt, heightPt, flags, tooltip);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddCheckbox(MemorySegment doc, MemorySegment name, int checked, float sizePt, int flags,
+            MemorySegment tooltip) {
+        try {
+            return (int) docAddCheckbox.invokeExact(doc, name, checked, sizePt, flags, tooltip);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddRadio(MemorySegment doc, MemorySegment group, MemorySegment exportValue, int selected, float sizePt,
+            int flags, MemorySegment tooltip) {
+        try {
+            return (int) docAddRadio.invokeExact(doc, group, exportValue, selected, sizePt, flags, tooltip);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddDropdown(MemorySegment doc, MemorySegment name, MemorySegment options, long count, int selected,
+            float widthPt, float heightPt, int flags, MemorySegment tooltip) {
+        try {
+            return (int) docAddDropdown.invokeExact(doc, name, options, count, selected, widthPt, heightPt, flags,
+                    tooltip);
         } catch (Throwable t) {
             throw rethrow(t);
         }

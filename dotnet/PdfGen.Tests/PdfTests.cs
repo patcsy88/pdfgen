@@ -690,6 +690,115 @@ public class PdfTests
         Assert.Equal(pdf, doc.Render());
     }
 
+    private const string Svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\">" +
+        "<rect x=\"10\" y=\"5\" width=\"30\" height=\"20\" fill=\"#f00\" fill-opacity=\"0.5\"/>" +
+        "<path d=\"M0 0 L100 50\" stroke=\"blue\"/><text x=\"5\" y=\"45\" font-size=\"8\">Hi</text></svg>";
+
+    [Fact]
+    public void SvgIsDrawnAsVectorOperatorsNotAnImage()
+    {
+        using var doc = new PdfDocument();
+        Assert.Same(doc, doc.AddSvg(Svg, 200f));
+        var path = CheckValid("dotnet_svg.pdf", doc.Render());
+        var text = QdfText(path);
+        // A 100 x 50 viewBox at 200 pt is 200 x 100 pt, clipped at the top margin (y 792 - 100).
+        Assert.Contains("50 692 200 100 re W n", text);
+        Assert.Contains("2 0 0 -2 50 792 cm", text);
+        Assert.Contains("1 0 0 rg", text);
+        Assert.Contains("0 0 1 RG", text);
+        Assert.Contains("0 0 m\n100 50 l\nB", text.Replace("\r\n", "\n")); // an open path is filled as well as stroked
+        Assert.Contains("(Hi) Tj", text);
+        Assert.Contains("/Type /ExtGState", text);
+        Assert.DoesNotContain("/Subtype /Image", text);
+        Assert.Equal(1, PageCount(path));
+    }
+
+    [Fact]
+    public void SvgStringAndBytesGiveTheSameDocument()
+    {
+        using var a = new PdfDocument();
+        a.AddSvg(Svg, 120f);
+        using var b = new PdfDocument();
+        b.AddSvg(Encoding.UTF8.GetBytes(Svg), 120f);
+        Assert.Equal(a.Render(), b.Render());
+        Assert.Equal(a.Render(), a.Render());
+    }
+
+    [Fact]
+    public void SvgStringIsSentAsUtf8()
+    {
+        using var doc = new PdfDocument();
+        doc.AddSvg("<svg viewBox=\"0 0 100 20\"><text x=\"1\" y=\"15\" font-size=\"10\">caf\u00e9 \u4e2d</text></svg>", 100f);
+        var text = QdfText(CheckValid("dotnet_svg_utf8.pdf", doc.Render()));
+        // The WinAnsi byte E9 (qdf is read as Latin-1) and `?` for a character outside WinAnsi.
+        Assert.Contains("(caf\u00e9 ?) Tj", text);
+    }
+
+    [Fact]
+    public void RejectedSvgThrowsWithTheLineAndFeatureAndChangesNothing()
+    {
+        using var doc = new PdfDocument();
+        doc.AddText("kept", PdfFont.Helvetica, 12f);
+        var before = doc.Render();
+
+        var ex = Assert.Throws<PdfException>(() => doc.AddSvg("<svg viewBox=\"0 0 10 10\">\n<linearGradient id=\"g\"/></svg>", 100f));
+        Assert.Equal(-4, ex.Code);
+        Assert.Contains("line 2", ex.Message);
+        Assert.Contains("linearGradient", ex.Message);
+        ex = Assert.Throws<PdfException>(() => doc.AddSvg("<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\" fill=\"url(#g)\"/></svg>", 100f));
+        Assert.Contains("paint server", ex.Message);
+        ex = Assert.Throws<PdfException>(() => doc.AddSvg("<!DOCTYPE svg [<!ENTITY x \"y\">]><svg viewBox=\"0 0 1 1\"/>", 100f));
+        Assert.Contains("DOCTYPE", ex.Message);
+        ex = Assert.Throws<PdfException>(() => doc.AddSvg(new byte[] { 0x3c, 0x73, 0xff }, 100f));
+        Assert.Contains("UTF-8", ex.Message);
+        ex = Assert.Throws<PdfException>(() => doc.AddSvg(new byte[(8 << 20) + 1], 100f));
+        Assert.Equal(-4, ex.Code);
+        Assert.Contains("bytes", ex.Message);
+        Assert.Equal(before, doc.Render());
+    }
+
+    [Fact]
+    public void SvgBadWidthAndBadArgumentsThrow()
+    {
+        using var doc = new PdfDocument();
+        foreach (var w in new[] { 0f, -1f, float.NaN, float.PositiveInfinity })
+        {
+            var ex = Assert.Throws<PdfException>(() => doc.AddSvg(Svg, w));
+            Assert.Equal(-3, ex.Code);
+            Assert.Contains("svg width", ex.Message);
+        }
+        Assert.Throws<ArgumentNullException>(() => doc.AddSvg((string)null!, 100f));
+        Assert.Throws<ArgumentNullException>(() => doc.AddSvg((byte[])null!, 100f));
+        Assert.Throws<ArgumentException>(() => doc.AddSvg("<svg viewBox=\"0 0 1 1\">\ud800</svg>", 100f));
+    }
+
+    [Fact]
+    public void SvgBlocksCanBeLinkedAndNamedAndFlowLikeImages()
+    {
+        using var doc = new PdfDocument();
+        doc.AddBookmark("Figure", 1).AddAnchor("fig").AddSvg(Svg, 100f).LinkLastToUri("https://example.com/f");
+        doc.AddText("see the figure").LinkLastToAnchor("fig");
+        var text = QdfText(CheckValid("dotnet_svg_links.pdf", doc.Render()));
+        Assert.Equal(2, text.Split("/Subtype /Link").Length - 1);
+        Assert.Contains("/URI (https://example.com/f)", text);
+        Assert.Contains("/Outlines", text);
+
+        // 300 pt high and 8 pt apart: two to a page.
+        using var flow = new PdfDocument();
+        for (int i = 0; i < 5; i++) flow.AddSvg("<svg viewBox=\"0 0 400 300\"/>", 400f);
+        Assert.Equal(3, PageCount(CheckValid("dotnet_svg_flow.pdf", flow.Render())));
+    }
+
+    [Fact]
+    public void SvgOnADisposedDocumentThrows()
+    {
+        var doc = new PdfDocument();
+        doc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => doc.AddSvg(Svg, 100f));
+        Assert.Throws<ObjectDisposedException>(() => doc.AddSvg(Encoding.UTF8.GetBytes(Svg), 100f));
+    }
+
     [Fact]
     public void NullAndEmptyClearPageTextAndDefaultsRenderAsBefore()
     {
@@ -822,5 +931,613 @@ public class PdfTests
         Assert.Throws<ObjectDisposedException>(() => doc.SetPageText(PdfPageSlot.HeaderLeft, "x"));
         Assert.Throws<ObjectDisposedException>(() => doc.SetPageBandStyle(PdfBand.Header, PdfFont.Courier, 9f));
         Assert.Throws<ObjectDisposedException>(() => doc.SetPageNumbering(1, false));
+    }
+
+    private static PdfDocument BuildStressDoc(int worker, int iter)
+    {
+        var doc = new PdfDocument();
+        var tag = $"w{worker}-i{iter}";
+        doc.SetMetadata(PdfMetadataField.Title, $"Stress {tag}")
+           .SetMetadata(PdfMetadataField.Author, $"Worker {worker}")
+           .SetCreated(new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero))
+           .SetModified(new DateTimeOffset(2026, 1, 2, 3, 4, 6, TimeSpan.Zero))
+           .SetPageText(PdfPageSlot.HeaderLeft, $"header {tag}")
+           .SetPageText(PdfPageSlot.FooterCenter, $"footer {tag}")
+           .AddBookmark($"Section {tag}", 1)
+           .AddAnchor($"a{worker}-{iter}")
+           .AddText($"Title {tag}", PdfFont.HelveticaBold, 14f + worker)
+           .LinkLastToUri($"https://example.com/{worker}/{iter}");
+        for (int k = 0; k < 3 + iter % 4; k++)
+            doc.AddText($"Paragraph {k} of {tag}: " + string.Concat(Enumerable.Repeat("lorem ipsum ", 10 + worker)),
+                k % 2 == 0 ? PdfFont.Courier : PdfFont.Helvetica, 10f);
+        using (var table = new PdfTable(new[] { 80f, 120f, 80f }, 10f))
+        {
+            table.SetHeader("ID", "Name", "Amount");
+            for (int r = 0; r < 5 + iter % 5; r++)
+                table.AddRow($"{worker}.{iter}.{r}", $"row {r} {tag}", $"{(worker + 1) * (iter + 1) * (r + 1)}.00");
+            doc.AddTable(table);
+        }
+        var px = new byte[8 * 8 * 3];
+        for (int i = 0; i < px.Length; i++) px[i] = (byte)(i * 3 + worker * 7 + iter);
+        doc.AddRawImage(8, 8, 3, px, 60f)
+           .AddPageBreak()
+           .AddText($"last page {tag}", PdfFont.CourierBold, 12f);
+        return doc;
+    }
+
+    [Fact]
+    public void ConcurrentStressIsDeterministicIsolatedAndValid()
+    {
+        const int Workers = 8, Iters = 25;
+        var expected = new byte[Workers, Iters][];
+        for (int w = 0; w < Workers; w++)
+            for (int i = 0; i < Iters; i++)
+            {
+                using var d = BuildStressDoc(w, i);
+                expected[w, i] = d.Render();
+            }
+
+        var actual = new byte[Workers, Iters][];
+        var failures = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var start = new ManualResetEventSlim(false);
+        var threads = Enumerable.Range(0, Workers).Select(w => new Thread(() =>
+        {
+            try
+            {
+                start.Wait();
+                for (int i = 0; i < Iters; i++)
+                {
+                    var doc = BuildStressDoc(w, i);
+                    actual[w, i] = doc.Render();
+
+                    // Deliberate errors; each must carry this worker's own message.
+                    var token = $"tok-w{w}-i{i}";
+                    var ex = Assert.Throws<PdfException>(() =>
+                    {
+                        using var bad = new PdfDocument();
+                        bad.AddText("x").LinkLastToAnchor(token);
+                        bad.Render();
+                    });
+                    Assert.Equal(-4, ex.Code);
+                    Assert.Contains(token, ex.Message);
+
+                    ex = Assert.Throws<PdfException>(() => doc.AddBookmark("t", 100 + w));
+                    Assert.Equal(-3, ex.Code);
+                    Assert.False(string.IsNullOrEmpty(ex.Message));
+
+                    // Dispose while other workers are rendering.
+                    doc.Dispose();
+                    Assert.Throws<ObjectDisposedException>(() => doc.Render());
+                }
+            }
+            catch (Exception e) { failures.Enqueue($"worker {w}: {e}"); }
+        })).ToList();
+        threads.ForEach(t => t.Start());
+        start.Set();
+        threads.ForEach(t => t.Join());
+
+        Assert.True(failures.IsEmpty, string.Join("\n", failures));
+        for (int w = 0; w < Workers; w++)
+            for (int i = 0; i < Iters; i++)
+                Assert.True(expected[w, i].AsSpan().SequenceEqual(actual[w, i]), $"w{w} i{i} differs");
+
+        for (int w = 0; w < Workers; w++)
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, $"dotnet_stress_{w}.pdf");
+            File.WriteAllBytes(path, actual[w, w * 3 % Iters]);
+            var (exit, output) = Qpdf("--check", path);
+            File.Delete(path);
+            Assert.True(exit == 0, $"qpdf --check exited {exit}:\n{output}");
+        }
+    }
+
+    // PDF/A files are written to <repo>/dotnet/pdfa-output/ for veraPDF (CI validates that directory). They stay out
+    // of test-output/-style Arlington checks: the vendored models have no output intent and no CID fonts.
+    private static string PdfaOutput(string name)
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+        {
+            if (!File.Exists(Path.Combine(dir.FullName, "ffi", "tests", "fixtures", "pdfgen-test.ttf"))) continue;
+            var outDir = Path.Combine(dir.FullName, "dotnet", "pdfa-output");
+            Directory.CreateDirectory(outDir);
+            return Path.Combine(outDir, name);
+        }
+        throw new FileNotFoundException("repository root not found above " + AppContext.BaseDirectory);
+    }
+
+    private static PdfDocument PdfaDocument(out PdfCustomFont font)
+    {
+        var doc = new PdfDocument();
+        doc.SetPdfa(PdfaLevel.A4).SetMetadata(PdfMetadataField.Language, "en-GB")
+           .SetMetadata(PdfMetadataField.Title, "PDF/A from .NET")
+           .SetMetadata(PdfMetadataField.Created, "2026-11-29T14:45:26+08:00");
+        font = doc.AddFont(FixtureFont());
+        return doc;
+    }
+
+    [Fact]
+    public void PdfaDocumentHasXmpOutputIntentAndNoBuiltInFonts()
+    {
+        using var doc = PdfaDocument(out var font);
+        doc.AddText("ABC DEA BCD", font, 14f);
+        using (var table = new PdfTable(new[] { 100f, 100f }, 10f))
+        {
+            table.SetHeader("AB", "CD");
+            table.AddRow("A", "B");
+            Assert.Same(doc, doc.AddTable(table, font));
+        }
+        doc.AddSvg("<svg viewBox=\"0 0 10 10\"><rect width=\"5\" height=\"5\" fill-opacity=\"0.5\"/></svg>", 50f);
+        doc.SetPageText(PdfPageSlot.FooterCenter, "ABC");
+        doc.SetPageBandStyle(PdfBand.Footer, font, 9f);
+        var pdf = doc.Render();
+        var text = Encoding.Latin1.GetString(pdf);
+        Assert.Contains("<pdfaid:part>4</pdfaid:part>", text);
+        Assert.Contains("<pdfaid:rev>2020</pdfaid:rev>", text);
+        Assert.Contains("/OutputIntents", text);
+        Assert.Contains("/Lang (en-GB)", text);
+        Assert.DoesNotContain("/BaseFont /Helvetica", text);
+        Assert.DoesNotContain("/CreationDate", text);
+        var path = PdfaOutput("dotnet_pdfa.pdf");
+        File.WriteAllBytes(path, pdf);
+        var (exit, output) = Qpdf("--check", path);
+        Assert.True(exit == 0, $"qpdf --check exited {exit}:\n{output}");
+        Assert.Equal(pdf, doc.Render());
+    }
+
+    [Fact]
+    public void PdfaRefusesABuiltInFaceNamingTheBlock()
+    {
+        using var doc = PdfaDocument(out var font);
+        doc.AddText("ABC", font, 12f).AddText("built-in", PdfFont.Courier, 12f);
+        var ex = Assert.Throws<PdfException>(() => doc.Render());
+        Assert.Equal(-4, ex.Code);
+        Assert.Contains("block 1 (text)", ex.Message);
+
+        using var plainTable = new PdfTable(new[] { 100f }, 10f);
+        plainTable.AddRow("A");
+        using var doc2 = PdfaDocument(out _);
+        doc2.AddTable(plainTable);
+        ex = Assert.Throws<PdfException>(() => doc2.Render());
+        Assert.Equal(-4, ex.Code);
+        Assert.Contains("block 0 (table)", ex.Message);
+
+        // Without PDF/A the same text renders, and turning it back off lifts the refusal.
+        doc.SetPdfa(PdfaLevel.Off);
+        var plain = Encoding.Latin1.GetString(doc.Render());
+        Assert.DoesNotContain("pdfaid", plain);
+        Assert.DoesNotContain("/OutputIntents", plain);
+    }
+
+    [Fact]
+    public void PdfaLevelsOtherThanOffAndA4AreRejectedAndKeepTheOldLevel()
+    {
+        using var doc = PdfaDocument(out var font);
+        doc.AddText("ABC", font, 12f);
+        foreach (var bad in new[] { 2, -1, 3, 5 })
+        {
+            var ex = Assert.Throws<PdfException>(() => doc.SetPdfa((PdfaLevel)bad));
+            Assert.Equal(-3, ex.Code);
+            Assert.Contains("PDF/A level", ex.Message);
+        }
+        Assert.Contains("pdfaid", Encoding.Latin1.GetString(doc.Render()));
+        using var disposed = new PdfDocument();
+        disposed.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => disposed.SetPdfa(PdfaLevel.A4));
+    }
+
+    [Fact]
+    public void TableInACustomFontChecksItsArguments()
+    {
+        using var one = new PdfDocument();
+        using var two = new PdfDocument();
+        var font = one.AddFont(FixtureFont());
+        using var table = new PdfTable(new[] { 100f }, 10f);
+        table.SetHeader("AB").AddRow("A");
+        Assert.Throws<ArgumentNullException>(() => one.AddTable(null!, font));
+        Assert.Throws<ArgumentNullException>(() => one.AddTable(table, (PdfCustomFont)null!));
+        Assert.Equal("font", Assert.Throws<ArgumentException>(() => two.AddTable(table, font)).ParamName);
+        one.AddTable(table, font);
+        Assert.Contains("/Type0", Encoding.Latin1.GetString(one.Render()));
+        CheckValidTemp(one.Render());
+    }
+
+    private const string UaSvg = "<svg viewBox=\"0 0 10 10\"><rect width=\"5\" height=\"5\"/></svg>";
+
+    private static byte[] UaPixels() => new byte[4 * 4 * 3];
+
+    private static PdfDocument PdfUaDocument(out PdfCustomFont font)
+    {
+        var doc = new PdfDocument();
+        doc.SetPdfUa(PdfUaLevel.Ua2).SetMetadata(PdfMetadataField.Title, "PDF/UA from .NET")
+           .SetMetadata(PdfMetadataField.Language, "en-GB");
+        font = doc.AddFont(FixtureFont());
+        return doc;
+    }
+
+    [Fact]
+    public void PdfUaFileIsTaggedAndPassesQpdf()
+    {
+        using var doc = PdfUaDocument(out var font);
+        Assert.Same(doc, doc.AddText("ABC", font, 18f).HeadingLast(1));
+        doc.AddText("DEA BCD", font, 12f);
+        Assert.Same(doc, doc.AddRawImage(4, 4, 3, UaPixels(), 50f).AltLast("A grey gradient"));
+        doc.AddSvg(UaSvg, 50f).AltLast("A square");
+        Assert.Same(doc, doc.AddSvg(UaSvg, 50f).ArtifactLast());
+        doc.AddText("ECA", font, 14f).HeadingLast(2);
+        var pdf = doc.Render();
+        var text = Encoding.Latin1.GetString(pdf);
+        Assert.Contains("/StructTreeRoot", text);
+        Assert.Contains("/MarkInfo", text);
+        Assert.Contains("pdfuaid:part", text);
+        Assert.Contains("/Alt (A grey gradient)", text);
+        Assert.Contains("/Alt (A square)", text);
+        Assert.Contains("/Lang (en-GB)", text);
+        CheckValidTemp(pdf);
+        Assert.Equal(pdf, doc.Render());
+    }
+
+    [Fact]
+    public void PdfUaRefusalsNameTheBlock()
+    {
+        // Text in a built-in face.
+        using var doc = PdfUaDocument(out var font);
+        doc.AddText("ABC", font, 12f).AddText("built-in", PdfFont.Courier, 12f);
+        var ex = Assert.Throws<PdfException>(() => doc.Render());
+        Assert.Equal(-4, ex.Code);
+        Assert.Contains("block 1 (text)", ex.Message);
+
+        // An image with neither alternative text nor a decorative mark; a role lifts the refusal.
+        using var img = PdfUaDocument(out _);
+        img.AddRawImage(4, 4, 3, UaPixels(), 50f);
+        ex = Assert.Throws<PdfException>(() => img.Render());
+        Assert.Equal(-4, ex.Code);
+        Assert.Contains("block 0 (image)", ex.Message);
+        img.AltLast("A grey gradient");
+        CheckValidTemp(img.Render());
+
+        // A heading level that skips: the first heading is 1.
+        using var skip = PdfUaDocument(out var skipFont);
+        skip.AddText("ABC", skipFont, 12f).HeadingLast(2);
+        ex = Assert.Throws<PdfException>(() => skip.Render());
+        Assert.Equal(-4, ex.Code);
+        Assert.Contains("block 0 (text)", ex.Message);
+
+        // A missing title or language.
+        using var bare = new PdfDocument();
+        bare.SetPdfUa(PdfUaLevel.Ua2);
+        bare.AddText("ABC", bare.AddFont(FixtureFont()), 12f);
+        Assert.Equal(-4, Assert.Throws<PdfException>(() => bare.Render()).Code);
+    }
+
+    [Fact]
+    public void PdfUaLevelsOtherThanOffAndUa2AreRejectedAndKeepTheOldLevel()
+    {
+        using var doc = PdfUaDocument(out var font);
+        doc.AddText("ABC", font, 12f);
+        foreach (var bad in new[] { 1, -1, 3, 4, int.MaxValue, int.MinValue })
+        {
+            var ex = Assert.Throws<PdfException>(() => doc.SetPdfUa((PdfUaLevel)bad));
+            Assert.Equal(-3, ex.Code);
+            Assert.Contains("PDF/UA level", ex.Message);
+        }
+        Assert.Contains("/StructTreeRoot", Encoding.Latin1.GetString(doc.Render()));
+        doc.SetPdfUa(PdfUaLevel.Off);
+        var plain = Encoding.Latin1.GetString(doc.Render());
+        Assert.DoesNotContain("/StructTreeRoot", plain);
+        Assert.DoesNotContain("pdfuaid", plain);
+    }
+
+    [Fact]
+    public void PdfUaRolesAreRejectedImmediatelyAndLeaveTheDocumentUnchanged()
+    {
+        using var doc = PdfUaDocument(out var font);
+        // No block yet.
+        foreach (var act in new Action[] { () => doc.HeadingLast(1), () => doc.AltLast("a"), () => doc.ArtifactLast() })
+        {
+            var ex = Assert.Throws<PdfException>(act);
+            Assert.Equal(-3, ex.Code);
+            Assert.Contains("no block", ex.Message);
+        }
+
+        // Text: heading levels 1 to 6 only, no alternative text, one role.
+        doc.AddText("ABC", font, 18f);
+        foreach (var bad in new[] { -1, 0, 7, 256, int.MaxValue, int.MinValue })
+        {
+            var ex = Assert.Throws<PdfException>(() => doc.HeadingLast(bad));
+            Assert.Equal(-3, ex.Code);
+            Assert.Contains("1 to 6", ex.Message);
+        }
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AltLast("text takes no alt")).Code);
+        doc.HeadingLast(1);
+        Assert.Contains("already has a role", Assert.Throws<PdfException>(() => doc.HeadingLast(2)).Message);
+        Assert.Contains("already has a role", Assert.Throws<PdfException>(() => doc.ArtifactLast()).Message);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AltLast("a")).Code);
+
+        // Image: no heading, alternative text rules, one role.
+        doc.AddRawImage(4, 4, 3, UaPixels(), 50f);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.HeadingLast(1)).Code);
+        foreach (var bad in new[] { "", "   ", "bell\a", new string('a', 1025) })
+        {
+            var ex = Assert.Throws<PdfException>(() => doc.AltLast(bad));
+            Assert.Equal(-3, ex.Code);
+            Assert.Contains("alternative text", ex.Message);
+        }
+        Assert.Throws<ArgumentNullException>(() => doc.AltLast(null!));
+        Assert.Throws<ArgumentException>(() => doc.AltLast("a\0b"));
+        doc.AltLast("A grey gradient");
+        Assert.Contains("already has a role", Assert.Throws<PdfException>(() => doc.AltLast("again")).Message);
+        Assert.Contains("already has a role", Assert.Throws<PdfException>(() => doc.ArtifactLast()).Message);
+
+        // A page break is a block that takes no role.
+        doc.AddPageBreak();
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.ArtifactLast()).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AltLast("a")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.HeadingLast(1)).Code);
+
+        // The rejected calls left the document renderable.
+        CheckValidTemp(doc.Render());
+    }
+
+    [Fact]
+    public void PdfUaRolesAreIgnoredWhenPdfUaIsOff()
+    {
+        using var doc = new PdfDocument();
+        doc.AddText("Title").HeadingLast(3); // would skip levels if PDF/UA were on
+        doc.AddRawImage(4, 4, 3, UaPixels(), 50f).ArtifactLast();
+        doc.AddSvg(UaSvg, 50f).AltLast("A square");
+        var pdf = doc.Render();
+        var text = Encoding.Latin1.GetString(pdf);
+        foreach (var not in new[] { "/StructTreeRoot", "/MarkInfo", "pdfuaid", "/Alt" })
+            Assert.DoesNotContain(not, text);
+        CheckValidTemp(pdf);
+    }
+
+    [Fact]
+    public void PdfUaMethodsOnADisposedDocumentThrow()
+    {
+        var doc = new PdfDocument();
+        doc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => doc.SetPdfUa(PdfUaLevel.Ua2));
+        Assert.Throws<ObjectDisposedException>(() => doc.HeadingLast(1));
+        Assert.Throws<ObjectDisposedException>(() => doc.AltLast("a"));
+        Assert.Throws<ObjectDisposedException>(() => doc.ArtifactLast());
+    }
+
+    private static byte[] FormPixels() => Enumerable.Range(0, 12).Select(i => (byte)(i * 20)).ToArray();
+
+    [Fact]
+    public void AnnotatedBlocksAndAFormRenderAndPassQpdf()
+    {
+        using var doc = new PdfDocument();
+        doc.AddText("A marked paragraph.").LinkLastToUri("https://example.com/a");
+        foreach (var kind in new[] { PdfAnnotKind.Highlight, PdfAnnotKind.Underline, PdfAnnotKind.StrikeOut, PdfAnnotKind.Note })
+            Assert.Same(doc, doc.AnnotateLast(kind, "comment"));
+        doc.AddRawImage(2, 2, 3, FormPixels(), 40f).AnnotateLast(PdfAnnotKind.Note, "an image note");
+        doc.AddTextField("full_name", "Ann", 200f, 20f, new PdfFieldOptions { Required = true, Tooltip = "Your name" });
+        doc.AddTextField("notes", "a\nb", 300f, 60f, new PdfFieldOptions { Multiline = true, ReadOnly = true });
+        Assert.Same(doc, doc.AddCheckbox("agree", true, 14f));
+        doc.AddRadio("size", "small").AddRadio("size", "large", true);
+        doc.AddDropdown("colour", new[] { "red", "green", "blue" }, 1, 150f);
+        var path = CheckValid("dotnet_annotations_form.pdf", doc.Render());
+        var text = QdfText(path);
+        foreach (var needle in new[] { "/Subtype /Highlight", "/Subtype /Underline", "/Subtype /StrikeOut", "/Subtype /Text", "/AcroForm", "/TU (Your name)", "/V /large" })
+            Assert.Contains(needle, text);
+        foreach (var name in new[] { "full_name", "notes", "agree", "size", "colour" })
+            Assert.Contains($"/T ({name})", text);
+        Assert.Equal(6, text.Split("/Subtype /Widget").Length - 1);
+    }
+
+    [Fact]
+    public void RefusedAnnotationsAndFieldArgumentsThrowCodeMinus3AndChangeNothing()
+    {
+        using var doc = new PdfDocument();
+        var ex = Assert.Throws<PdfException>(() => doc.AnnotateLast(PdfAnnotKind.Note, "n")); // no block
+        Assert.Equal(-3, ex.Code);
+        Assert.Contains("bad annotation", ex.Message);
+        doc.AddText("x");
+        var before = doc.Render();
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AnnotateLast((PdfAnnotKind)4, "x")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AnnotateLast((PdfAnnotKind)(-1), "x")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AnnotateLast(PdfAnnotKind.Highlight, "")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AnnotateLast(PdfAnnotKind.Highlight, new string('x', 4097))).Code);
+        Assert.Equal(before, doc.Render());
+        doc.AnnotateLast(PdfAnnotKind.Highlight, "once");
+        Assert.Contains("bad annotation", Assert.Throws<PdfException>(() => doc.AnnotateLast(PdfAnnotKind.Highlight, "twice")).Message);
+        doc.AddRawImage(2, 2, 3, FormPixels(), 40f);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AnnotateLast(PdfAnnotKind.Underline, "x")).Code);
+
+        foreach (var bad in new[] { 0f, -1f, float.NaN, float.PositiveInfinity })
+        {
+            Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddTextField("t", null, bad, 20f)).Code);
+            Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddTextField("t", null, 100f, bad)).Code);
+            Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddCheckbox("c", false, bad)).Code);
+            Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddRadio("g", "a", false, bad)).Code);
+            Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddDropdown("d", new[] { "a" }, null, bad)).Code);
+        }
+        var multiline = new PdfFieldOptions { Multiline = true };
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddCheckbox("c", false, 14f, multiline)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddRadio("g", "a", false, 14f, multiline)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddDropdown("d", new[] { "a" }, null, 200f, 20f, multiline)).Code);
+        foreach (var sel in new[] { -2, int.MinValue })
+            Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddDropdown("d", new[] { "a" }, sel)).Code);
+
+        Assert.DoesNotContain("/AcroForm", PdfText(doc.Render()));
+    }
+
+    [Fact]
+    public void FieldAndAnnotationArgumentChecksThrowBeforeTheDocumentChanges()
+    {
+        using var doc = new PdfDocument().AddText("x");
+        Assert.Throws<ArgumentNullException>(() => doc.AnnotateLast(PdfAnnotKind.Note, null!));
+        Assert.Throws<ArgumentException>(() => doc.AnnotateLast(PdfAnnotKind.Note, "a\0b"));
+        Assert.Throws<ArgumentNullException>(() => doc.AddTextField(null!));
+        Assert.Throws<ArgumentException>(() => doc.AddTextField("a\0b"));
+        Assert.Throws<ArgumentException>(() => doc.AddTextField("t", "v\0"));
+        Assert.Throws<ArgumentException>(() => doc.AddTextField("t", null, 100f, 20f, new PdfFieldOptions { Tooltip = "a\0" }));
+        Assert.Throws<ArgumentNullException>(() => doc.AddCheckbox(null!));
+        Assert.Throws<ArgumentNullException>(() => doc.AddRadio("g", null!));
+        Assert.Throws<ArgumentNullException>(() => doc.AddRadio(null!, "a"));
+        Assert.Throws<ArgumentNullException>(() => doc.AddDropdown("d", null!));
+        Assert.Throws<ArgumentNullException>(() => doc.AddDropdown("d", new string[] { null! }));
+        Assert.Throws<ArgumentException>(() => doc.AddDropdown("d", new[] { "a\0" }));
+        Assert.DoesNotContain("/AcroForm", PdfText(doc.Render()));
+    }
+
+    [Fact]
+    public void FieldRulesAreCheckedByRenderWithTheBlockInTheMessage()
+    {
+        static string Fails(Action<PdfDocument> build)
+        {
+            using var doc = new PdfDocument();
+            build(doc);
+            var ex = Assert.Throws<PdfException>(() => doc.Render());
+            Assert.Equal(-4, ex.Code);
+            return ex.Message;
+        }
+
+        var msg = Fails(d => d.AddTextField("a").AddCheckbox("a"));
+        Assert.Contains("bad field", msg);
+        Assert.Contains("block 1", msg);
+        Assert.Contains("\"a\"", msg);
+        Assert.Contains("a.b", Fails(d => d.AddTextField("a.b")));
+        Assert.Contains("single-line", Fails(d => d.AddTextField("t", "a\nb")));
+        Assert.Contains("out of range", Fails(d => d.AddDropdown("d", new[] { "a" }, 1)));
+        Assert.Contains("options", Fails(d => d.AddDropdown("d", Array.Empty<string>())));
+        Assert.Contains("495", Fails(d => d.AddTextField("t", null, 500f)));
+        Assert.Contains("selected", Fails(d => d.AddRadio("g", "a", true).AddRadio("g", "b", true)));
+        Assert.Contains("twice", Fails(d => d.AddRadio("g", "a").AddRadio("g", "a")));
+    }
+
+    [Fact]
+    public void APdfAFileRefusesFields()
+    {
+        using var doc = new PdfDocument();
+        doc.AddCheckbox("c", false, 14f, new PdfFieldOptions { Tooltip = "box" }).SetPdfa(PdfaLevel.A4);
+        var ex = Assert.Throws<PdfException>(() => doc.Render());
+        Assert.Equal(-4, ex.Code);
+        Assert.Contains("Helvetica", ex.Message);
+    }
+
+    [Fact]
+    public void AnnotationAndFieldMethodsOnADisposedDocumentThrow()
+    {
+        var doc = new PdfDocument();
+        doc.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => doc.AnnotateLast(PdfAnnotKind.Note, "n"));
+        Assert.Throws<ObjectDisposedException>(() => doc.AddTextField("t"));
+        Assert.Throws<ObjectDisposedException>(() => doc.AddCheckbox("c"));
+        Assert.Throws<ObjectDisposedException>(() => doc.AddRadio("g", "a"));
+        Assert.Throws<ObjectDisposedException>(() => doc.AddDropdown("d", new[] { "a" }));
+    }
+
+    private const string HtmlPage = "<h1>Report</h1>\n<p>Hello world</p>\n<p><a href=\"https://example.com/x\">Read more</a></p>";
+
+    [Fact]
+    public void AddHtmlRendersAPageWhoseTextAndLinkReadBack()
+    {
+        using var doc = new PdfDocument();
+        Assert.Same(doc, doc.AddHtml(HtmlPage));
+        var path = CheckValid("dotnet_html.pdf", doc.Render());
+        Assert.Equal(1, PageCount(path));
+        var text = QdfText(path);
+        Assert.Contains("(Report) Tj", text);
+        Assert.Contains("(Hello world) Tj", text);
+        Assert.Contains("(Read more) Tj", text);
+        Assert.Contains("/URI (https://example.com/x)", text);
+        Assert.DoesNotContain("/Outlines", text);
+
+        // Appends after what the document holds.
+        doc.AddHtml("<p>Second</p>");
+        var both = QdfText(CheckValid("dotnet_html_two.pdf", doc.Render()));
+        Assert.True(both.IndexOf("(Report) Tj", StringComparison.Ordinal) < both.IndexOf("(Second) Tj", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AddHtmlBookmarksFlagAddsAnOutlineForTheHeadings()
+    {
+        using var doc = new PdfDocument();
+        doc.AddHtml(HtmlPage, bookmarks: true);
+        var text = QdfText(CheckValid("dotnet_html_bookmarks.pdf", doc.Render()));
+        Assert.Contains("/Outlines", text);
+        Assert.Contains("/Title (Report)", text);
+    }
+
+    [Fact]
+    public void AddHtmlErrorsNameTheLineAndLeaveTheDocumentUnchanged()
+    {
+        using var doc = new PdfDocument();
+        doc.AddText("Existing").AddHtml("<p>kept</p>");
+        var before = doc.Render();
+        foreach (var (page, line, what) in new[]
+        {
+            ("<html lang=\"fr\"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style=\"color: red\">x</p></body></html>", "line 3", "color"),
+            ("<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>", "line 3", "script"),
+            ("<h1>T</h1>\n<p>x <b>y</b> z</p>", "line 2", "split"),
+            ("<p>ok</p>\n<p>unclosed", "line 2", "p"),
+        })
+        {
+            var ex = Assert.Throws<PdfException>(() => doc.AddHtml(page, bookmarks: true));
+            Assert.Equal(-4, ex.Code);
+            Assert.Contains("bad html", ex.Message);
+            Assert.Contains(line, ex.Message);
+            Assert.Contains(what, ex.Message);
+            Assert.Equal(before, doc.Render());
+        }
+
+        var tooBig = Assert.Throws<PdfException>(() => doc.AddHtml("<p>" + new string('a', 16 * 1024 * 1024) + "</p>"));
+        Assert.Equal(-4, tooBig.Code);
+        Assert.Contains("limit", tooBig.Message);
+        Assert.Equal(before, doc.Render());
+    }
+
+    [Fact]
+    public void AddHtmlChecksItsArguments()
+    {
+        using var doc = new PdfDocument();
+        Assert.Throws<ArgumentNullException>(() => doc.AddHtml(null!));
+        Assert.Throws<ArgumentException>(() => doc.AddHtml("<p>\ud800</p>"));
+        var gone = new PdfDocument();
+        gone.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => gone.AddHtml("<p>x</p>"));
+    }
+
+    [Fact]
+    public void NameFontLetsFontFamilyUseAnAddedFontAndRefusesADuplicate()
+    {
+        using var doc = new PdfDocument();
+        var regular = doc.AddFont(FixtureFont());
+        var bold = doc.AddFont(FixtureFont());
+        Assert.Same(doc, doc.NameFont("Test", regular));
+        var dup = Assert.Throws<PdfException>(() => doc.NameFont("test", bold));
+        Assert.Equal(-3, dup.Code);
+        Assert.Contains("bad font", dup.Message);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.NameFont("a,b", bold)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.NameFont("", bold)).Code);
+        doc.NameFont("Test Bold", bold);
+
+        doc.AddHtml("<p style=\"font-family: Test\">ABC</p>\n<p style=\"font-family: Test Bold\">ABC</p>");
+        var pdf = doc.Render();
+        Assert.Contains("/Type0", Encoding.Latin1.GetString(pdf));
+        CheckValidTemp(pdf);
+
+        var unknown = Assert.Throws<PdfException>(() => doc.AddHtml("<p>ok</p>\n<p style=\"font-family: Nowhere\">x</p>"));
+        Assert.Equal(-4, unknown.Code);
+        Assert.Contains("line 2", unknown.Message);
+        Assert.Contains("Nowhere", unknown.Message);
+        Assert.Equal(pdf, doc.Render());
+    }
+
+    [Fact]
+    public void NameFontChecksItsArguments()
+    {
+        using var one = new PdfDocument();
+        using var two = new PdfDocument();
+        var font = one.AddFont(FixtureFont());
+        Assert.Equal("font", Assert.Throws<ArgumentException>(() => two.NameFont("Test", font)).ParamName);
+        Assert.Throws<ArgumentNullException>(() => one.NameFont(null!, font));
+        Assert.Throws<ArgumentNullException>(() => one.NameFont("Test", null!));
+        Assert.Throws<ArgumentException>(() => one.NameFont("Te\0st", font));
+        one.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => one.NameFont("Test", font));
     }
 }

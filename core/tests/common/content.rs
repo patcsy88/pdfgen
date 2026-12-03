@@ -108,8 +108,19 @@ fn name(o: &Object) -> &[u8] {
     o.as_name().unwrap_or_default()
 }
 
-/// Checks one decoded content stream sequence against the rules above.
-fn check_ops(doc: &Document, res: Option<&Dictionary>, content: &[u8], at: &str) -> Vec<String> {
+/// How a marked-content sequence is open: tagged (`/MCID`), an `/Artifact`, or neither.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum M {
+    Tag,
+    Artifact,
+    Plain,
+}
+
+/// Checks one decoded content stream against the rules above. `tagged` (the catalog says `/MarkInfo /Marked
+/// true`) adds the tagged-PDF rules (ISO 32000-2 14.6, 14.8.2.2; ISO 14289-2 8.2.2): every operator that paints
+/// is inside a marked-content sequence that is an artifact or has an `/MCID`, and sequences do not nest.
+/// `mcids` collects the MCIDs of this stream, which must be unique within it.
+fn check_ops(doc: &Document, res: Option<&Dictionary>, content: &[u8], at: &str, tagged: bool) -> Vec<String> {
     let mut errs = Vec::new();
     let ops = match Content::decode(content) {
         Ok(c) => c.operations,
@@ -118,7 +129,10 @@ fn check_ops(doc: &Document, res: Option<&Dictionary>, content: &[u8], at: &str)
     let lookup = |cat: &[u8], key: &[u8]| -> Option<&Dictionary> {
         res?.get(cat).ok().and_then(|c| dict(doc, c))?.get(key).ok().and_then(|o| dict(doc, o))
     };
-    let (mut st, mut q, mut marked, mut compat) = (St::Page, Vec::new(), 0usize, 0usize);
+    let (mut st, mut q, mut compat) = (St::Page, Vec::new(), 0usize);
+    // Open marked-content sequences: how, the state and the `q` depth at the opening.
+    let mut stack: Vec<(M, St, usize)> = Vec::new();
+    let mut mcids = std::collections::BTreeSet::new();
     // Current font's (FirstChar, LastChar); graphics state, so saved by q / restored by Q.
     let mut font: Option<(i64, i64)> = None;
     for (n, op) in ops.iter().enumerate() {
@@ -152,12 +166,65 @@ fn check_ops(doc: &Document, res: Option<&Dictionary>, content: &[u8], at: &str)
             K::Bt => St::Text,
             _ => st,
         };
+        let draws = (kind == K::Paint && o != "n") || matches!(o, "Tj" | "'" | "\"" | "TJ" | "Do" | "sh");
+        if tagged && draws && stack.is_empty() {
+            errs.push(format!("{here}: paints outside marked content in a tagged document (every operator is tagged or an artifact)"));
+        }
         let arg = op.operands.first().map(name).unwrap_or_default();
         let need = |cat: &[u8]| lookup(cat, arg).is_none().then(|| {
             format!("{here}: /{} is not in Resources /{}", String::from_utf8_lossy(arg), String::from_utf8_lossy(cat))
         });
         if matches!(o, "BMC" | "BDC") {
-            marked += 1;
+            let tag = String::from_utf8_lossy(arg).into_owned();
+            let props = match op.operands.get(1) {
+                Some(Object::Dictionary(d)) => Some(d),
+                Some(Object::Name(p)) => lookup(b"Properties", p),
+                _ => None,
+            };
+            let how = if tag == "Artifact" {
+                M::Artifact
+            } else if props.is_some_and(|d| d.has(b"MCID")) {
+                M::Tag
+            } else {
+                M::Plain
+            };
+            if let Some(d) = props {
+                let nm = |k: &[u8]| d.get(k).ok().and_then(|v| v.as_name().ok()).map(|v| String::from_utf8_lossy(v).into_owned());
+                if how == M::Artifact {
+                    for (k, _) in d.iter() {
+                        if !matches!(k.as_slice(), b"Type" | b"Subtype" | b"BBox" | b"Attached") {
+                            errs.push(format!("{here}: /Artifact property list has the key /{} (ISO 32000-2 Table 363)", String::from_utf8_lossy(k)));
+                        }
+                    }
+                    if nm(b"Type").is_some_and(|t| !["Pagination", "Layout", "Page", "Background", "Inline"].contains(&t.as_str())) {
+                        errs.push(format!("{here}: /Artifact /Type {:?} is not Pagination, Layout, Page, Background or Inline", nm(b"Type")));
+                    }
+                    if nm(b"Subtype").is_some_and(|t| !["Header", "Footer", "Watermark", "PageNum", "LineNum", "Redaction", "Bates"].contains(&t.as_str())) {
+                        errs.push(format!("{here}: /Artifact /Subtype {:?} is not a defined subtype", nm(b"Subtype")));
+                    }
+                    if nm(b"Subtype").is_some() && nm(b"Type").as_deref() != Some("Pagination") {
+                        errs.push(format!("{here}: /Artifact /Subtype needs /Type /Pagination"));
+                    }
+                } else if how == M::Tag {
+                    match d.get(b"MCID") {
+                        Ok(Object::Integer(m)) if *m >= 0 => {
+                            if !mcids.insert(*m) {
+                                errs.push(format!("{here}: MCID {m} is used twice in this content stream (ISO 32000-2 14.7.4.2)"));
+                            }
+                        }
+                        other => errs.push(format!("{here}: /MCID must be an integer of 0 or more, found {other:?}")),
+                    }
+                }
+            }
+            if tagged {
+                if how == M::Plain {
+                    errs.push(format!("{here}: /{tag} sequence is neither an artifact nor has an /MCID in a tagged document"));
+                }
+                if !stack.is_empty() {
+                    errs.push(format!("{here}: marked-content sequences nest in a tagged document (outer is {:?})", stack.last().map(|s| s.0)));
+                }
+            }
+            stack.push((how, st, q.len()));
         }
         match o {
             "q" => q.push(font),
@@ -165,8 +232,17 @@ fn check_ops(doc: &Document, res: Option<&Dictionary>, content: &[u8], at: &str)
                 Some(f) => font = f,
                 None => errs.push(format!("{here}: Q without matching q")),
             },
-            "EMC" if marked == 0 => errs.push(format!("{here}: EMC without BMC/BDC")),
-            "EMC" => marked -= 1,
+            "EMC" => match stack.pop() {
+                None => errs.push(format!("{here}: EMC without BMC/BDC")),
+                Some((_, opened_in, depth)) => {
+                    if opened_in != st {
+                        errs.push(format!("{here}: marked content opened in {opened_in:?} state ends in {st:?} state (it must not straddle BT/ET or a path)"));
+                    }
+                    if depth != q.len() {
+                        errs.push(format!("{here}: marked content opened at q depth {depth} ends at {} (it must not straddle q/Q)", q.len()));
+                    }
+                }
+            },
             "BX" => compat += 1,
             "EX" => compat = compat.saturating_sub(1),
             "Tf" => {
@@ -215,7 +291,7 @@ fn check_ops(doc: &Document, res: Option<&Dictionary>, content: &[u8], at: &str)
     let end = [
         (st != St::Page, format!("ends in {st:?} state (unterminated text object or path)")),
         (!q.is_empty(), format!("{} q without matching Q", q.len())),
-        (marked != 0, format!("{marked} BMC/BDC without EMC")),
+        (!stack.is_empty(), format!("{} BMC/BDC without EMC", stack.len())),
         (compat != 0, format!("{compat} BX without EX")),
     ];
     errs.extend(end.into_iter().filter(|e| e.0).map(|e| format!("{at}: {}", e.1)));
@@ -228,11 +304,17 @@ pub fn content_errors(bytes: &[u8]) -> Vec<String> {
         Ok(d) => d,
         Err(e) => return vec![format!("lopdf cannot parse the file: {e}")],
     };
+    let tagged = doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"MarkInfo").ok())
+        .and_then(|m| dict(&doc, m))
+        .is_some_and(|m| matches!(m.get(b"Marked"), Ok(Object::Boolean(true))));
     let mut errs = Vec::new();
     for (no, id) in doc.get_pages() {
         let at = format!("page {no}");
         match doc.get_page_content(id) {
-            Ok(c) => errs.extend(check_ops(&doc, resources(&doc, id), &c, &at)),
+            Ok(c) => errs.extend(check_ops(&doc, resources(&doc, id), &c, &at, tagged)),
             Err(e) => errs.push(format!("{at}: cannot read /Contents: {e}")),
         }
     }

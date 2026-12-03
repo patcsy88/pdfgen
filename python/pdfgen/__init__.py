@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from . import _native as _n
 
 __all__ = [
+    "AnnotKind",
     "Band",
     "CustomFont",
     "Font",
@@ -23,6 +24,8 @@ __all__ = [
     "PdfDocument",
     "PdfError",
     "PdfTable",
+    "PdfaLevel",
+    "PdfUaLevel",
     "native_version",
 ]
 
@@ -59,6 +62,29 @@ class Limit(enum.IntEnum):
     COLUMNS = 2  # columns in one table [1, 256]
     FONTS = 3  # custom fonts added with `add_font` [0, 64]
     FONT_FILE_BYTES = 4  # bytes of one font file passed to `add_font` [1, 16777216]
+
+
+class PdfaLevel(enum.IntEnum):
+    """PDF/A levels for `PdfDocument.set_pdfa`. Values match the C ABI `PDFGEN_PDFA_*` ids."""
+
+    OFF = 0  # an ordinary PDF 2.0 file (the default)
+    A4 = 4  # PDF/A-4 (ISO 19005-4), base level
+
+
+class PdfUaLevel(enum.IntEnum):
+    """PDF/UA levels for `PdfDocument.set_pdfua`. Values match the C ABI `PDFGEN_PDFUA_*` ids."""
+
+    OFF = 0  # an ordinary PDF 2.0 file (the default)
+    UA2 = 2  # PDF/UA-2 (ISO 14289-2), a tagged file
+
+
+class AnnotKind(enum.IntEnum):
+    """Annotation kinds for `PdfDocument.annotate_last`. Values match the C ABI `PDFGEN_ANNOT_*` ids."""
+
+    HIGHLIGHT = 0  # a yellow highlight over each line of a text block
+    UNDERLINE = 1  # a red line under each line of a text block
+    STRIKEOUT = 2  # a red line through each line of a text block
+    NOTE = 3  # a sticky note in the left margin, on a text, image or SVG block
 
 
 class PdfError(Exception):
@@ -98,6 +124,14 @@ def _uint32(value: int, name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 0xFFFFFFFF:
         raise ValueError(f"{name} must be an integer from 0 to 4294967295")
     return value
+
+
+def _field_flags(required: bool, read_only: bool, multiline: bool) -> int:
+    return (
+        (_n.FIELD_FLAG_REQUIRED if required else 0)
+        | (_n.FIELD_FLAG_READONLY if read_only else 0)
+        | (_n.FIELD_FLAG_MULTILINE if multiline else 0)
+    )
 
 
 def _size_max() -> int:
@@ -311,6 +345,22 @@ class PdfDocument(_Handle):
             _check(_n.doc_add_font(h, data, len(data), C.byref(out)))
         return CustomFont(_FONT_TOKEN, self, out.value)
 
+    def name_font(self, name: str, font: CustomFont) -> PdfDocument:
+        """Gives a font from `add_font` a name that the CSS `font-family` of `add_html` can use.
+
+        A name is 1 to 64 characters without control characters, commas, quotes or backslashes. Names
+        compare without regard to ASCII case or to runs of white space; a regular and a bold face of one
+        family are two names, `Name` and `Name Bold`. A bad name, a name already taken, or more than 256
+        names raises PdfError (code -3) and changes nothing. A `CustomFont` made by another document raises
+        ValueError.
+        """
+        if not isinstance(font, CustomFont):
+            raise TypeError(f"font must be CustomFont, not {type(font).__name__}")
+        code = self._font_code(font)
+        with self._use() as h:
+            _check(_n.doc_name_font(h, _utf8(name, "name"), code))
+        return self
+
     def add_page_break(self) -> PdfDocument:
         with self._use() as h:
             _check(_n.doc_add_page_break(h))
@@ -359,6 +409,26 @@ class PdfDocument(_Handle):
         data = None if value is None else _utf8(value, "value")
         with self._use() as h:
             _check(_n.doc_set_metadata(h, field_id, data))
+        return self
+
+    def set_pdfa(self, level: PdfaLevel | int) -> PdfDocument:
+        """Sets the PDF/A level `render` conforms to: `PdfaLevel.OFF` (the default) or `PdfaLevel.A4`.
+
+        A PDF/A file has an XMP stream with the PDF/A identification (even with no metadata), no Info
+        dictionary (the dates are in the XMP), an sRGB output intent and the Print flag on link annotations,
+        and it embeds every font. The four built-in faces are not embedded, so every piece of text needs a
+        `CustomFont` from `add_font` and a table needs `add_table(table, font)`. `render` raises PdfError
+        (code -4) with a message that names the block (its zero-based position among the blocks added, and its
+        kind) or the band for text or a table in a built-in face, a header or footer with text in a built-in
+        face, an SVG with text, or a character the added font has no glyph for (this includes the digits of
+        `{page}`). Set the language with `set_metadata` too: PDF/A-4 recommends it.
+
+        A level other than OFF or A4 raises PdfError (code -3) and keeps the old level; one that is not an int
+        or does not fit a C int raises ValueError.
+        """
+        level_id = _enum_id(level, "PdfaLevel", "level")
+        with self._use() as h:
+            _check(_n.doc_set_pdfa(h, level_id))
         return self
 
     def set_created(self, when: datetime.datetime | None) -> PdfDocument:
@@ -443,7 +513,7 @@ class PdfDocument(_Handle):
         return self
 
     def link_last_to_uri(self, uri: str) -> PdfDocument:
-        """Makes the most recently added text or image block a link to `uri`.
+        """Makes the most recently added text, image or SVG block a link to `uri`.
 
         No such block, a block that already has a link, or a rejected `uri` raises PdfError (code -3).
         """
@@ -453,13 +523,188 @@ class PdfDocument(_Handle):
         return self
 
     def link_last_to_anchor(self, name: str) -> PdfDocument:
-        """Makes the most recently added text or image block a link to the anchor `name`.
+        """Makes the most recently added text, image or SVG block a link to the anchor `name`.
 
         Errors as for `link_last_to_uri`; an anchor that does not exist makes `render` raise PdfError (code -4).
         """
         data = _utf8(name, "name")
         with self._use() as h:
             _check(_n.doc_link_last(h, _n.LINK_ANCHOR, data))
+        return self
+
+    def set_pdfua(self, level: PdfUaLevel | int) -> PdfDocument:
+        """Sets the PDF/UA level `render` conforms to: `PdfUaLevel.OFF` (the default) or `PdfUaLevel.UA2`.
+
+        PDF/UA-2 (ISO 14289-2) makes a tagged file: a structure tree, marked content, the document title and
+        language, and the PDF/UA identification in the XMP. `render` raises PdfError (code -4) with a message
+        that names the block (its zero-based position among the blocks added, and its kind) for text, a table
+        or a header or footer in a built-in face (use `add_font`), a missing title or language (set both with
+        `set_metadata`), an image or SVG with neither `alt_last` nor `artifact_last`, a heading level that
+        skips (the first heading is 1), or a link on an image with no alternative text. `heading_last`,
+        `alt_last` and `artifact_last` are accepted whether or not PDF/UA is on, and ignored when it is off.
+        Combines with PDF/A.
+
+        A level other than OFF or UA2 raises PdfError (code -3) and keeps the old level; one that is not an
+        int or does not fit a C int raises ValueError.
+        """
+        level_id = _enum_id(level, "PdfUaLevel", "level")
+        with self._use() as h:
+            _check(_n.doc_set_pdfua(h, level_id))
+        return self
+
+    def heading_last(self, level: int) -> PdfDocument:
+        """Makes the most recently added text block a heading of `level` 1 to 6 (default: a paragraph).
+
+        A level outside 1..6, no block, a last block that is not text, or one that already has a role raises
+        PdfError (code -3) and leaves the document unchanged; a `level` that is not an int or does not fit a
+        C int raises ValueError.
+        """
+        level_id = _enum_id(level, "level", "level")
+        with self._use() as h:
+            _check(_n.doc_heading_last(h, level_id))
+        return self
+
+    def alt_last(self, text: str) -> PdfDocument:
+        """Gives the most recently added image or SVG block alternative text: 1 to 1024 bytes of UTF-8
+        without control characters other than TAB, LF and CR.
+
+        A rejected text, no block, a last block that is not an image or SVG, or one that already has a role
+        raises PdfError (code -3). A `text` that is not str, or that contains NUL, raises TypeError /
+        ValueError.
+        """
+        data = _utf8(text, "text")
+        with self._use() as h:
+            _check(_n.doc_alt_last(h, data))
+        return self
+
+    def artifact_last(self) -> PdfDocument:
+        """Marks the most recently added image, SVG or text block as decorative: an artifact, skipped by
+        assistive technology.
+
+        No block, a last block of another kind, or one that already has a role raises PdfError (code -3).
+        """
+        with self._use() as h:
+            _check(_n.doc_artifact_last(h))
+        return self
+
+    def annotate_last(self, kind: AnnotKind | int, contents: str) -> PdfDocument:
+        """Annotates the most recently added block. `contents` is the annotation's text, 1 to 4096 bytes.
+
+        `AnnotKind.HIGHLIGHT`, `UNDERLINE` and `STRIKEOUT` mark every line of a text block; `NOTE` goes on a
+        text, image or SVG block. A block carries at most one annotation of each kind and may also be a link.
+        An unknown kind, a rejected text, no block, a last block the kind does not apply to or a repeated kind
+        raises PdfError (code -3) with the reason, and leaves the document unchanged. A `contents` that is not
+        str, or that contains NUL, raises TypeError / ValueError.
+        """
+        kind_id = _enum_id(kind, "AnnotKind", "kind")
+        data = _utf8(contents, "contents")
+        with self._use() as h:
+            _check(_n.doc_annotate_last(h, kind_id, data))
+        return self
+
+    def add_text_field(
+        self,
+        name: str,
+        value: str | None = None,
+        *,
+        width: float = 200.0,
+        height: float = 20.0,
+        required: bool = False,
+        read_only: bool = False,
+        multiline: bool = False,
+        tooltip: str | None = None,
+    ) -> PdfDocument:
+        """Adds a text field holding `value` (None: empty) as a block at the left margin, `width` by `height`
+        points (8 to 495 by 8 to 700).
+
+        A `multiline` field takes LF in its value. The field rules (name of 1 to 128 printable ASCII bytes
+        without '.', unique in the document; sizes; value; `tooltip` of 1 to 256 bytes) are checked by `render`,
+        which raises PdfError (code -4) with the reason. A `width` or `height` that is not finite and above 0
+        raises PdfError (code -3) at once. Strings that are not str, or that contain NUL, raise TypeError /
+        ValueError. PDF/UA mode needs a tooltip and refuses text fields; PDF/A mode refuses every field.
+        """
+        flags = _field_flags(required, read_only, multiline)
+        name_b = _utf8(name, "name")
+        value_b = None if value is None else _utf8(value, "value")
+        tip_b = None if tooltip is None else _utf8(tooltip, "tooltip")
+        with self._use() as h:
+            _check(_n.doc_add_text_field(h, name_b, value_b, width, height, flags, tip_b))
+        return self
+
+    def add_checkbox(
+        self,
+        name: str,
+        *,
+        checked: bool = False,
+        size: float = 14.0,
+        required: bool = False,
+        read_only: bool = False,
+        tooltip: str | None = None,
+    ) -> PdfDocument:
+        """Adds a check box as a block, a square of `size` points (8 to 100). Errors as for `add_text_field`."""
+        flags = _field_flags(required, read_only, False)
+        name_b = _utf8(name, "name")
+        tip_b = None if tooltip is None else _utf8(tooltip, "tooltip")
+        with self._use() as h:
+            _check(_n.doc_add_checkbox(h, name_b, 1 if checked else 0, size, flags, tip_b))
+        return self
+
+    def add_radio(
+        self,
+        group: str,
+        export_value: str,
+        *,
+        selected: bool = False,
+        size: float = 14.0,
+        required: bool = False,
+        read_only: bool = False,
+        tooltip: str | None = None,
+    ) -> PdfDocument:
+        """Adds one radio button of the group `group` (the field's name) as a block, a square of `size` points
+        (8 to 100). `export_value` is the group's value when this button is `selected`; add the buttons of a
+        group one after the other. At most one button of a group is selected and each has its own
+        `export_value` (1 to 64 printable ASCII bytes without '/'), checked by `render`. Errors as for
+        `add_text_field`.
+        """
+        flags = _field_flags(required, read_only, False)
+        group_b = _utf8(group, "group")
+        export_b = _utf8(export_value, "export_value")
+        tip_b = None if tooltip is None else _utf8(tooltip, "tooltip")
+        with self._use() as h:
+            _check(_n.doc_add_radio(h, group_b, export_b, 1 if selected else 0, size, flags, tip_b))
+        return self
+
+    def add_dropdown(
+        self,
+        name: str,
+        options: Iterable[str],
+        *,
+        selected: int | None = None,
+        width: float = 200.0,
+        height: float = 20.0,
+        required: bool = False,
+        read_only: bool = False,
+        tooltip: str | None = None,
+    ) -> PdfDocument:
+        """Adds a drop-down of `options` (1 to 256 strings of 1 to 256 bytes) as a block. `selected` is the
+        index of the chosen option or None. A negative `selected` raises PdfError (code -3); one past the
+        options is checked by `render` (code -4). Errors as for `add_text_field`; an `options` that is a
+        single str raises TypeError.
+        """
+        if isinstance(options, str):
+            raise TypeError("options must be an iterable of str, not str")
+        flags = _field_flags(required, read_only, False)
+        name_b = _utf8(name, "name")
+        arr, n = _cells(options)
+        if selected is None:
+            sel = -1
+        elif isinstance(selected, int) and not isinstance(selected, bool) and -(2**31) <= selected < 2**31:
+            sel = selected  # a negative value other than -1 is refused by the library
+        else:
+            raise ValueError("selected must be None or an integer index that fits a C int")
+        tip_b = None if tooltip is None else _utf8(tooltip, "tooltip")
+        with self._use() as h:
+            _check(_n.doc_add_dropdown(h, name_b, arr, n, sel, width, height, flags, tip_b))
         return self
 
     def add_raw_image(
@@ -487,13 +732,51 @@ class PdfDocument(_Handle):
             _check(_n.doc_add_image_jpeg(h, data, len(data), width_pt))
         return self
 
-    def add_table(self, table: PdfTable) -> PdfDocument:
-        """Copies the table into the document; the caller still owns `table`."""
+    def add_svg(self, svg: bytes | bytearray | memoryview | str, width_pt: float) -> PdfDocument:
+        """Adds an SVG as vector graphics, `width_pt` points wide; the height follows its aspect ratio.
+
+        `svg` is UTF-8 SVG text: a `str` (encoded here) or bytes. It is parsed now: a document outside the
+        supported subset (see the README), malformed XML or one over the limits raises PdfError (code -4) with the
+        line and the feature in the message, and the document is unchanged. A `width_pt` that is not finite and
+        above 0 raises PdfError (code -3).
+        """
+        data = svg.encode("utf-8") if isinstance(svg, str) else _buffer(svg, "svg")
+        with self._use() as h:
+            _check(_n.doc_add_svg(h, data, len(data), width_pt))
+        return self
+
+    def add_html(self, html: bytes | bytearray | memoryview | str, bookmarks: bool = False) -> PdfDocument:
+        """Parses a page or fragment of HTML and appends its blocks, in order.
+
+        Headings, paragraphs, lists, tables, links and the rest of the documented subset of HTML and CSS
+        (see the README) are accepted; anything outside it, and any HTML over 16 MiB, raises PdfError
+        (code -4) with the line and the feature in the message, and the document is unchanged. With
+        `bookmarks` each heading `h1` to `h6` also gets a bookmark. The page may name fonts added with
+        `name_font` in `font-family`. `html` is UTF-8 text: a `str` (encoded here; a lone surrogate raises
+        UnicodeEncodeError) or bytes.
+        """
+        data = html.encode("utf-8") if isinstance(html, str) else _buffer(html, "html")
+        with self._use() as h:
+            _check(_n.doc_add_html(h, data, len(data), _n.HTML_BOOKMARKS if bookmarks else 0))
+        return self
+
+    def add_table(self, table: PdfTable, font: CustomFont | None = None) -> PdfDocument:
+        """Copies the table into the document; the caller still owns `table`.
+
+        With a `CustomFont` from `add_font` on this document, the header and the body are set in that font
+        (widths come from its advances; an added font is one face, so the header is not bold and its grey
+        shading marks it). A `CustomFont` made by another document raises ValueError. Without `font` the table
+        is set in Helvetica; a built-in `Font` there raises PdfError (code -3).
+        """
         if not isinstance(table, PdfTable):
             raise TypeError(f"table must be PdfTable, not {type(table).__name__}")
+        code = None if font is None else self._font_code(font)
         # Lock order is always document, then table; nothing locks them the other way round.
         with self._use() as h, table._use() as th:
-            _check(_n.doc_add_table(h, th))
+            if code is None:
+                _check(_n.doc_add_table(h, th))
+            else:
+                _check(_n.doc_add_table_with_font(h, th, code))
         return self
 
     def render(self) -> bytes:

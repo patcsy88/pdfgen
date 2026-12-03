@@ -1,3 +1,4 @@
+using System.Text;
 using System.Runtime.InteropServices;
 
 namespace PdfGen;
@@ -86,6 +87,55 @@ public enum PdfBand
     Footer = 1,
 }
 
+/// <summary>The PDF/A levels of <see cref="PdfDocument.SetPdfa"/>. Values match the C ABI <c>PDFGEN_PDFA_*</c> ids.</summary>
+public enum PdfaLevel
+{
+    /// <summary>An ordinary PDF 2.0 file (the default).</summary>
+    Off = 0,
+    /// <summary>PDF/A-4 (ISO 19005-4), base level.</summary>
+    A4 = 4,
+}
+
+/// <summary>The PDF/UA levels of <see cref="PdfDocument.SetPdfUa"/>. Values match the C ABI <c>PDFGEN_PDFUA_*</c> ids.</summary>
+public enum PdfUaLevel
+{
+    /// <summary>An ordinary PDF 2.0 file (the default).</summary>
+    Off = 0,
+    /// <summary>PDF/UA-2 (ISO 14289-2), a tagged file.</summary>
+    Ua2 = 2,
+}
+
+/// <summary>The annotation kinds of <see cref="PdfDocument.AnnotateLast"/>. Values match the C ABI <c>PDFGEN_ANNOT_*</c> ids.</summary>
+public enum PdfAnnotKind
+{
+    /// <summary>A yellow highlight over each line of a text block.</summary>
+    Highlight = 0,
+    /// <summary>A red line under each line of a text block.</summary>
+    Underline = 1,
+    /// <summary>A red line through each line of a text block.</summary>
+    StrikeOut = 2,
+    /// <summary>A sticky note in the left margin, on a text, image or SVG block.</summary>
+    Note = 3,
+}
+
+/// <summary>
+/// What the form field methods of <see cref="PdfDocument"/> share. <see cref="Multiline"/> applies to text fields
+/// only: another field with it set throws <see cref="PdfException"/> (code -3).
+/// </summary>
+public sealed record PdfFieldOptions
+{
+    /// <summary>The viewer must have the field filled in.</summary>
+    public bool Required { get; init; }
+    /// <summary>The viewer does not let the user change the field.</summary>
+    public bool ReadOnly { get; init; }
+    /// <summary>A text field takes several lines.</summary>
+    public bool Multiline { get; init; }
+    /// <summary>A description for assistive technology, 1 to 256 bytes; null for none. PDF/UA mode needs one.</summary>
+    public string? Tooltip { get; init; }
+
+    internal int Flags => (Required ? 1 : 0) | (ReadOnly ? 2 : 0) | (Multiline ? 4 : 0);
+}
+
 /// <summary>
 /// A TrueType font added with <see cref="PdfDocument.AddFont"/>. It is valid for that document only; using it
 /// with another document throws <see cref="ArgumentException"/>, and using it after its document is disposed
@@ -141,6 +191,24 @@ internal static class Interop
         {
             for (int i = 0; i < ptrs.Length; i++)
                 ptrs[i] = Marshal.StringToCoTaskMemUTF8(cells[i]);
+            return use(ptrs);
+        }
+        finally
+        {
+            foreach (var p in ptrs) if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
+        }
+    }
+
+    /// <summary>Runs <paramref name="use"/> with NUL-terminated UTF-8 copies of <paramref name="strings"/>; a null entry stays a null pointer.</summary>
+    internal static int WithOptionalUtf8(string?[] strings, Func<IntPtr[], int> use)
+    {
+        foreach (var s in strings)
+            if (s is not null) NoNul(s, "string");
+        var ptrs = new IntPtr[strings.Length];
+        try
+        {
+            for (int i = 0; i < ptrs.Length; i++)
+                ptrs[i] = strings[i] is null ? IntPtr.Zero : Marshal.StringToCoTaskMemUTF8(strings[i]);
             return use(ptrs);
         }
         finally
@@ -284,6 +352,53 @@ public sealed class PdfDocument : IDisposable
             var p = Marshal.StringToCoTaskMemUTF8(value);
             try { Interop.Check(Native.pdfgen_doc_set_metadata(h, (int)field, p)); }
             finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the PDF/A level <see cref="Render"/> conforms to: <see cref="PdfaLevel.Off"/> (the default) or
+    /// <see cref="PdfaLevel.A4"/>. A PDF/A file has an XMP stream with the PDF/A identification (even with no
+    /// metadata), no Info dictionary (the dates are in the XMP), an sRGB output intent and the Print flag on link
+    /// annotations, and it embeds every font. The four built-in faces are not embedded, so every piece of text
+    /// needs a font from <see cref="AddFont"/> and a table needs <see cref="AddTable(PdfTable, PdfCustomFont)"/>.
+    /// <see cref="Render"/> throws <see cref="PdfException"/> (code -4) with a message naming the block (its
+    /// zero-based position among the blocks added, and its kind) or the band for text or a table in a built-in
+    /// face, a header or footer with text in a built-in face, an SVG with text, or a character the added font has
+    /// no glyph for (this includes the digits of <c>{page}</c>). Set the language with
+    /// <see cref="SetMetadata"/> too: PDF/A-4 recommends it. A level other than <c>Off</c> or <c>A4</c> throws
+    /// <see cref="PdfException"/> (code -3) and keeps the old level.
+    /// </summary>
+    public PdfDocument SetPdfa(PdfaLevel level)
+    {
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_set_pdfa(Handle, (int)level));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the PDF/UA level <see cref="Render"/> conforms to: <see cref="PdfUaLevel.Off"/> (the default) or
+    /// <see cref="PdfUaLevel.Ua2"/>. A PDF/UA-2 file is tagged: it has a structure tree, marked content, the
+    /// document title and language, and the PDF/UA identification in the XMP. <see cref="Render"/> throws
+    /// <see cref="PdfException"/> (code -4) with a message naming the block (its zero-based position among the
+    /// blocks added, and its kind) for text, a table, or a header or footer in a built-in face (use a font from
+    /// <see cref="AddFont"/>), a missing title or language (<see cref="SetMetadata"/> with
+    /// <see cref="PdfMetadataField.Title"/> and <see cref="PdfMetadataField.Language"/>), an image or SVG with
+    /// neither alternative text (<see cref="AltLast"/>) nor <see cref="ArtifactLast"/>, a heading level that skips
+    /// (the first heading is level 1), or a link on an image with no alternative text. The roles of
+    /// <see cref="HeadingLast"/>, <see cref="AltLast"/> and <see cref="ArtifactLast"/> are accepted whether or not
+    /// PDF/UA is on, and ignored when it is off. It combines with <see cref="SetPdfa"/>. A level other than
+    /// <c>Off</c> or <c>Ua2</c> throws <see cref="PdfException"/> (code -3) and keeps the old level.
+    /// </summary>
+    public PdfDocument SetPdfUa(PdfUaLevel level)
+    {
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_set_pdfua(Handle, (int)level));
             GC.KeepAlive(this);
         }
         return this;
@@ -446,7 +561,7 @@ public sealed class PdfDocument : IDisposable
     }
 
     /// <summary>
-    /// Makes the most recently added text or image block a link to an external address. The URI is 1 to 2048
+    /// Makes the most recently added text, image or SVG block a link to an external address. The URI is 1 to 2048
     /// printable ASCII bytes with scheme http, https or mailto. Throws <see cref="PdfException"/> (code -3) and
     /// changes nothing if the URI is rejected, there is no such block or it is already a link. A null URI throws
     /// <see cref="ArgumentNullException"/>; a URI containing NUL throws <see cref="ArgumentException"/>.
@@ -454,7 +569,7 @@ public sealed class PdfDocument : IDisposable
     public PdfDocument LinkLastToUri(string uri) => LinkLast(0, uri, nameof(uri));
 
     /// <summary>
-    /// Makes the most recently added text or image block a link to an anchor of this document, added before or
+    /// Makes the most recently added text, image or SVG block a link to an anchor of this document, added before or
     /// after it with <see cref="AddAnchor"/>. A name that never appears is found only at <see cref="Render"/>,
     /// which throws <see cref="PdfException"/>. Otherwise as <see cref="LinkLastToUri"/>.
     /// </summary>
@@ -470,6 +585,164 @@ public sealed class PdfDocument : IDisposable
             var p = Marshal.StringToCoTaskMemUTF8(target);
             try { Interop.Check(Native.pdfgen_doc_link_last(h, kind, p)); }
             finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Makes the most recently added text block a heading of level 1 to 6 (a text block is a paragraph by default).
+    /// A level outside 1 to 6, no block, a last block that is not text, or one that already has a role throws
+    /// <see cref="PdfException"/> (code -3) whose message says why; the document is unchanged.
+    /// </summary>
+    public PdfDocument HeadingLast(int level)
+    {
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_heading_last(Handle, level));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Gives the most recently added image or SVG block alternative text: 1 to 1024 bytes of UTF-8 without control
+    /// characters other than TAB, LF and CR. A rejected text, no block, a last block that is not an image or an SVG,
+    /// or one that already has a role throws <see cref="PdfException"/> (code -3) whose message says why; the
+    /// document is unchanged. A null text throws <see cref="ArgumentNullException"/>; a text containing NUL throws
+    /// <see cref="ArgumentException"/>.
+    /// </summary>
+    public PdfDocument AltLast(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        Interop.NoNul(text, nameof(text));
+        lock (_gate)
+        {
+            var h = Handle;
+            var p = Marshal.StringToCoTaskMemUTF8(text);
+            try { Interop.Check(Native.pdfgen_doc_alt_last(h, p)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Marks the most recently added image, SVG or text block as decorative: an artifact, skipped by assistive
+    /// technology. No block, a last block that is not an image, an SVG or text, or one that already has a role throws
+    /// <see cref="PdfException"/> (code -3) whose message says why; the document is unchanged.
+    /// </summary>
+    public PdfDocument ArtifactLast()
+    {
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_artifact_last(Handle));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Annotates the most recently added block with <paramref name="contents"/>, 1 to 4096 bytes of text. Highlight,
+    /// underline and strike-out mark every line of a text block; a note goes on a text, image or SVG block. A block
+    /// carries at most one annotation of each kind and may also be a link. An unknown kind, a rejected text, no
+    /// block, a last block the kind does not apply to or a repeated kind throws <see cref="PdfException"/> (code -3)
+    /// whose message says why; the document is unchanged. A null text throws <see cref="ArgumentNullException"/>; a
+    /// text containing NUL throws <see cref="ArgumentException"/>.
+    /// </summary>
+    public PdfDocument AnnotateLast(PdfAnnotKind kind, string contents)
+    {
+        ArgumentNullException.ThrowIfNull(contents);
+        Interop.NoNul(contents, nameof(contents));
+        lock (_gate)
+        {
+            var h = Handle;
+            var p = Marshal.StringToCoTaskMemUTF8(contents);
+            try { Interop.Check(Native.pdfgen_doc_annotate_last(h, (int)kind, p)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a text field holding <paramref name="value"/> (null: empty) as a block at the left margin, <paramref name="width"/>
+    /// by <paramref name="height"/> points (8 to 495 by 8 to 700). The field rules (the name: 1 to 128 printable
+    /// ASCII bytes without '.', unique in the document; sizes; value; tooltip) are checked by <see cref="Render"/>,
+    /// which throws <see cref="PdfException"/> (code -4) naming the block. A size that is not finite and above 0 or
+    /// an unknown flag throws <see cref="PdfException"/> (code -3) at once. A null name throws
+    /// <see cref="ArgumentNullException"/>; a string containing NUL throws <see cref="ArgumentException"/>. PDF/UA
+    /// mode needs a tooltip and refuses text fields; PDF/A mode refuses every field.
+    /// </summary>
+    public PdfDocument AddTextField(string name, string? value = null, float width = 200f, float height = 20f, PdfFieldOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        options ??= new PdfFieldOptions();
+        lock (_gate)
+        {
+            var h = Handle;
+            Interop.Check(Interop.WithOptionalUtf8(new[] { name, value, options.Tooltip },
+                p => Native.pdfgen_doc_add_text_field(h, p[0], p[1], width, height, options.Flags, p[2])));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a check box as a block, a square of <paramref name="size"/> points (8 to 100), ticked if
+    /// <paramref name="isChecked"/>. Errors as for <see cref="AddTextField"/>.
+    /// </summary>
+    public PdfDocument AddCheckbox(string name, bool isChecked = false, float size = 14f, PdfFieldOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        options ??= new PdfFieldOptions();
+        lock (_gate)
+        {
+            var h = Handle;
+            Interop.Check(Interop.WithOptionalUtf8(new[] { name, options.Tooltip },
+                p => Native.pdfgen_doc_add_checkbox(h, p[0], isChecked ? 1 : 0, size, options.Flags, p[1])));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds one radio button of the group <paramref name="group"/> (the field's name) as a block, a square of
+    /// <paramref name="size"/> points (8 to 100), on if <paramref name="selected"/>. <paramref name="exportValue"/> is
+    /// the group's value when this button is on (1 to 64 printable ASCII bytes without '/', unique in the group).
+    /// Add the buttons of a group one after the other; at most one is selected. Errors as for <see cref="AddTextField"/>.
+    /// </summary>
+    public PdfDocument AddRadio(string group, string exportValue, bool selected = false, float size = 14f, PdfFieldOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        ArgumentNullException.ThrowIfNull(exportValue);
+        options ??= new PdfFieldOptions();
+        lock (_gate)
+        {
+            var h = Handle;
+            Interop.Check(Interop.WithOptionalUtf8(new[] { group, exportValue, options.Tooltip },
+                p => Native.pdfgen_doc_add_radio(h, p[0], p[1], selected ? 1 : 0, size, options.Flags, p[2])));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a drop-down of <paramref name="choices"/> (1 to 256 strings of 1 to 256 bytes) as a block.
+    /// <paramref name="selected"/> is the index of the chosen choice or null for none; a negative index throws
+    /// <see cref="PdfException"/> (code -3) except -1 (none), one past the choices is reported by
+    /// <see cref="Render"/> (code -4). Errors as for <see cref="AddTextField"/>.
+    /// </summary>
+    public PdfDocument AddDropdown(string name, IReadOnlyList<string> choices, int? selected = null, float width = 200f, float height = 20f, PdfFieldOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        options ??= new PdfFieldOptions();
+        lock (_gate)
+        {
+            var h = Handle;
+            Interop.Check(Interop.WithOptionalUtf8(new[] { name, options.Tooltip },
+                np => Interop.WithUtf8(choices,
+                    cp => Native.pdfgen_doc_add_dropdown(h, np[0], cp, (UIntPtr)cp.Length, selected ?? -1, width, height, options.Flags, np[1]))));
             GC.KeepAlive(this);
         }
         return this;
@@ -517,6 +790,32 @@ public sealed class PdfDocument : IDisposable
         return this;
     }
 
+    /// <summary>
+    /// Gives a font from <see cref="AddFont"/> a name that the CSS <c>font-family</c> of <see cref="AddHtml"/> can
+    /// use: 1 to 64 characters without control characters, commas, quotes or backslashes. Names compare without
+    /// regard to ASCII case or to runs of white space; a regular and a bold face of one family are two names,
+    /// <c>Name</c> and <c>Name Bold</c>. A bad name, a name already taken, or more than 256 names throws
+    /// <see cref="PdfException"/> (code -3) and changes nothing. Throws <see cref="ArgumentException"/> if the font
+    /// belongs to another document.
+    /// </summary>
+    public PdfDocument NameFont(string name, PdfCustomFont font)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(font);
+        Interop.NoNul(name, nameof(name));
+        if (!ReferenceEquals(font.Owner, this))
+            throw new ArgumentException("font belongs to another document", nameof(font));
+        lock (_gate)
+        {
+            var h = Handle;
+            var p = Marshal.StringToCoTaskMemUTF8(name);
+            try { Interop.Check(Native.pdfgen_doc_name_font(h, p, font.Code)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
     public PdfDocument AddPageBreak()
     {
         lock (_gate)
@@ -552,6 +851,62 @@ public sealed class PdfDocument : IDisposable
         return this;
     }
 
+    /// <summary>
+    /// Adds an SVG as vector graphics, <paramref name="widthPt"/> points wide; the height follows its aspect ratio.
+    /// <paramref name="svg"/> is UTF-8 SVG text. It is parsed now: a document outside the supported subset (see the
+    /// README), malformed XML or one over the limits throws <see cref="PdfException"/> (code -4) whose message has
+    /// the line and the feature, and the document is unchanged. A <paramref name="widthPt"/> that is not finite and
+    /// above 0 throws <see cref="PdfException"/> with code -3.
+    /// </summary>
+    public PdfDocument AddSvg(byte[] svg, float widthPt)
+    {
+        ArgumentNullException.ThrowIfNull(svg);
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_add_svg(Handle, svg, (UIntPtr)svg.Length, widthPt));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// As <see cref="AddSvg(byte[], float)"/> for SVG text in a string, encoded as UTF-8. A string with an unpaired
+    /// surrogate throws <see cref="ArgumentException"/>; null throws <see cref="ArgumentNullException"/>.
+    /// </summary>
+    public PdfDocument AddSvg(string svg, float widthPt)
+    {
+        ArgumentNullException.ThrowIfNull(svg);
+        byte[] data;
+        try { data = StrictUtf8.GetBytes(svg); }
+        catch (EncoderFallbackException e) { throw new ArgumentException("svg must not contain an unpaired surrogate", nameof(svg), e); }
+        return AddSvg(data, widthPt);
+    }
+
+    /// <summary>
+    /// Parses a page or fragment of HTML and appends its blocks, in order: headings, paragraphs, lists, tables,
+    /// links and the rest of the documented subset of HTML and CSS (see the README). Anything outside the subset
+    /// throws <see cref="PdfException"/> (code -4) whose message names it and its line, and the document is
+    /// unchanged. With <paramref name="bookmarks"/> each heading <c>h1</c> to <c>h6</c> also gets a bookmark. The
+    /// page may name fonts added with <see cref="NameFont"/> in <c>font-family</c>. At most 16 MiB of UTF-8 (more
+    /// throws <see cref="PdfException"/>). A string with an unpaired surrogate throws
+    /// <see cref="ArgumentException"/>; null throws <see cref="ArgumentNullException"/>.
+    /// </summary>
+    public PdfDocument AddHtml(string html, bool bookmarks = false)
+    {
+        ArgumentNullException.ThrowIfNull(html);
+        byte[] data;
+        try { data = StrictUtf8.GetBytes(html); }
+        catch (EncoderFallbackException e) { throw new ArgumentException("html must not contain an unpaired surrogate", nameof(html), e); }
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_add_html(Handle, data, (UIntPtr)data.Length, bookmarks ? 1 : 0));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
     /// <summary>Copies the table into the document; the caller still owns <paramref name="table"/>.</summary>
     public PdfDocument AddTable(PdfTable table)
     {
@@ -561,6 +916,28 @@ public sealed class PdfDocument : IDisposable
         lock (table.Gate)
         {
             Interop.Check(Native.pdfgen_doc_add_table(Handle, table.Handle));
+            GC.KeepAlive(this);
+            GC.KeepAlive(table);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Copies the table into the document, set in <paramref name="font"/> (from <see cref="AddFont"/>) for the
+    /// header and the body; the caller still owns <paramref name="table"/>. Widths come from the font's advances.
+    /// An added font is one face, so the header is not bold: its grey shading marks it. Throws
+    /// <see cref="ArgumentException"/> if the font belongs to another document.
+    /// </summary>
+    public PdfDocument AddTable(PdfTable table, PdfCustomFont font)
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(font);
+        if (!ReferenceEquals(font.Owner, this))
+            throw new ArgumentException("font belongs to another document", nameof(font));
+        lock (_gate)
+        lock (table.Gate)
+        {
+            Interop.Check(Native.pdfgen_doc_add_table_with_font(Handle, table.Handle, font.Code));
             GC.KeepAlive(this);
             GC.KeepAlive(table);
         }

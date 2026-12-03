@@ -178,6 +178,23 @@ int32_t pdfgen_doc_set_page_numbering(PdfgenDoc *doc, uint32_t first_page_number
 #define PDFGEN_LINK_URI    0
 #define PDFGEN_LINK_ANCHOR 1
 
+/* PDF/A levels for pdfgen_doc_set_pdfa(). */
+#define PDFGEN_PDFA_OFF 0
+#define PDFGEN_PDFA_4   4
+
+/* Sets the PDF/A level pdfgen_doc_render() conforms to: PDFGEN_PDFA_OFF (the default, an ordinary PDF 2.0
+ * file) or PDFGEN_PDFA_4 (PDF/A-4, ISO 19005-4, base level). A PDF/A file has an XMP stream with the PDF/A
+ * identification (even with no metadata), no Info dictionary (the dates are in the XMP), an sRGB output
+ * intent, the Print flag on link annotations, and none of the four built-in fonts, which PDF/A requires to be
+ * embedded and this library does not embed. So every piece of text needs an added font (pdfgen_doc_add_font()),
+ * and a table needs pdfgen_doc_add_table_with_font(). pdfgen_doc_render() fails with PDFGEN_ERR_CORE, the block
+ * (its zero-based position among the blocks added, and its kind) or the band in pdfgen_last_error(), for text
+ * or a table in a built-in face, a header or footer with text in a built-in face, an SVG with text, or a
+ * character the added font has no glyph for (including the digits of {page}). Set the language with
+ * pdfgen_doc_set_metadata(): PDF/A-4 recommends it. A document that never calls this renders as before.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); a level other than 0 or 4 (PDFGEN_ERR_ARG; the level stays). */
+int32_t pdfgen_doc_set_pdfa(PdfgenDoc *doc, int32_t level);
+
 /* Names the place of the next content (the top of its first line, a table's first row or an image) so a link
  * can point at it. Add it before the block it names. name is 1 to 64 bytes of A-Z a-z 0-9 . _ -, unique in the
  * document. The name is checked by pdfgen_doc_render(), which fails with PDFGEN_ERR_CORE for a bad or repeated
@@ -193,14 +210,101 @@ int32_t pdfgen_doc_add_anchor(PdfgenDoc *doc, const char *name);
  * (PDFGEN_ERR_ARG). */
 int32_t pdfgen_doc_add_bookmark(PdfgenDoc *doc, const char *title, int32_t level);
 
-/* Makes the most recently added text or image block a link: all of it is clickable. kind is a PDFGEN_LINK_*
+/* Makes the most recently added text, image or SVG block a link: all of it is clickable. kind is a PDFGEN_LINK_*
  * id. For PDFGEN_LINK_URI, target is 1 to 2048 bytes of printable ASCII (percent-encode a space or a
  * non-ASCII character) with the scheme http, https or mailto. For PDFGEN_LINK_ANCHOR it is the name of an
  * anchor, added before or after the block; pdfgen_doc_render() fails with PDFGEN_ERR_CORE if there is none.
  * Errors: NULL doc or target (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); an unknown kind, a rejected
- * target, no block, a last block that is not text or an image, or one that is already a link (PDFGEN_ERR_ARG;
+ * target, no block, a last block that is not text, an image or an SVG, or one that is already a link (PDFGEN_ERR_ARG;
  * the document is unchanged and the message is in pdfgen_last_error()). */
 int32_t pdfgen_doc_link_last(PdfgenDoc *doc, int32_t kind, const char *target);
+
+/* PDF/UA levels for pdfgen_doc_set_pdfua(). */
+#define PDFGEN_PDFUA_OFF 0
+#define PDFGEN_PDFUA_2   2
+
+/* Sets the PDF/UA level pdfgen_doc_render() conforms to: PDFGEN_PDFUA_OFF (the default, an ordinary file) or
+ * PDFGEN_PDFUA_2 (PDF/UA-2, ISO 14289-2: a tagged file with a structure tree, marked content, the document
+ * title and language, and the PDF/UA identification in the XMP). pdfgen_doc_render() fails with
+ * PDFGEN_ERR_CORE, naming the block in pdfgen_last_error(), for text, a table or a header or footer in a
+ * built-in face (add a font with pdfgen_doc_add_font()), a missing title or language
+ * (pdfgen_doc_set_metadata()), an image or SVG with neither alternative text nor pdfgen_doc_artifact_last(),
+ * a heading level that skips (the first heading is 1), or a link on an image with no alternative text. The
+ * roles below are accepted whether or not PDF/UA is on, and ignored when it is off. Combines with PDF/A.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); a level other than 0 or 2 (PDFGEN_ERR_ARG; the level stays). */
+int32_t pdfgen_doc_set_pdfua(PdfgenDoc *doc, int32_t level);
+
+/* Makes the most recently added text block a heading of level 1 to 6 (default: a paragraph).
+ * Errors: NULL doc (PDFGEN_ERR_NULL); a level outside 1 to 6, no block, a last block that is not text, or one
+ * that already has a role (PDFGEN_ERR_ARG; the document is unchanged and the message is in
+ * pdfgen_last_error()). */
+int32_t pdfgen_doc_heading_last(PdfgenDoc *doc, int32_t level);
+
+/* Gives the most recently added image or SVG block alternative text: 1 to 1024 bytes of UTF-8 without control
+ * characters other than TAB, LF and CR.
+ * Errors: NULL doc or text (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); a rejected text, no block, a last
+ * block that is not an image or an SVG, or one that already has a role (PDFGEN_ERR_ARG; the document is
+ * unchanged and the message is in pdfgen_last_error()). */
+int32_t pdfgen_doc_alt_last(PdfgenDoc *doc, const char *text);
+
+/* Marks the most recently added image, SVG or text block as decorative: an artifact, skipped by assistive
+ * technology.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); no block, a last block that is not an image, an SVG or text, or one that
+ * already has a role (PDFGEN_ERR_ARG; the document is unchanged and the message is in pdfgen_last_error()). */
+int32_t pdfgen_doc_artifact_last(PdfgenDoc *doc);
+
+/* Annotation kinds for pdfgen_doc_annotate_last(). */
+#define PDFGEN_ANNOT_HIGHLIGHT 0
+#define PDFGEN_ANNOT_UNDERLINE 1
+#define PDFGEN_ANNOT_STRIKEOUT 2
+#define PDFGEN_ANNOT_NOTE      3
+
+/* Adds an annotation to the most recently added block. A highlight, underline or strike-out marks every line of
+ * a text block; a note (a sticky-note icon in the left margin) goes on a text, image or SVG block. contents is
+ * the annotation's text: 1 to 4096 bytes of UTF-8. A block carries at most 8 annotations, one of each kind;
+ * annotations combine with a link on the same block.
+ * Errors: NULL doc or contents (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); an unknown kind, a rejected
+ * text, no block, a last block the kind does not apply to, or a repeated kind (PDFGEN_ERR_ARG; the document is
+ * unchanged and the message is in pdfgen_last_error()). */
+int32_t pdfgen_doc_annotate_last(PdfgenDoc *doc, int32_t kind, const char *contents);
+
+/* Flags for the form field functions below. */
+#define PDFGEN_FIELD_FLAG_REQUIRED  1
+#define PDFGEN_FIELD_FLAG_READONLY  2
+#define PDFGEN_FIELD_FLAG_MULTILINE 4 /* text fields only */
+
+/* The functions below add an interactive form field as a block at the left margin, laid out like an image
+ * (moved to a new page if it does not fit). A document with a field has an /AcroForm. width_pt and height_pt
+ * (size_pt for a check box and a radio button, a square) must be finite and > 0, flags only the flags above
+ * (PDFGEN_ERR_ARG otherwise, and the document is unchanged). Every other rule is checked by pdfgen_doc_render(),
+ * which fails with PDFGEN_ERR_CORE and the field in pdfgen_last_error(): a name of 1 to 128 printable ASCII
+ * bytes without '.', unique in the document; a text value of at most 65536 bytes with no control character but
+ * TAB, LF and CR (LF and CR only in a multiline field); a tooltip of 1 to 256 bytes; a text field or drop-down
+ * 8 to 495 pt wide and 8 to 700 pt high, a check box or radio button 8 to 100 pt; a drop-down with 1 to 256
+ * options of 1 to 256 bytes each and selected in range; a radio group of at most 64 buttons, each with its own
+ * export value (1 to 64 printable ASCII bytes without '/'), at most one selected. In PDF/UA mode every field
+ * needs a tooltip and a text field or drop-down is refused; in PDF/A mode every field is refused.
+ * A NULL value or tooltip means none. A field cannot be linked or annotated or given a PDF/UA role; an anchor or bookmark added before it resolves to its top.
+ * Errors common to all four: NULL doc or a required string (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8). */
+
+/* Adds a text field holding value (NULL: empty). */
+int32_t pdfgen_doc_add_text_field(PdfgenDoc *doc, const char *name, const char *value, float width_pt, float height_pt,
+                                  int32_t flags, const char *tooltip);
+
+/* Adds a check box, ticked if checked is nonzero. */
+int32_t pdfgen_doc_add_checkbox(PdfgenDoc *doc, const char *name, int32_t checked, float size_pt, int32_t flags,
+                                const char *tooltip);
+
+/* Adds one radio button of the group (the name of the field), whose value is export_value when this button is
+ * on; selected nonzero turns it on. The buttons of a group are added one after the other, with the same group. */
+int32_t pdfgen_doc_add_radio(PdfgenDoc *doc, const char *group, const char *export_value, int32_t selected,
+                             float size_pt, int32_t flags, const char *tooltip);
+
+/* Adds a drop-down of the n option strings in options (NULL only if n is 0); selected is the index of the
+ * chosen option, or -1 for none (any other negative value is PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_add_dropdown(PdfgenDoc *doc, const char *name, const char *const *options, size_t n,
+                                int32_t selected, float width_pt, float height_pt, int32_t flags,
+                                const char *tooltip);
 
 /* Starts a new page. */
 int32_t pdfgen_doc_add_page_break(PdfgenDoc *doc);
@@ -215,6 +319,41 @@ int32_t pdfgen_doc_add_image_raw(PdfgenDoc *doc, uint32_t width, uint32_t height
 /* Adds a JPEG, embedded without re-encoding. A file that is not a JPEG the engine can read gives
  * PDFGEN_ERR_CORE. The data is copied. */
 int32_t pdfgen_doc_add_image_jpeg(PdfgenDoc *doc, const uint8_t *data, size_t len, float width_pt);
+
+/* Adds an SVG as vector graphics, width_pt points wide (finite and > 0; the height follows the SVG's aspect
+ * ratio, and a block wider than the text area is scaled down). data is UTF-8 SVG text of len bytes, not
+ * NUL-terminated; data may be NULL only if len is 0. It is parsed here and copied: nothing keeps the pointer.
+ * Only a documented subset of SVG 1.1 is accepted (see the README): anything else, malformed XML, or a document
+ * over the limits (8 MiB, 32 levels, 100000 elements, 1000000 path segments) gives PDFGEN_ERR_CORE with the
+ * line and the feature in pdfgen_last_error(), and the document is unchanged. Errors: NULL doc, or NULL data
+ * with len above 0 (PDFGEN_ERR_NULL); width_pt not finite and > 0 (PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_add_svg(PdfgenDoc *doc, const uint8_t *data, size_t len, float width_pt);
+
+/* Flags for pdfgen_doc_add_html(). */
+#define PDFGEN_HTML_BOOKMARKS 1 /* add a bookmark for each heading h1 to h6 */
+
+/* Gives a font added with pdfgen_doc_add_font() a name that the CSS font-family of pdfgen_doc_add_html() can
+ * use: 1 to 64 bytes of UTF-8 with no control character, comma, quote or backslash; names compare without regard
+ * to ASCII case or to runs of white space. A regular and a bold face of one family are two names, "Name" and
+ * "Name Bold". The built-in faces are named by the engine (Helvetica, Arial, sans-serif, Courier, monospace; a
+ * name given here takes precedence). At most 256 names per document.
+ * Errors: NULL doc or name (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); a built-in font code (0 to 3), a
+ * code that is not one of this document's added fonts, a bad name, or a name already taken or one too many
+ * (PDFGEN_ERR_ARG; the document is unchanged and the message is in pdfgen_last_error()). */
+int32_t pdfgen_doc_name_font(PdfgenDoc *doc, const char *name, int32_t font);
+
+/* Parses a page or fragment of HTML and appends its blocks to the document, in order. html is UTF-8 text of len
+ * bytes, not NUL-terminated, at most 16 MiB (16777216 bytes); it may be NULL only if len is 0. flags is 0 or
+ * PDFGEN_HTML_BOOKMARKS. Only a documented subset of HTML and CSS is accepted (see the README): headings,
+ * paragraphs, line breaks, lists, rules, tables, data: JPEG and SVG images, inline svg, links, anchors, form
+ * controls and page breaks; everything else (an element, an attribute, a CSS property or value, an unclosed
+ * tag) is rejected by name and line. Nothing is read from files or the network. The title and html lang fill the
+ * metadata title and language if the document has none. The text is parsed here and copied: nothing keeps the
+ * pointer. The page is all or nothing, and the blocks are then checked by pdfgen_doc_render() like any others.
+ * Errors: NULL doc, or NULL html with len above 0 (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); flag bits
+ * other than PDFGEN_HTML_BOOKMARKS (PDFGEN_ERR_ARG); a page the core rejects, or one over 16 MiB (PDFGEN_ERR_CORE,
+ * with the line and the feature in pdfgen_last_error()). On every error the document is unchanged. */
+int32_t pdfgen_doc_add_html(PdfgenDoc *doc, const uint8_t *html, size_t len, int32_t flags);
 
 /* Creates a table with ncols columns of the given widths in points, and the given font size.
  * Returns NULL on error (message in pdfgen_last_error()): widths NULL, ncols 0, or any width or the font
@@ -234,6 +373,14 @@ int32_t pdfgen_table_add_row(PdfgenTable *t, const char *const *cells, size_t n)
 /* Copies the table's current state into the document. The caller still owns t and must free it; later
  * changes to t do not affect the document. */
 int32_t pdfgen_doc_add_table(PdfgenDoc *doc, const PdfgenTable *t);
+
+/* Like pdfgen_doc_add_table(), but the header and the body are set in an added font: font is a code from
+ * pdfgen_doc_add_font() for this document. Widths come from the font's advances and cells wrap as text does;
+ * an added font is one face, so the header is not bold (its grey shading marks it). A PDF/A document needs
+ * this function for every table, since the built-in faces are not embedded.
+ * Errors: NULL doc or t (PDFGEN_ERR_NULL); a built-in code (0 to 3) or a code that is not one of this
+ * document's added fonts (PDFGEN_ERR_ARG; use pdfgen_doc_add_table() for the built-in faces). */
+int32_t pdfgen_doc_add_table_with_font(PdfgenDoc *doc, const PdfgenTable *t, int32_t font);
 
 /* Renders the document to PDF bytes. On success *out_data points to *out_len bytes, to be released with
  * pdfgen_buffer_free(*out_data, *out_len). On failure *out_data is NULL and *out_len is 0. Besides the

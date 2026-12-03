@@ -4,10 +4,15 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Locale;
 
 /** A document being built. Close it when done. Not thread-safe: use one instance per thread. */
@@ -90,6 +95,245 @@ public final class PdfDocument extends NativeHandle {
             MemorySegment c = value == null ? MemorySegment.NULL : utf8(arena, value, "value");
             try (Hold h = hold()) {
                 PdfException.check(Native.get().docSetMetadata(h.handle, field.id, c));
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Sets the PDF/A level {@link #render()} conforms to: {@link PdfaLevel#OFF} (the default, an ordinary PDF 2.0 file)
+     * or {@link PdfaLevel#A4}. A PDF/A file has an XMP stream with the PDF/A identification (even with no metadata),
+     * no Info dictionary (the dates are in the XMP), an sRGB output intent and the Print flag on link annotations, and
+     * it embeds every font. The four built-in faces are not embedded, so every piece of text needs a font from
+     * {@link #addFont(byte[])} and a table needs {@link #addTable(PdfTable, CustomFont)}.
+     *
+     * <p>{@link #render()} throws {@link PdfException} with code -4, and a message that names the block (its zero-based
+     * position among the blocks added, and its kind) or the band, for text or a table in a built-in face, a header or
+     * footer with text in a built-in face, an SVG with text, or a character the added font has no glyph for (this
+     * includes the digits of {@code {page}}). Set the language with {@link MetadataField#LANGUAGE} too: PDF/A-4
+     * recommends it.
+     *
+     * @throws NullPointerException if {@code level} is null
+     */
+    public PdfDocument setPdfa(PdfaLevel level) {
+        if (level == null) {
+            throw new NullPointerException("level must not be null");
+        }
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docSetPdfa(h.handle, level.id));
+        }
+        return this;
+    }
+
+    /**
+     * Sets the PDF/UA level {@link #render()} conforms to: {@link PdfUaLevel#OFF} (the default, an ordinary PDF 2.0
+     * file) or {@link PdfUaLevel#UA2} (PDF/UA-2, ISO 14289-2: a tagged file with a structure tree, marked content,
+     * the document title and language, and the PDF/UA identification in the XMP). It combines with
+     * {@link #setPdfa(PdfaLevel)}.
+     *
+     * <p>{@link #render()} throws {@link PdfException} with code -4, and a message that names the block (its zero-based
+     * position among the blocks added, and its kind) or the band, for text, a table or a header or footer in a
+     * built-in face (add a font with {@link #addFont(byte[])}), a missing title or language
+     * ({@link #setMetadata(MetadataField, String)}), an image or SVG with neither alternative text
+     * ({@link #altLast(String)}) nor {@link #artifactLast()}, a heading level that skips (the first heading is 1), or
+     * a link on an image with no alternative text. {@link #headingLast(int)}, {@link #altLast(String)} and
+     * {@link #artifactLast()} are accepted whether or not PDF/UA is on, and ignored when it is off.
+     *
+     * @throws NullPointerException if {@code level} is null
+     */
+    public PdfDocument setPdfUa(PdfUaLevel level) {
+        if (level == null) {
+            throw new NullPointerException("level must not be null");
+        }
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docSetPdfua(h.handle, level.id));
+        }
+        return this;
+    }
+
+    /**
+     * Makes the most recently added text block a heading of level 1 to 6 (default: a paragraph). Under PDF/UA the
+     * first heading must be level 1 and a level may not skip.
+     *
+     * @throws PdfException with code -3 if {@code level} is outside 1 to 6, there is no block, the block is not text
+     *     or it already has a role
+     */
+    public PdfDocument headingLast(int level) {
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docHeadingLast(h.handle, level));
+        }
+        return this;
+    }
+
+    /**
+     * Gives the most recently added image or SVG block alternative text: 1 to 1024 bytes of UTF-8 without control
+     * characters other than TAB, LF and CR.
+     *
+     * @throws NullPointerException if {@code text} is null
+     * @throws IllegalArgumentException if {@code text} contains a NUL character
+     * @throws PdfException with code -3 if the text is rejected, there is no block, the block is not an image or an
+     *     SVG, or it already has a role
+     */
+    public PdfDocument altLast(String text) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment c = utf8(arena, text, "text");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAltLast(h.handle, c));
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Marks the most recently added image, SVG or text block as decorative: an artifact, skipped by assistive
+     * technology.
+     *
+     * @throws PdfException with code -3 if there is no block, the block is not an image, an SVG or text, or it
+     *     already has a role
+     */
+    public PdfDocument artifactLast() {
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docArtifactLast(h.handle));
+        }
+        return this;
+    }
+
+    /**
+     * Annotates the most recently added block. {@code contents} is the annotation's text, 1 to 4096 bytes.
+     * {@link PdfAnnotKind#HIGHLIGHT}, {@link PdfAnnotKind#UNDERLINE} and {@link PdfAnnotKind#STRIKEOUT} mark every
+     * line of a text block; {@link PdfAnnotKind#NOTE} goes on a text, image or SVG block. A block carries at most one
+     * annotation of each kind and may also be a link.
+     *
+     * @throws NullPointerException if {@code kind} or {@code contents} is null
+     * @throws IllegalArgumentException if {@code contents} contains a NUL character
+     * @throws PdfException with code -3 if the text is rejected, there is no block, the block is not one the kind
+     *     applies to, or it already has an annotation of this kind; the document is unchanged
+     */
+    public PdfDocument annotateLast(PdfAnnotKind kind, String contents) {
+        if (kind == null) {
+            throw new NullPointerException("kind must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment c = utf8(arena, contents, "contents");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAnnotateLast(h.handle, kind.id, c));
+            }
+        }
+        return this;
+    }
+
+    private static MemorySegment utf8OrNull(Arena arena, String s, String name) {
+        return s == null ? MemorySegment.NULL : utf8(arena, s, name);
+    }
+
+    /** A 200 by 20 pt text field, as {@link #addTextField(String, String, float, float, FieldOptions)} with no options. */
+    public PdfDocument addTextField(String name, String value) {
+        return addTextField(name, value, 200f, 20f, FieldOptions.none());
+    }
+
+    /**
+     * Adds a text field holding {@code value} (null: empty) as a block at the left margin, {@code width} by
+     * {@code height} points (8 to 495 by 8 to 700). The field rules (the name: 1 to 128 printable ASCII bytes without
+     * '.', unique in the document; sizes; value; tooltip) are checked by {@link #render()}, which throws
+     * {@link PdfException} with code -4 naming the block. PDF/UA mode needs a tooltip and refuses text fields; PDF/A
+     * mode refuses every field.
+     *
+     * @throws NullPointerException if {@code name} or {@code options} is null
+     * @throws IllegalArgumentException if a string contains a NUL character
+     * @throws PdfException with code -3 if a size is not finite and above 0, or {@code options} sets a flag the
+     *     field does not take
+     */
+    public PdfDocument addTextField(String name, String value, float width, float height, FieldOptions options) {
+        if (options == null) {
+            throw new NullPointerException("options must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment n = utf8(arena, name, "name");
+            MemorySegment v = utf8OrNull(arena, value, "value");
+            MemorySegment t = utf8OrNull(arena, options.tooltip(), "tooltip");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddTextField(h.handle, n, v, width, height, options.flags(), t));
+            }
+        }
+        return this;
+    }
+
+    /** A 14 pt check box, as {@link #addCheckbox(String, boolean, float, FieldOptions)} with no options. */
+    public PdfDocument addCheckbox(String name, boolean checked) {
+        return addCheckbox(name, checked, 14f, FieldOptions.none());
+    }
+
+    /**
+     * Adds a check box as a block, a square of {@code size} points (8 to 100), ticked if {@code checked}. Errors as
+     * for {@link #addTextField(String, String, float, float, FieldOptions)}.
+     */
+    public PdfDocument addCheckbox(String name, boolean checked, float size, FieldOptions options) {
+        if (options == null) {
+            throw new NullPointerException("options must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment n = utf8(arena, name, "name");
+            MemorySegment t = utf8OrNull(arena, options.tooltip(), "tooltip");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddCheckbox(h.handle, n, checked ? 1 : 0, size, options.flags(), t));
+            }
+        }
+        return this;
+    }
+
+    /** A 14 pt radio button, as {@link #addRadio(String, String, boolean, float, FieldOptions)} with no options. */
+    public PdfDocument addRadio(String group, String exportValue, boolean selected) {
+        return addRadio(group, exportValue, selected, 14f, FieldOptions.none());
+    }
+
+    /**
+     * Adds one radio button of the group {@code group} (the field's name) as a block, a square of {@code size}
+     * points (8 to 100), on if {@code selected}. {@code exportValue} is the group's value when this button is on
+     * (1 to 64 printable ASCII bytes without '/', unique in the group). Add the buttons of a group one after the
+     * other; at most one is selected. Errors as for
+     * {@link #addTextField(String, String, float, float, FieldOptions)}.
+     */
+    public PdfDocument addRadio(String group, String exportValue, boolean selected, float size, FieldOptions options) {
+        if (options == null) {
+            throw new NullPointerException("options must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment g = utf8(arena, group, "group");
+            MemorySegment e = utf8(arena, exportValue, "exportValue");
+            MemorySegment t = utf8OrNull(arena, options.tooltip(), "tooltip");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddRadio(h.handle, g, e, selected ? 1 : 0, size, options.flags(), t));
+            }
+        }
+        return this;
+    }
+
+    /** A 200 by 20 pt drop-down, as {@link #addDropdown(String, List, int, float, float, FieldOptions)} with no options. */
+    public PdfDocument addDropdown(String name, List<String> choices, int selected) {
+        return addDropdown(name, choices, selected, 200f, 20f, FieldOptions.none());
+    }
+
+    /**
+     * Adds a drop-down of {@code choices} (1 to 256 strings of 1 to 256 bytes) as a block. {@code selected} is the
+     * index of the chosen choice, or -1 for none; another negative value throws {@link PdfException} with code -3,
+     * and one past the choices is reported by {@link #render()} (code -4). Errors as for
+     * {@link #addTextField(String, String, float, float, FieldOptions)}.
+     */
+    public PdfDocument addDropdown(String name, List<String> choices, int selected, float width, float height,
+            FieldOptions options) {
+        if (choices == null) {
+            throw new NullPointerException("choices must not be null");
+        }
+        if (options == null) {
+            throw new NullPointerException("options must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment n = utf8(arena, name, "name");
+            MemorySegment array = cellArray(arena, choices.toArray(new String[0]));
+            MemorySegment t = utf8OrNull(arena, options.tooltip(), "tooltip");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddDropdown(h.handle, n, array, choices.size(), selected, width,
+                        height, options.flags(), t));
             }
         }
         return this;
@@ -244,7 +488,7 @@ public final class PdfDocument extends NativeHandle {
     }
 
     /**
-     * Makes the most recently added text or image block a link to an external URI. A block takes one link.
+     * Makes the most recently added text, image or SVG block a link to an external URI. A block takes one link.
      *
      * @throws NullPointerException if {@code uri} is null
      * @throws IllegalArgumentException if {@code uri} contains a NUL character
@@ -256,7 +500,7 @@ public final class PdfDocument extends NativeHandle {
     }
 
     /**
-     * Makes the most recently added text or image block a link to an anchor added with {@link #addAnchor(String)},
+     * Makes the most recently added text, image or SVG block a link to an anchor added with {@link #addAnchor(String)},
      * before or after the block. {@link #render()} throws {@link PdfException} with code -4 if there is no such
      * anchor.
      *
@@ -361,6 +605,32 @@ public final class PdfDocument extends NativeHandle {
         }
     }
 
+    /**
+     * Gives a font from {@link #addFont(byte[])} a name that the CSS {@code font-family} of
+     * {@link #addHtml(String, boolean)} can use: 1 to 64 characters without control characters, commas, quotes or
+     * backslashes. Names compare without regard to ASCII case or to runs of white space; a regular and a bold face of
+     * one family are two names, {@code Name} and {@code Name Bold}. The font must belong to this document, otherwise
+     * {@link IllegalArgumentException} is thrown before anything is changed.
+     *
+     * @throws NullPointerException if {@code name} or {@code font} is null
+     * @throws PdfException with code -3 for a bad name, a name already taken or more than 256 names; nothing changes
+     */
+    public PdfDocument nameFont(String name, CustomFont font) {
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        if (font.owner() != this) {
+            throw new IllegalArgumentException("font belongs to a different PdfDocument");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment n = utf8(arena, name, "name");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docNameFont(h.handle, n, font.code()));
+            }
+        }
+        return this;
+    }
+
     /** Adds 12 pt Helvetica text. */
     public PdfDocument addText(String text) {
         return addText(text, Font.HELVETICA, 12f);
@@ -404,6 +674,87 @@ public final class PdfDocument extends NativeHandle {
         return this;
     }
 
+    /**
+     * Adds an SVG as vector graphics, {@code widthPt} points wide; the height follows its aspect ratio. {@code svg}
+     * is UTF-8 SVG text and is copied. It is parsed now: a document outside the supported subset (see the README),
+     * malformed XML or one over the limits throws {@link PdfException} with code -4 whose message has the line and
+     * the feature, and the document is unchanged.
+     *
+     * @throws NullPointerException if {@code svg} is null
+     * @throws PdfException with code -3 if {@code widthPt} is not finite and above 0, with code -4 for a rejected SVG
+     */
+    public PdfDocument addSvg(byte[] svg, float widthPt) {
+        if (svg == null) {
+            throw new NullPointerException("svg must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment data = arena.allocateFrom(ValueLayout.JAVA_BYTE, svg);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddSvg(h.handle, data, svg.length, widthPt));
+            }
+        }
+        return this;
+    }
+
+    /**
+     * As {@link #addSvg(byte[], float)} for SVG text in a string, encoded as UTF-8.
+     *
+     * @throws NullPointerException if {@code svg} is null
+     * @throws IllegalArgumentException if {@code svg} has an unpaired surrogate
+     */
+    public PdfDocument addSvg(String svg, float widthPt) {
+        if (svg == null) {
+            throw new NullPointerException("svg must not be null");
+        }
+        return addSvg(strictUtf8(svg, "svg"), widthPt);
+    }
+
+    /**
+     * Parses a page or fragment of HTML and appends its blocks, in order, without bookmarks. See
+     * {@link #addHtml(String, boolean)}.
+     */
+    public PdfDocument addHtml(String html) {
+        return addHtml(html, false);
+    }
+
+    /**
+     * Parses a page or fragment of HTML and appends its blocks, in order: headings, paragraphs, lists, tables, links
+     * and the rest of the documented subset of HTML and CSS (see the README). {@code html} is encoded as UTF-8 and
+     * copied; at most 16 MiB of it. Anything outside the subset, and any HTML over 16 MiB, throws
+     * {@link PdfException} with code -4 whose message names it and its line, and the document is unchanged. With
+     * {@code bookmarks} each heading {@code h1} to {@code h6} also gets a bookmark. The page may name fonts added with
+     * {@link #nameFont(String, CustomFont)} in {@code font-family}.
+     *
+     * @throws NullPointerException if {@code html} is null
+     * @throws IllegalArgumentException if {@code html} has an unpaired surrogate
+     */
+    public PdfDocument addHtml(String html, boolean bookmarks) {
+        if (html == null) {
+            throw new NullPointerException("html must not be null");
+        }
+        byte[] bytes = strictUtf8(html, "html");
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment data = arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddHtml(h.handle, data, bytes.length,
+                        bookmarks ? Native.HTML_BOOKMARKS : 0));
+            }
+        }
+        return this;
+    }
+
+    private static byte[] strictUtf8(String s, String name) {
+        ByteBuffer encoded;
+        try {
+            encoded = StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(s));
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException(name + " must not contain an unpaired surrogate", e);
+        }
+        byte[] data = new byte[encoded.remaining()];
+        encoded.get(data);
+        return data;
+    }
+
     /** Copies the table into the document; the caller still owns {@code table}. */
     public PdfDocument addTable(PdfTable table) {
         if (table == null) {
@@ -411,6 +762,30 @@ public final class PdfDocument extends NativeHandle {
         }
         try (Hold d = hold(); Hold t = table.hold()) {
             PdfException.check(Native.get().docAddTable(d.handle, t.handle));
+        }
+        return this;
+    }
+
+    /**
+     * Copies the table into the document, set in {@code font} (from {@link #addFont(byte[])}) for the header and the
+     * body; the caller still owns {@code table}. Widths come from the font's advances. An added font is one face, so
+     * the header is not bold: its grey shading marks it. The font must belong to this document, otherwise
+     * {@link IllegalArgumentException} is thrown before anything is added.
+     *
+     * @throws NullPointerException if {@code table} or {@code font} is null
+     */
+    public PdfDocument addTable(PdfTable table, CustomFont font) {
+        if (table == null) {
+            throw new NullPointerException("table must not be null");
+        }
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        if (font.owner() != this) {
+            throw new IllegalArgumentException("font belongs to a different PdfDocument");
+        }
+        try (Hold d = hold(); Hold t = table.hold()) {
+            PdfException.check(Native.get().docAddTableWithFont(d.handle, t.handle, font.code()));
         }
         return this;
     }

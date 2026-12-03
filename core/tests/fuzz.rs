@@ -12,7 +12,7 @@
 
 mod common;
 
-use pdfgen_core::{Block, Document, Error, Font, Image, Table};
+use pdfgen_core::{AnnotKind, Block, Document, Error, Field, FieldKind, Font, Image, Link, Svg, Table};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
 
@@ -204,6 +204,53 @@ fn document(r: &mut Rng) -> (Document, Vec<String>, bool) {
             }
         }
     }
+    // Annotations and fields come after the blocks above, so those documents keep their seeds.
+    if r.chance(40) {
+        let kind = *r.pick(&[AnnotKind::Highlight, AnnotKind::Underline, AnnotKind::StrikeOut, AnnotKind::Note]);
+        let c: String = if r.chance(10) { text(r).chars().take(5000).collect() } else { text(r).chars().take(1 + r.below(40) as usize).collect() };
+        match d.annotate_last(kind, &c) {
+            Ok(()) => log.push(format!("annotation {kind:?} contents={}", c.chars().count())),
+            Err(e) => assert!(matches!(e, Error::BadAnnotation(_)), "annotate_last returned an undocumented error: {e:?}"),
+        }
+    }
+    // Mostly valid fields (unique names, sizes in range, clean values), with a few awkward ones, so that most of
+    // the documents with fields still render and reach the Arlington check.
+    let mut first_in_group = [true; 2];
+    for idx in 0..r.below(4) {
+        let raw = r.chance(8);
+        let name: String = if raw { text(r).chars().take(140).collect() } else { format!("f{idx}") };
+        let multiline = r.chance(50);
+        let clean = |t: String| -> String { t.chars().filter(|c| !c.is_control() || (multiline && *c == '\n')).collect() };
+        let value: String = text(r).chars().take(r.below(300) as usize).collect();
+        let value = if raw { value } else { clean(value) };
+        let (mut w, mut h) = (20.0 + float(r, 0.0, 475.0).abs().min(475.0), 8.0 + float(r, 0.0, 400.0).abs().min(400.0));
+        let kind = match r.below(4) {
+            0 => FieldKind::Text { value, multiline },
+            1 => {
+                h = w.min(100.0);
+                w = h;
+                FieldKind::Checkbox { checked: r.chance(50) }
+            }
+            2 => {
+                h = w.min(100.0);
+                w = h;
+                let g = r.below(2) as usize;
+                let selected = std::mem::take(&mut first_in_group[g]) && r.chance(60);
+                FieldKind::Radio { group: format!("g{g}"), export: format!("e{idx}"), selected }
+            }
+            _ => FieldKind::Dropdown { options: (0..1 + r.below(4)).map(|i| format!("opt {i}")).collect(), selected: r.chance(50).then(|| r.below(4) as usize) },
+        };
+        if r.chance(5) {
+            w = float(r, 6.0, 520.0);
+            h = float(r, 6.0, 720.0);
+        }
+        let tooltip = r.chance(50).then(|| "tip".to_string());
+        let radio = matches!(kind, FieldKind::Radio { .. });
+        let name = if radio { String::new() } else { name };
+        log.push(format!("field {name:?} {kind:?} {w:?}x{h:?}"));
+        let (required, read_only) = if radio { (false, false) } else { (r.chance(30), r.chance(30)) };
+        d.add_field(Field { name, kind, width: w, height: h, tooltip, required, read_only });
+    }
     (d, log, fake_jpeg)
 }
 
@@ -245,11 +292,17 @@ fn random_documents_render_to_valid_pdfs_or_documented_errors() {
                     Error::BadJpeg(_) => "BadJpeg",
                     Error::TooLarge(_) => "TooLarge",
                     Error::BadFont(_) => "BadFont",
+                    Error::BadAnnotation(_) => "BadAnnotation",
+                    Error::BadHtml(_) => "BadHtml",
+                    Error::BadField(_) => "BadField",
                     Error::BadLimit(_) => "BadLimit",
                     Error::BadMetadata(_) => "BadMetadata",
                     Error::BadHeaderFooter(_) => "BadHeaderFooter",
                     Error::BadLink(_) => "BadLink",
                     Error::BadBookmark(_) => "BadBookmark",
+                    Error::BadSvg(_) => "BadSvg",
+                    Error::BadPdfa(_) => "BadPdfa",
+                    Error::BadPdfUa(_) => "BadPdfUa",
                 }).or_default() += 1;
             }
             Ok(Ok(bytes)) => {
@@ -332,4 +385,411 @@ fn mutated_jpeg_headers_never_panic_and_embed_validly() {
     eprintln!("fuzz jpeg: seed={seed} iters={iters} accepted={accepted} failed={}", failures.len());
     assert!(failures.is_empty(), "{} of {iters} inputs failed:\n{}", failures.len(), failures.join("\n"));
     assert!(accepted > 0, "no mutated header was accepted; the mutations are too destructive to test embedding");
+}
+
+// ---- SVG --------------------------------------------------------------------------------------------------
+
+/// A number as SVG text: usually ordinary, with `hostile` sometimes a value that must be rejected or clamped.
+fn svg_num(r: &mut Rng, lo: f64, hi: f64, hostile: bool) -> String {
+    const EDGE: [&str; 14] = ["0", "-0", "1e39", "1e-39", "NaN", "inf", "-1", "1e5", "32767", "32768", ".5e1", "1e308", "+3", "5."];
+    if hostile && r.chance(4) {
+        return (*r.pick(&EDGE)).to_string();
+    }
+    let v = lo + (hi - lo) * (r.below(100_001) as f64 / 100_000.0);
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn svg_colour(r: &mut Rng, hostile: bool) -> String {
+    const OK: [&str; 10] = ["red", "#0f0", "#12ab34", "rgb(10,20,30)", "rgb(50%,60%,70%)", "steelblue", "none", "currentColor", "black", "White"];
+    const BAD: [&str; 5] = ["url(#g)", "transparent", "#12", "rgb(1,2)", "hsl(1,2%,3%)"];
+    if hostile && r.chance(5) {
+        (*r.pick(&BAD)).to_string()
+    } else {
+        (*r.pick(&OK)).to_string()
+    }
+}
+
+fn svg_transform(r: &mut Rng, hostile: bool) -> String {
+    let mut parts = Vec::new();
+    for _ in 0..r.below(4) {
+        let n = |r: &mut Rng, lo, hi| svg_num(r, lo, hi, hostile);
+        parts.push(match r.below(6) {
+            0 => format!("translate({} {})", n(r, -50.0, 50.0), n(r, -50.0, 50.0)),
+            1 => format!("scale({})", n(r, 0.2, 3.0)),
+            2 => format!("scale({},{})", n(r, 0.2, 3.0), n(r, 0.2, 3.0)),
+            3 => format!("rotate({} {} {})", n(r, -360.0, 360.0), n(r, 0.0, 100.0), n(r, 0.0, 100.0)),
+            4 => format!("skewX({})", n(r, -60.0, 60.0)),
+            _ => format!("matrix({} {} {} {} {} {})", n(r, 0.5, 2.0), n(r, -1.0, 1.0), n(r, -1.0, 1.0), n(r, 0.5, 2.0), n(r, -20.0, 20.0), n(r, -20.0, 20.0)),
+        });
+    }
+    parts.join(if r.chance(50) { " " } else { ", " })
+}
+
+/// Path data: random commands with the right number of arguments (arc flags are 0 or 1).
+fn svg_path(r: &mut Rng, hostile: bool) -> String {
+    let mut d = format!("M{} {}", svg_num(r, 0.0, 100.0, hostile), svg_num(r, 0.0, 100.0, hostile));
+    for _ in 0..r.below(16) {
+        let cmd = *r.pick(&['M', 'm', 'L', 'l', 'H', 'h', 'V', 'v', 'C', 'c', 'S', 's', 'Q', 'q', 'T', 't', 'A', 'a', 'Z', 'z']);
+        d.push(' ');
+        d.push(cmd);
+        let args = match cmd.to_ascii_uppercase() {
+            'M' | 'L' | 'T' => 2,
+            'H' | 'V' => 1,
+            'C' => 6,
+            'S' | 'Q' => 4,
+            'A' => 7,
+            _ => 0,
+        };
+        for k in 0..args {
+            if cmd.to_ascii_uppercase() == 'A' && (k == 3 || k == 4) {
+                d.push_str(if r.chance(50) { " 0" } else { " 1" });
+            } else {
+                d.push(' ');
+                d.push_str(&svg_num(r, -20.0, 120.0, hostile));
+            }
+        }
+    }
+    if hostile && r.chance(4) {
+        d.push_str(*r.pick(&[" L", " X 1", " 1 2 3", ",", " A 1 1 0 2 0 5 5"]));
+    }
+    d
+}
+
+/// Presentation attributes: a random subset, mostly valid.
+fn svg_style(r: &mut Rng, hostile: bool) -> String {
+    let mut a = String::new();
+    let mut add = |name: &str, v: String| a.push_str(&format!(r#" {name}="{v}""#));
+    if r.chance(60) {
+        add("fill", svg_colour(r, hostile));
+    }
+    if r.chance(40) {
+        add("stroke", svg_colour(r, hostile));
+    }
+    if r.chance(30) {
+        add("stroke-width", svg_num(r, 0.0, 12.0, hostile));
+    }
+    if r.chance(20) {
+        add("stroke-linecap", (*r.pick(&["butt", "round", "square"])).into());
+    }
+    if r.chance(20) {
+        add("stroke-linejoin", (*r.pick(&["miter", "round", "bevel"])).into());
+    }
+    if r.chance(10) {
+        add("stroke-miterlimit", svg_num(r, 1.0, 10.0, hostile));
+    }
+    if r.chance(20) {
+        add("stroke-dasharray", (0..1 + r.below(4)).map(|_| svg_num(r, 0.5, 9.0, false)).collect::<Vec<_>>().join(if r.chance(50) { " " } else { "," }));
+    }
+    if r.chance(10) {
+        add("stroke-dashoffset", svg_num(r, -10.0, 10.0, hostile));
+    }
+    if r.chance(15) {
+        add("fill-rule", (*r.pick(&["nonzero", "evenodd"])).into());
+    }
+    if r.chance(25) {
+        add("fill-opacity", svg_num(r, 0.0, 1.0, hostile));
+    }
+    if r.chance(15) {
+        add("stroke-opacity", svg_num(r, 0.0, 1.0, hostile));
+    }
+    if hostile && r.chance(10) {
+        add("opacity", svg_num(r, 0.0, 1.0, hostile));
+    }
+    if r.chance(10) {
+        add("color", svg_colour(r, false));
+    }
+    if r.chance(5) {
+        add("display", (*r.pick(&["none", "inline"])).into());
+    }
+    if r.chance(15) {
+        add("style", format!("fill:{};stroke-width:{}", svg_colour(r, hostile), svg_num(r, 0.0, 5.0, hostile)));
+    }
+    let t = svg_transform(r, hostile);
+    if !t.is_empty() {
+        add("transform", t);
+    }
+    a
+}
+
+fn svg_text(r: &mut Rng) -> String {
+    const POOL: [&str; 14] = ["a", "B", " ", "  ", "(", ")", "\\", "&amp;", "&lt;", "\n", "\u{e9}", "\u{4e2d}", "\u{20ac}", "wide words"];
+    (0..r.below(20)).map(|_| *r.pick(&POOL)).collect()
+}
+
+fn svg_shape(r: &mut Rng, hostile: bool) -> String {
+    let st = svg_style(r, hostile);
+    let n = |r: &mut Rng, lo, hi| svg_num(r, lo, hi, hostile);
+    match r.below(8) {
+        0 => format!(r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}"{st}/>"#, n(r, 0.0, 80.0), n(r, 0.0, 80.0), n(r, 0.0, 60.0), n(r, 0.0, 60.0), n(r, 0.0, 10.0)),
+        1 => format!(r#"<circle cx="{}" cy="{}" r="{}"{st}/>"#, n(r, 0.0, 100.0), n(r, 0.0, 100.0), n(r, 0.0, 40.0)),
+        2 => format!(r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}"{st}/>"#, n(r, 0.0, 100.0), n(r, 0.0, 100.0), n(r, 0.0, 40.0), n(r, 0.0, 40.0)),
+        3 => format!(r#"<line x1="{}" y1="{}" x2="{}" y2="{}"{st}/>"#, n(r, 0.0, 100.0), n(r, 0.0, 100.0), n(r, 0.0, 100.0), n(r, 0.0, 100.0)),
+        4 => {
+            let pts: Vec<String> = (0..2 * (1 + r.below(6))).map(|_| n(r, 0.0, 100.0)).collect();
+            format!(r#"<{0} points="{1}"{st}/>"#, if r.chance(50) { "polyline" } else { "polygon" }, pts.join(" "))
+        }
+        5 | 6 => format!(r#"<path d="{}"{st}/>"#, svg_path(r, hostile)),
+        _ => {
+            let fam = *r.pick(&["Helvetica", "monospace", "Courier New", "Georgia, serif", "'Courier'"]);
+            // A stroked text is rejected, so the text carries `stroke="none"` and not the random stroke.
+            let st = format!("{} stroke=\"none\"", st.replace(" stroke=\"", " data-s=\""));
+            format!(
+                r#"<text x="{}" y="{}" font-size="{}" font-family="{fam}" font-weight="{}" text-anchor="{}"{st}>{}</text>"#,
+                n(r, 0.0, 100.0),
+                n(r, 0.0, 100.0),
+                n(r, 1.0, 30.0),
+                r.pick(&["normal", "bold", "700", "400"]),
+                r.pick(&["start", "middle", "end"]),
+                svg_text(r)
+            )
+        }
+    }
+}
+
+/// A random SVG document from the supported subset; with `hostile` some values are ones that must be rejected.
+fn svg_source(r: &mut Rng, hostile: bool) -> String {
+    let mut root = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg""#);
+    let (vw, vh) = (svg_num(r, 1.0, 400.0, hostile), svg_num(r, 1.0, 400.0, hostile));
+    root.push_str(&format!(r#" viewBox="{} {} {vw} {vh}""#, svg_num(r, -50.0, 50.0, hostile), svg_num(r, -50.0, 50.0, hostile)));
+    if r.chance(30) {
+        root.push_str(&format!(r#" width="{}{}" height="{}""#, svg_num(r, 10.0, 500.0, false), r.pick(&["", "px", "pt", "mm", "in"]), svg_num(r, 10.0, 500.0, false)));
+    }
+    if r.chance(30) {
+        root.push_str(&format!(r#" preserveAspectRatio="{}""#, r.pick(&["none", "xMinYMin", "xMidYMid slice", "xMaxYMax meet", "xMinYMax slice"])));
+    }
+    root.push('>');
+    let mut ids = 0;
+    if r.chance(30) {
+        root.push_str("<defs>");
+        for _ in 0..1 + r.below(3) {
+            ids += 1;
+            let s = svg_shape(r, hostile);
+            // Put the id on the first element of the fragment.
+            let at = s.find(' ').unwrap_or(s.len());
+            root.push_str(&format!(r#"{} id="d{ids}"{}"#, &s[..at], &s[at..]));
+        }
+        root.push_str("</defs>");
+    }
+    // One clip path, referenced by some groups and shapes below (a text cannot be a clip, so it becomes a rect).
+    let clip = r.chance(35);
+    if clip {
+        let mut s = svg_shape(r, hostile);
+        if s.starts_with("<text") {
+            s = r#"<rect width="40" height="40"/>"#.to_string();
+        }
+        let rule = if r.chance(40) { format!(r#" clip-rule="{}""#, r.pick(&["nonzero", "evenodd"])) } else { String::new() };
+        let tf = if r.chance(20) { format!(r#" transform="{}""#, svg_transform(r, hostile)) } else { String::new() };
+        root.push_str(&format!(r#"<clipPath id="k"{rule}{tf}>{s}</clipPath>"#));
+    }
+    let clip_attr = |r: &mut Rng| -> &'static str {
+        if clip && r.chance(40) {
+            r##" clip-path="url(#k)""##
+        } else if hostile && r.chance(3) {
+            r##" clip-path="url(#missing)""##
+        } else {
+            ""
+        }
+    };
+    for _ in 0..1 + r.below(12) {
+        match r.below(10) {
+            0 | 1 => {
+                let st = svg_style(r, hostile);
+                root.push_str(&format!("<g{st}{}>", clip_attr(r)));
+                for _ in 0..1 + r.below(4) {
+                    let s = svg_shape(r, hostile);
+                    let at = s.find(|c| c == ' ' || c == '/' || c == '>').unwrap_or(s.len());
+                    root.push_str(&format!("{}{}{}", &s[..at], clip_attr(r), &s[at..]));
+                }
+                root.push_str("</g>");
+            }
+            2 if ids > 0 => {
+                let st = svg_style(r, hostile);
+                root.push_str(&format!(r##"<use href="#d{}" x="{}" y="{}"{st}/>"##, 1 + r.below(ids), svg_num(r, -10.0, 60.0, hostile), svg_num(r, -10.0, 60.0, hostile)));
+            }
+            _ => {
+                let s = svg_shape(r, hostile);
+                let at = s.find(|c| c == ' ' || c == '/' || c == '>').unwrap_or(s.len());
+                root.push_str(&format!("{}{}{}", &s[..at], clip_attr(r), &s[at..]));
+            }
+        }
+    }
+    root.push_str("</svg>");
+    root
+}
+
+/// The documented errors of rendering a document that holds an SVG.
+fn svg_render_error_ok(e: &Error) -> bool {
+    matches!(e, Error::BadDimension(_) | Error::TooLarge(_) | Error::BadSvg(_))
+}
+
+/// Checks a rendered file: Arlington, content stream and, for every `QPDF_EVERY`-th, `qpdf --check`.
+fn check_rendered(bytes: &[u8], i: u64, tag: &str) -> Vec<String> {
+    let mut errs = common::arlington_errors(bytes);
+    errs.extend(common::content::content_errors(bytes));
+    if i % QPDF_EVERY == 0 {
+        if let Err(e) = qpdf_check(bytes, &format!("{tag}-{i}")) {
+            errs.push(format!("qpdf --check failed: {}", e.trim()));
+        }
+    }
+    errs
+}
+
+/// A document around one SVG: sometimes text first, an anchor, a bookmark, a link, a second page.
+fn svg_document(r: &mut Rng, svg: Svg) -> Document {
+    let mut d = Document::new();
+    if r.chance(30) {
+        d.add_text("before", Font::Helvetica, 12.0);
+    }
+    if r.chance(20) {
+        d.add_anchor("a");
+    }
+    if r.chance(20) {
+        d.add_bookmark("b", 1);
+    }
+    let w = float(r, 1.0, 700.0);
+    d.add_svg(svg.clone(), w);
+    if r.chance(20) {
+        let _ = d.link_last(Link::Uri("https://example.com".into()));
+    }
+    if r.chance(30) {
+        d.add_svg(svg, float(r, 1.0, 700.0));
+    }
+    d
+}
+
+#[test]
+fn random_svgs_render_to_valid_pdfs_or_documented_errors() {
+    let seed = env_u64("PDFGEN_FUZZ_SEED", 1);
+    let iters = env_u64("PDFGEN_FUZZ_ITERS", 300);
+    let (mut ok, mut rejected, mut render_err) = (0u64, 0u64, 0u64);
+    let mut failures: Vec<String> = Vec::new();
+    for i in 0..iters {
+        let mut r = Rng(seed.wrapping_add(i.wrapping_mul(0xD134_2543_DE82_EF95)) ^ 0x5356_4700);
+        let src = svg_source(&mut r, i % 3 == 0);
+        let ctx = format!("seed={seed} iter={i}: {src}");
+        let started = std::time::Instant::now();
+        let svg = match catch_unwind(AssertUnwindSafe(|| Svg::parse(src.as_bytes()))) {
+            Err(_) => {
+                failures.push(format!("{ctx}: Svg::parse panicked"));
+                continue;
+            }
+            Ok(Err(Error::BadSvg(m))) => {
+                rejected += 1;
+                if !m.starts_with("line ") {
+                    failures.push(format!("{ctx}: the message has no line number: {m}"));
+                }
+                continue;
+            }
+            Ok(Err(e)) => {
+                failures.push(format!("{ctx}: undocumented error {e:?}"));
+                continue;
+            }
+            Ok(Ok(s)) => s,
+        };
+        let doc = svg_document(&mut r, svg);
+        match catch_unwind(AssertUnwindSafe(|| doc.render())) {
+            Err(_) => failures.push(format!("{ctx}: render panicked")),
+            Ok(Err(e)) if svg_render_error_ok(&e) => render_err += 1,
+            Ok(Err(e)) => failures.push(format!("{ctx}: undocumented render error {e:?}")),
+            Ok(Ok(bytes)) => {
+                ok += 1;
+                let errs = check_rendered(&bytes, i, &format!("svg{seed}"));
+                if !errs.is_empty() {
+                    let shown: Vec<_> = errs.iter().take(3).cloned().collect();
+                    failures.push(format!("{ctx}: {} violation(s), first: {}", errs.len(), shown.join(" | ")));
+                }
+            }
+        }
+        if started.elapsed().as_secs() > 20 {
+            failures.push(format!("{ctx}: took {:?}", started.elapsed()));
+        }
+    }
+    eprintln!("fuzz svg: seed={seed} iters={iters} rendered={ok} rejected={rejected} render_errors={render_err} failed={}", failures.len());
+    assert!(failures.is_empty(), "{} of {iters} svgs failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(ok > iters / 4, "generator is too hostile: only {ok} of {iters} svgs rendered");
+    assert!(rejected > 0, "no hostile value was rejected; the generator is not exercising the rejections");
+}
+
+#[test]
+fn mutated_svgs_never_panic_and_success_is_valid() {
+    let seed = env_u64("PDFGEN_FUZZ_SEED", 1);
+    let iters = env_u64("PDFGEN_FUZZ_ITERS", 300) * 5;
+    let (mut accepted, mut rejected) = (0u64, 0u64);
+    let mut failures: Vec<String> = Vec::new();
+    const JUNK: &[u8] = b"<>&\"'/=;:#()-+. ,eE0123456789\n\0\xff";
+    for i in 0..iters {
+        let mut r = Rng(seed ^ 0x4D55_5400_0000_0000u64.wrapping_add(i.wrapping_mul(0x9E37_79B9)));
+        let mut b = svg_source(&mut r, false).into_bytes();
+        for _ in 0..1 + r.below(2) {
+            if b.is_empty() {
+                break;
+            }
+            let at = r.below(b.len() as u64) as usize;
+            match r.below(10) {
+                // Most mutations keep the document well-formed: change a digit, drop or double a byte.
+                0..=3 => {
+                    if let Some(p) = (0..b.len()).map(|k| (at + k) % b.len()).find(|&p| b[p].is_ascii_digit()) {
+                        b[p] = b'0' + r.below(10) as u8;
+                    }
+                }
+                4 => {
+                    b.remove(at);
+                }
+                5 => b.insert(at, b[at]),
+                6 => b[at] = *r.pick(JUNK),
+                7 => {
+                    let junk: Vec<u8> = (0..1 + r.below(8)).map(|_| *r.pick(JUNK)).collect();
+                    b.splice(at..at, junk);
+                }
+                8 => b.truncate(at),
+                _ => {
+                    // Duplicate a slice somewhere else.
+                    let end = (at + 1 + r.below(200) as usize).min(b.len());
+                    let piece = b[at..end].to_vec();
+                    let to = r.below(b.len() as u64 + 1) as usize;
+                    b.splice(to..to, piece);
+                }
+            }
+        }
+        let ctx = format!("seed={seed} iter={i} bytes={:?}", String::from_utf8_lossy(&b));
+        let svg = match catch_unwind(AssertUnwindSafe(|| Svg::parse(&b))) {
+            Err(_) => {
+                failures.push(format!("{ctx}: Svg::parse panicked"));
+                continue;
+            }
+            Ok(Err(Error::BadSvg(m))) => {
+                rejected += 1;
+                if !m.starts_with("line ") {
+                    failures.push(format!("{ctx}: the message has no line number: {m}"));
+                }
+                continue;
+            }
+            Ok(Err(e)) => {
+                failures.push(format!("{ctx}: undocumented error {e:?}"));
+                continue;
+            }
+            Ok(Ok(s)) => s,
+        };
+        accepted += 1;
+        let doc = svg_document(&mut r, svg);
+        match catch_unwind(AssertUnwindSafe(|| doc.render())) {
+            Err(_) => failures.push(format!("{ctx}: render panicked")),
+            Ok(Err(e)) if svg_render_error_ok(&e) => {}
+            Ok(Err(e)) => failures.push(format!("{ctx}: undocumented render error {e:?}")),
+            Ok(Ok(bytes)) => {
+                // Every accepted mutation is rendered; the slow conformance walk covers every 4th.
+                if accepted % 4 == 1 {
+                    let errs = check_rendered(&bytes, accepted, &format!("svgmut{seed}"));
+                    if !errs.is_empty() {
+                        failures.push(format!("{ctx}: {} violation(s), first: {}", errs.len(), errs[0]));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("fuzz svg bytes: seed={seed} iters={iters} accepted={accepted} rejected={rejected} failed={}", failures.len());
+    assert!(failures.is_empty(), "{} of {iters} inputs failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(accepted > iters / 10, "the mutations are too destructive: only {accepted} of {iters} were accepted");
+    assert!(rejected > iters / 10, "the mutations are too gentle: only {rejected} of {iters} were rejected");
 }

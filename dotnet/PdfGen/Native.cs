@@ -63,6 +63,14 @@ internal static partial class Native
     internal static extern int pdfgen_doc_add_image_jpeg(IntPtr doc, byte[] data, UIntPtr len, float widthPt);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_svg(IntPtr doc, byte[] data, UIntPtr len, float widthPt);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_name_font(IntPtr doc, IntPtr utf8Name, int font);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_html(IntPtr doc, byte[] html, UIntPtr len, int flags);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr pdfgen_table_new(float[] widths, UIntPtr ncols, float fontSize);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern void pdfgen_table_free(IntPtr table);
@@ -74,6 +82,38 @@ internal static partial class Native
     internal static extern int pdfgen_table_add_row(IntPtr table, IntPtr[] cells, UIntPtr n);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_add_table(IntPtr doc, IntPtr table);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_table_with_font(IntPtr doc, IntPtr table, int font);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_set_pdfa(IntPtr doc, int level);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_set_pdfua(IntPtr doc, int level);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_heading_last(IntPtr doc, int level);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_alt_last(IntPtr doc, IntPtr utf8Text);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_artifact_last(IntPtr doc);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_annotate_last(IntPtr doc, int kind, IntPtr utf8Contents);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_text_field(
+        IntPtr doc, IntPtr utf8Name, IntPtr utf8Value, float widthPt, float heightPt, int flags, IntPtr utf8Tooltip);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_checkbox(
+        IntPtr doc, IntPtr utf8Name, int isChecked, float sizePt, int flags, IntPtr utf8Tooltip);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_radio(
+        IntPtr doc, IntPtr utf8Group, IntPtr utf8ExportValue, int selected, float sizePt, int flags, IntPtr utf8Tooltip);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_dropdown(
+        IntPtr doc, IntPtr utf8Name, IntPtr[] options, UIntPtr n, int selected, float widthPt, float heightPt, int flags,
+        IntPtr utf8Tooltip);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int pdfgen_doc_render(IntPtr doc, out IntPtr data, out UIntPtr len);
