@@ -44,3 +44,8 @@ for SVG gradients (the page's /Pattern resources, shading patterns with their ax
 exponential and stitching functions of the colour stops); like the others they are the unmodified files from the same
 commit (approved by the owner). The models they link to for keys this crate never writes (tiling patterns, the mesh
 shadings, sampled and PostScript functions, the colour space models) are not included.
+FontType0.tsv, FontCIDType2.tsv, FontDescriptorCIDType2.tsv, CIDSystemInfo.tsv, ToUnicodeCMapStream.tsv, FontFile2.tsv,
+ArrayOfDescendantFonts.tsv and ArrayOfCIDGlyphMetricsW.tsv were added for custom fonts (a Type0 font, its CIDFontType2
+descendant and descriptor, the font file, the `ToUnicode` map and the glyph widths); like the others they are the unmodified
+files from the same commit (approved by the owner). The models they link to for keys this crate never writes (CFF and
+Type 1 CID fonts, CMap streams, CID-to-GID maps, character collections, the other font file formats) are not included.
