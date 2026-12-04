@@ -344,6 +344,19 @@ fn dict_of(o: &Object) -> Option<&Dictionary> {
     }
 }
 
+/// Of several candidate models, those whose `Subtype` row lists the object's own `Subtype` (a `Type1` font is not
+/// a `Type0` font), or all of them when none does. Counting errors alone prefers the model with fewer required keys.
+fn by_subtype<'m>(obj: &Object, cands: Vec<&'m Model>) -> Vec<&'m Model> {
+    let Some(sub) = dict_of(obj).and_then(|d| d.get(b"Subtype").ok()).and_then(|o| o.as_name().ok()) else { return cands };
+    let sub = String::from_utf8_lossy(sub);
+    let hit: Vec<&Model> = cands
+        .iter()
+        .copied()
+        .filter(|m| m.rows.iter().find(|r| r.key == "Subtype").is_some_and(|r| split_top(strip_brackets(r.possible.trim()), ',').into_iter().any(|i| unwrap_ver(i) == Some(&*sub))))
+        .collect();
+    if hit.is_empty() { cands } else { hit }
+}
+
 impl<'a> Cx<'a> {
     fn deref(&self, o: &'a Object) -> Option<&'a Object> {
         self.doc.dereference(o).ok().map(|x| x.1).filter(|x| !matches!(x, Object::Null))
@@ -644,6 +657,7 @@ impl<'a> Walker<'a> {
             }
         }
         let vendored: Vec<&'a Model> = c.cands.iter().filter_map(|n| self.models.get(n)).collect();
+        let vendored = by_subtype(c.obj, vendored);
         let model = match vendored.len() {
             0 => {
                 self.errs.push(format!("{}: links to {:?}, none of which is vendored", c.path, c.cands));
