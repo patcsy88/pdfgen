@@ -38,10 +38,10 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   checks, and seeded random-input tests; PDFs with an added font are checked with `qpdf --check` only,
   because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
   Python (3.10 and 3.13), Java and Go (1.24 and stable) on pushes to `main` and on pull requests.
-- **Annotations and forms** (unreleased): highlights, underlines, strike-outs and sticky notes on a block, and fillable
+- **Annotations and forms** (v0.7.1): highlights, underlines, strike-outs and sticky notes on a block, and fillable
   text fields, check boxes, radio buttons and drop-down lists, each with an appearance stream and no scripts, in the
   Rust core, the C ABI and all five wrappers (see [Annotations and forms](#annotations-and-forms)).
-- **HTML and CSS** (unreleased): `Document::add_html` turns a strict, documented subset of HTML and CSS into the blocks
+- **HTML and CSS** (v0.7.1): `Document::add_html` turns a strict, documented subset of HTML and CSS into the blocks
   above and rejects everything else by name and line. Images come only from `data:` URIs and nothing reads a file or
   the network. In the Rust core, the C ABI and all five wrappers (see [HTML and CSS](#html-and-css)).
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
@@ -49,7 +49,8 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 
 ### Release history
 
-The latest release is [v0.7.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.0) (2026-12-01). Earlier ones are
+The latest release is [v0.7.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.1) (2026-12-04). Earlier ones are
+[v0.7.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.0) (2026-12-01),
 [v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) (2026-11-29),
 [v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) (2026-11-29),
 [v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) (2026-11-29),
@@ -77,13 +78,13 @@ it is a minor release because the public Rust API gained `Band`, `HeaderFooter`,
 `Error::BadLink` and `Error::BadBookmark` (a `match` on `Error` or `Block` that lists every variant must add an arm).
 A document that uses none of this renders byte for byte as in v0.5.0. The vendored Arlington models gained the
 annotation, action, destination and outline models these use.
-Unreleased since v0.7.0 (see [SVG](#svg), [PDF/UA](#pdfua), [Annotations and forms](#annotations-and-forms) and
+v0.7.1 adds, since v0.7.0 (see [SVG](#svg), [PDF/UA](#pdfua), [Annotations and forms](#annotations-and-forms) and
 [HTML and CSS](#html-and-css)): SVG, PDF/A, PDF/UA, annotations and interactive forms, and an HTML/CSS adapter, which
 add `AnnotKind`, `Field`, `FieldKind`, `Block::Field`, `Document::annotate_last`, `Document::add_field`, `HtmlOptions`,
 `Document::add_html`, `Document::name_font`, `Error::BadAnnotation`, `Error::BadField` and `Error::BadHtml` (a `match`
 on `Error` or `Block` that lists every variant must add an arm). A document that uses none of them renders byte for
 byte as before.
-`git log v0.7.0..HEAD` lists anything pushed to `main` since.
+`git log v0.7.1..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
 |---|---|---|---|---|
@@ -597,7 +598,7 @@ without text is a figure, see [PDF/UA](#pdfua)). The design notes are `docs/desi
 
 ### PDF/UA
 
-Unreleased (after v0.7.0). `set_pdfua` makes `render` write a tagged PDF/UA-2 file (ISO 14289-2:2024, the part defined
+Added in v0.7.1. `set_pdfua` makes `render` write a tagged PDF/UA-2 file (ISO 14289-2:2024, the part defined
 on PDF 2.0), or fail with an error that names the block that cannot conform. Without it nothing changes: a document that
 does not call `set_pdfua` renders byte for byte as before, with no structure tree and no marked content (design:
 `docs/design/pdfua.md`). PDF/UA-1 is not offered.
@@ -665,7 +666,7 @@ not a certificate: no screen reader or other validator was used.
 
 ### Annotations and forms
 
-Unreleased (after v0.7.0). A text block can carry a highlight, an underline or a strike-out, a text, image or SVG
+Added in v0.7.1. A text block can carry a highlight, an underline or a strike-out, a text, image or SVG
 block can carry a sticky note, and a document can hold a fillable form: text fields, check boxes, radio buttons and
 drop-down lists, each a block in the flow. Every annotation and field has an appearance stream, so the file looks
 right in any viewer. No action of any kind is written (no JavaScript, submit or reset button, calculation or
@@ -769,7 +770,7 @@ or beside text (a label is a text block above the field), and a choice of field 
 
 ### HTML and CSS
 
-Unreleased (after v0.7.0). `Document::add_html` turns a **strict, documented subset** of HTML and CSS into the blocks
+Added in v0.7.1. `Document::add_html` turns a **strict, documented subset** of HTML and CSS into the blocks
 the document already lays out. It is a front end, not a browser and not a second layout engine (design:
 `docs/design/html-css.md`). pdfgen has one flow (text blocks at the left margin, tables, images, SVG, form fields and
 page breaks), one font per text block, no text colour and no horizontal layout. Whatever a page asks for that pdfgen
