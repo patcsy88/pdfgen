@@ -93,7 +93,7 @@ impl Svg {
     ) -> Result<(), E> {
         for item in &self.doc.items {
             buf.clear();
-            emit::item(item, boxm, buf, gs, pat, &mut put)?;
+            emit::item(item, boxm, buf, gs, &mut |g, m| pat(&emit::pattern_dict(g, m)), &mut put)?;
             put(buf)?;
         }
         Ok(())

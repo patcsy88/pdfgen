@@ -33,7 +33,7 @@ Roadmap item: the first follow-up of P1 "SVG support" (see `docs/design/svg.md`,
 | `radialGradient` | `cx`, `cy`, `r` (default `50%`), `fx`, `fy` (default `cx`, `cy`), the same common attributes |
 | `stop` | `offset` (a number or a percentage, clamped to 0 to 1 and raised to the previous offset, as SVG says), `stop-color` (a colour; default black), `stop-opacity` (only 1), `style` |
 
-- `gradientUnits` is `objectBoundingBox` (the default) or `userSpaceOnUse`. In bounding-box units a coordinate is a fraction (a number, or a percentage divided by 100); in user-space units it is a user-space length, and a percentage is an error (it needs the viewport).
+- `gradientUnits` is `objectBoundingBox` (the default) or `userSpaceOnUse`. In bounding-box units a coordinate is a fraction (a number, or a percentage divided by 100); in user-space units it is a user-space length, and a percentage is a fraction of the root viewport (the `viewBox` width for x, its height for y, `sqrt((w² + h²) / 2)` for a radius).
 - A gradient may appear anywhere; like `clipPath` and `defs` it is never drawn, only referenced. A gradient with more than 256 stops is an error.
 - Special cases follow SVG 1.1: no stops means the paint is `none`; one stop, a linear gradient whose two points coincide and a radial gradient with `r="0"` are the last stop's colour as a plain fill; a bounding-box gradient on an element whose box has zero width or height, or a `gradientTransform` that cannot be inverted, paints nothing.
 - `fill` and `stroke` take `url(#id)` (quotes allowed). A fallback colour after the reference is an error. A reference to something that is not a gradient, or to no element, is an error.

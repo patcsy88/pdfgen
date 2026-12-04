@@ -2515,7 +2515,9 @@ mod tests {
         bad(&g(r##"href="#h""##, RB), &["href", "another gradient"]);
         bad(&g(r#"gradientUnits="viewport""#, RB), &["gradientUnits"]);
         bad(&g(r#"gradientTransform="skew(1)""#, RB), &["gradientTransform"]);
-        bad(&g(r#"x1="5%" gradientUnits="userSpaceOnUse""#, RB), &["x1", "percentage"]);
+        // A percentage in user-space units is a fraction of the root viewport (100 x 50 here).
+        let d = ok(&g(r#"x1="5%" gradientUnits="userSpaceOnUse""#, RB));
+        assert_eq!(grad(&d, 0).0.geom, Geom::Linear { x1: 5.0, y1: 0.0, x2: 100.0, y2: 0.0 });
         bad(&g(r#"x1="1e9""#, RB), &["x1", "out of range"]);
         bad(&g("", r#"<stop offset="x"/>"#), &["<stop>", "offset"]);
         bad(&g("", r#"<stop stop-opacity="0.5"/>"#), &["stop-opacity", "soft mask"]);
