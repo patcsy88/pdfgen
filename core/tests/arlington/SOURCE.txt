@@ -38,3 +38,9 @@ characteristics, border styles, rich-text streams, file specifications, optional
 choice-field index arrays) are not included. Arlington models a widget annotation and a form field apart, while a field
 with one widget is a single dictionary holding the keys of both; the checker in `common/mod.rs` checks such a
 dictionary against the two models merged (see decision 53 of the decision log), and the vendored files stay as they are.
+PatternMap.tsv, PatternType2.tsv, ShadingType2.tsv, ShadingType3.tsv, FunctionType2.tsv, FunctionType3.tsv,
+ArrayOfFunctions.tsv, ArrayOf_2Numbers.tsv, ArrayOf_4Numbers.tsv, ArrayOf_6Numbers.tsv and ArrayOf_2Booleans.tsv were added
+for SVG gradients (the page's /Pattern resources, shading patterns with their axial and radial shadings, and the
+exponential and stitching functions of the colour stops); like the others they are the unmodified files from the same
+commit (approved by the owner). The models they link to for keys this crate never writes (tiling patterns, the mesh
+shadings, sampled and PostScript functions, the colour space models) are not included.
