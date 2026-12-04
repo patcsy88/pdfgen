@@ -695,3 +695,21 @@ fn corpus_a_real_font_with_page_numbers_tables_and_links() {
     let b = validated("real_font", &d);
     assert!(load(&b).get_pages().len() > 2);
 }
+
+/// A gradient is a shading pattern in DeviceRGB, which PDF/A-4 allows with the sRGB output intent.
+#[test]
+fn an_svg_gradient_is_pdfa_conformant() {
+    let (mut d, f) = pdfa();
+    d.add_text(TEXT, f, 12.0);
+    d.add_svg(
+        Svg::parse(
+            br##"<svg viewBox="0 0 10 10"><linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="0.5" stop-color="lime"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <radialGradient id="r"><stop stop-color="white"/><stop offset="1"/></radialGradient>
+            <rect width="10" height="5" fill="url(#g)"/><circle cx="5" cy="7.5" r="2.5" fill="url(#r)" stroke="url(#g)" fill-opacity="0.5"/></svg>"##,
+        )
+        .unwrap(),
+        80.0,
+    );
+    let pdf = validated("gradient", &d);
+    assert!(pdf.windows(13).any(|w| w == b"/PatternType "));
+}

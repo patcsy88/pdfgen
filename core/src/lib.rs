@@ -59,6 +59,8 @@ const MAX_CONTENT_BYTES: usize = 256 << 20;
 const MAX_FONTS: usize = 64;
 /// Most distinct (fill, stroke) opacity pairs the SVGs of one document use; each is one `ExtGState` object.
 const MAX_EXTGSTATES: usize = 256;
+/// Most distinct gradient patterns one document may hold; each is one object.
+const MAX_PATTERNS: usize = 4096;
 /// Resource number of the first added font on a page (`/F5`); `/F1` to `/F4` are the built-in faces.
 const CUSTOM_FONT_FIRST: usize = 5;
 // The xref writes every offset in the 10 digits the format fixes, so a file may not reach 10^10 bytes. The
@@ -1951,6 +1953,8 @@ struct PageBuf {
     images: Vec<usize>,
     /// Indices into `Layout::gs` of the opacity states the page uses.
     gs: Vec<usize>,
+    /// Indices into `Layout::pats` of the gradient patterns the page uses.
+    pats: Vec<usize>,
     /// MCIDs handed out on this page so far.
     mcid: u32,
 }
@@ -2044,6 +2048,9 @@ struct Layout<'a> {
     nav_bytes: usize,
     /// Distinct (fill, stroke) opacity pairs of the SVGs laid out so far, in ten-thousandths; each is an `ExtGState`.
     gs: Vec<(u16, u16)>,
+    /// The dictionaries of the gradient patterns of the SVGs laid out so far (one object each), and their index by text.
+    pats: Vec<String>,
+    pat_map: std::collections::HashMap<u64, Vec<usize>>,
     /// PDF/UA mode: marked content and a structure tree are written (see `tagged`).
     ua: bool,
     /// How the content drawn next is marked; `Mc::Off` outside PDF/UA mode.
@@ -2077,7 +2084,7 @@ struct Layout<'a> {
 impl<'a> Layout<'a> {
     fn new(fonts: Vec<FontRt<'a>>, limits: Limits) -> Self {
         Layout {
-            pages: vec![PageBuf { content: Vec::new(), images: Vec::new(), gs: Vec::new(), mcid: 0 }],
+            pages: vec![PageBuf { content: Vec::new(), images: Vec::new(), gs: Vec::new(), pats: Vec::new(), mcid: 0 }],
             done_bytes: 0,
             y: PAGE_H - MARGIN,
             images: Vec::new(),
@@ -2095,6 +2102,8 @@ impl<'a> Layout<'a> {
             quads: Vec::new(),
             nav_bytes: 0,
             gs: Vec::new(),
+            pats: Vec::new(),
+            pat_map: std::collections::HashMap::new(),
             ua: false,
             mc: Mc::Off,
             recs: Vec::new(),
@@ -2122,7 +2131,7 @@ impl<'a> Layout<'a> {
             return Err(Error::TooLarge(format!("more than {} pages", self.limits.max_pages)));
         }
         self.done_bytes += self.cur().content.len();
-        self.pages.push(PageBuf { content: Vec::new(), images: Vec::new(), gs: Vec::new(), mcid: 0 });
+        self.pages.push(PageBuf { content: Vec::new(), images: Vec::new(), gs: Vec::new(), pats: Vec::new(), mcid: 0 });
         self.y = PAGE_H - MARGIN;
         Ok(())
     }
@@ -2621,16 +2630,22 @@ impl<'a> Layout<'a> {
         }
         self.note_here(self.last(), self.y);
         let y = self.y - h;
-        let open = svg.open(f64::from(MARGIN), f64::from(y), f64::from(w), f64::from(h)).map_err(Error::BadSvg)?;
+        let (open, boxm) = svg.open(f64::from(MARGIN), f64::from(y), f64::from(w), f64::from(h)).map_err(Error::BadSvg)?;
         let (pre, post) = self.mc_wrap(self.last());
         if !pre.is_empty() {
             self.append(pre.as_bytes())?;
         }
         self.append(open.as_bytes())?;
         let mut buf = String::new();
-        // `emit` calls for an opacity state and for each element's bytes in turn, never both at once.
+        // `emit` calls for an opacity state, a pattern and each element's bytes in turn, never together.
         let this = std::cell::RefCell::new(&mut *self);
-        svg.emit(&mut buf, &mut |fill, stroke| this.borrow_mut().gs_index(fill, stroke), |s| this.borrow_mut().append(s.as_bytes()))?;
+        svg.emit(
+            &boxm,
+            &mut buf,
+            &mut |fill, stroke| this.borrow_mut().gs_index(fill, stroke),
+            &mut |body| this.borrow_mut().pat_index(body),
+            |s| this.borrow_mut().append(s.as_bytes()),
+        )?;
         self.append(b"Q\n")?;
         if !post.is_empty() {
             self.append(post.as_bytes())?;
@@ -2658,6 +2673,36 @@ impl<'a> Layout<'a> {
         let page = self.cur();
         if !page.gs.contains(&k) {
             page.gs.push(k);
+        }
+        Ok(k)
+    }
+
+    /// The number minus one of the pattern with this dictionary, adding it on first use (identical dictionaries
+    /// are one object), and records that the current page uses it. The dictionary's bytes count against the cap.
+    fn pat_index(&mut self, body: &str) -> Result<usize, Error> {
+        use std::hash::{Hash, Hasher};
+        // Found by hash and compared, so a dictionary is held once: a large gradient costs its bytes one time.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut hasher);
+        let key = hasher.finish();
+        let found = self.pat_map.get(&key).and_then(|ks| ks.iter().copied().find(|&k| self.pats[k] == body));
+        let k = match found {
+            Some(k) => k,
+            None => {
+                if self.pats.len() >= MAX_PATTERNS {
+                    return Err(Error::TooLarge(format!("more than {MAX_PATTERNS} distinct gradient patterns")));
+                }
+                let k = self.pats.len();
+                self.nav_bytes += body.len() + 32;
+                self.pats.push(body.to_string());
+                self.pat_map.entry(key).or_default().push(k);
+                self.check_size()?;
+                k
+            }
+        };
+        let page = self.cur();
+        if !page.pats.contains(&k) {
+            page.pats.push(k);
         }
         Ok(k)
     }
@@ -2797,7 +2842,8 @@ impl<'a> Layout<'a> {
         // The ExtGState objects of SVG opacity follow the outline items, so no other id moves.
         let first_gs = outline_root + if bookmarks.is_empty() { 0 } else { 1 + bookmarks.len() };
         // PDF/A mode: the output intent and its sRGB profile are the last two objects.
-        let intent = self.pdfa.then(|| first_gs + self.gs.len());
+        let first_pat = first_gs + self.gs.len();
+        let intent = self.pdfa.then(|| first_pat + self.pats.len());
         if let Some(id) = intent {
             catalog.push_str(&format!(" /OutputIntents [{id} 0 R]"));
         }
@@ -2805,7 +2851,7 @@ impl<'a> Layout<'a> {
         let builtin: &[Font] = if nobuiltin { &[] } else { &Font::ALL };
         // PDF/UA mode: the structure tree objects are the last ones, after the output intent (two objects in
         // PDF/A mode), so no id of a document without PDF/UA moves.
-        let ua_first = first_gs + self.gs.len() + if self.pdfa { 2 } else { 0 };
+        let ua_first = first_pat + self.pats.len() + if self.pdfa { 2 } else { 0 };
         if self.ua {
             catalog.push_str(&format!(" /MarkInfo << /Marked true >> /StructTreeRoot {ua_first} 0 R /ViewerPreferences << /DisplayDocTitle true >>"));
         }
@@ -2901,6 +2947,14 @@ impl<'a> Layout<'a> {
                 let list: String = used.iter().map(|&k| format!("/GS{} {} 0 R ", k + 1, first_gs + k)).collect();
                 format!(" /ExtGState << {list}>>")
             };
+            let patres = if p.pats.is_empty() {
+                String::new()
+            } else {
+                let mut used = p.pats.clone();
+                used.sort_unstable();
+                let list: String = used.iter().map(|&k| format!("/P{} {} 0 R ", k + 1, first_pat + k)).collect();
+                format!(" /Pattern << {list}>>")
+            };
             let annots = match page_annots.get(i) {
                 Some(s) if !s.is_empty() => format!(" /Annots [{}]", s.trim_end()),
                 _ => String::new(),
@@ -2909,8 +2963,8 @@ impl<'a> Layout<'a> {
             w.obj(
                 cid + 1,
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << /Font << {}>> /XObject << {}>>{} >>{}{} >>",
-                    PAGE_W, PAGE_H, cid, fonts, xo, gsres, annots, ua_page
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << /Font << {}>> /XObject << {}>>{}{} >>{}{} >>",
+                    PAGE_W, PAGE_H, cid, fonts, xo, gsres, patres, annots, ua_page
                 )
                 .into_bytes(),
             );
@@ -3042,6 +3096,9 @@ impl<'a> Layout<'a> {
         }
         for (k, &(fill, stroke)) in self.gs.iter().enumerate() {
             w.obj(first_gs + k, format!("<< /Type /ExtGState /ca {} /CA {} >>", svg::opacity(fill), svg::opacity(stroke)).into_bytes());
+        }
+        for (k, body) in self.pats.iter().enumerate() {
+            w.obj(first_pat + k, body.clone().into_bytes());
         }
         if let Some(id) = intent {
             w.obj(

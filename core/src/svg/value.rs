@@ -39,12 +39,14 @@ impl Matrix {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Paint {
     None,
     CurrentColor,
     /// Components in `0..=1`.
     Rgb(f64, f64, f64),
+    /// `url(#id)`: a paint server of this file.
+    Url(std::sync::Arc<str>),
 }
 
 const MAX_NUMBERS: usize = 1_000_000;
@@ -415,7 +417,20 @@ pub(crate) fn parse_paint(s: &str) -> Result<Paint, String> {
         return Err("color \"transparent\" is not supported (use fill=\"none\")".to_string());
     }
     if t.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"url(")) {
-        return Err(format!("paint servers are not supported (\"{}\")", snippet(s)));
+        let Some(inner) = t[4..].strip_suffix(')').filter(|i| !i.contains(')')) else {
+            return Err(format!("paint servers: a fallback colour after the reference is not supported (\"{}\")", snippet(s)));
+        };
+        let inner = trim(inner);
+        let inner = match inner.as_bytes() {
+            [q @ (b'"' | b'\''), .., e] if q == e => trim(&inner[1..inner.len() - 1]),
+            _ => inner,
+        };
+        return match inner.strip_prefix('#') {
+            Some(id) if !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == '(' || c == '"' || c == '\'') => {
+                Ok(Paint::Url(std::sync::Arc::from(id)))
+            }
+            _ => Err(format!("paint servers: only url(#id) of this file is supported (\"{}\")", snippet(s))),
+        };
     }
     if let Some(hex) = t.strip_prefix('#') {
         return parse_hex_color(hex.as_bytes()).ok_or_else(bad);
@@ -784,11 +799,15 @@ mod tests {
     }
 
     #[test]
-    fn paint_url_is_paint_server_error() {
-        for s in ["url(#g)", "url(#g) red", "URL(#g)", " url( #g )"] {
-            let e = parse_paint(s).unwrap_err();
-            assert!(e.contains("paint servers are not supported"), "{s}: {e}");
+    fn paint_url_is_a_reference_to_this_file() {
+        for (s, id) in [("url(#g)", "g"), ("URL(#g)", "g"), (" url( #g )", "g"), ("url('#a-b')", "a-b"), ("url(\"#x\")", "x")] {
+            assert_eq!(parse_paint(s).unwrap(), Paint::Url(std::sync::Arc::from(id)), "{s}");
         }
+        for s in ["url(file.svg#g)", "url(https://x/y#g)", "url(#)", "url()", "url(#a b)", "url(#a))", "url(\"#a')"] {
+            let e = parse_paint(s).unwrap_err();
+            assert!(e.contains("paint servers"), "{s}: {e}");
+        }
+        assert!(parse_paint("url(#g) red").unwrap_err().contains("fallback"));
     }
 
     #[test]

@@ -464,7 +464,7 @@ fn wrap(body: &str) -> String {
 #[test]
 fn every_rejected_element_is_named_with_its_line() {
     for el in [
-        "style", "image", "filter", "mask", "pattern", "marker", "linearGradient", "radialGradient", "symbol", "switch",
+        "style", "image", "filter", "mask", "pattern", "marker", "symbol", "switch",
         "foreignObject", "script", "a", "tspan", "textPath", "animate", "animateMotion", "animateTransform", "set", "svg", "stop", "view",
         "cursor", "font", "glyph", "feBlend", "mpath",
     ] {
@@ -476,8 +476,8 @@ fn every_rejected_element_is_named_with_its_line() {
 #[test]
 fn every_rejected_property_names_itself_and_its_line() {
     let cases: &[(&str, &[&str])] = &[
-        (r#"<rect width="5" height="5" fill="url(#g)"/>"#, &["fill", "paint server"]),
-        (r#"<rect width="5" height="5" stroke="url(#g)"/>"#, &["stroke", "paint server"]),
+        (r#"<rect width="5" height="5" fill="url(#g)"/>"#, &["fill", "names no element"]),
+        (r#"<rect width="5" height="5" stroke="url(#g)"/>"#, &["stroke", "names no element"]),
         (r#"<rect width="5" height="5" stroke-width="2em"/>"#, &["stroke-width", "em"]),
         (r#"<rect width="5" height="5" stroke-width="10%"/>"#, &["stroke-width", "%"]),
         (r#"<rect width="5" height="5" stroke-width="-1"/>"#, &["stroke-width", "negative"]),
@@ -494,7 +494,7 @@ fn every_rejected_property_names_itself_and_its_line() {
         (r#"<rect width="5" height="5" mask="url(#c)"/>"#, &["mask"]),
         (r#"<rect width="5" height="5" filter="url(#c)"/>"#, &["filter"]),
         (r#"<path d="M0 0L1 1" marker-start="url(#m)"/>"#, &["marker-start"]),
-        (r#"<rect width="5" height="5" style="stroke:url(#g)"/>"#, &["style", "stroke", "paint server"]),
+        (r#"<rect width="5" height="5" style="stroke:url(#g)"/>"#, &["stroke", "names no element"]),
         (r#"<rect width="5" height="5" style="mask:url(#m)"/>"#, &["style", "mask"]),
         (r#"<rect width="5" height="5" style="fill"/>"#, &["style"]),
         (r#"<rect width="5" height="5" onclick="x()"/>"#, &["onclick"]),
@@ -688,4 +688,67 @@ fn a_document_with_everything_is_conformant() {
     check("everything", &everything(false));
     // The Arlington models do not cover an embedded Type0 font (see links.rs), so qpdf alone checks it.
     qpdf("everything_font", &everything(true));
+}
+
+#[test]
+fn gradients_write_shading_patterns_that_conform() {
+    let bytes = one(
+        r##"<svg viewBox="0 0 100 100">
+        <linearGradient id="l"><stop offset="0" stop-color="red"/><stop offset="0.5" stop-color="#00f"/><stop offset="1" stop-color="lime"/></linearGradient>
+        <radialGradient id="r" gradientUnits="userSpaceOnUse" cx="50" cy="50" r="40" fx="45" fy="45"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="black"/></radialGradient>
+        <rect width="100" height="50" fill="url(#l)"/>
+        <circle cx="50" cy="75" r="20" fill="url(#r)" stroke="url(#l)" stroke-width="4" fill-opacity="0.5"/></svg>"##,
+        200.0,
+    );
+    check("gradients", &bytes);
+    let d = load(&bytes);
+    let page = page_dict(&d, 1);
+    let res = match deref(&d, page.get(b"Resources").unwrap()) {
+        Object::Dictionary(r) => r.clone(),
+        o => panic!("{o:?}"),
+    };
+    let pats = match deref(&d, res.get(b"Pattern").expect("a /Pattern resource")) {
+        Object::Dictionary(p) => p.clone(),
+        o => panic!("{o:?}"),
+    };
+    // Three paints: the rect's fill, the circle's fill and the circle's stroke.
+    assert_eq!(pats.len(), 3);
+    let names: Vec<_> = pats.iter().map(|(k, _)| String::from_utf8_lossy(k).into_owned()).collect();
+    assert_eq!(names, ["P1", "P2", "P3"]);
+    let o = ops(&d, 1);
+    assert_eq!(o.iter().filter(|o| o.operator == "scn").count(), 2);
+    assert_eq!(o.iter().filter(|o| o.operator == "SCN").count(), 1);
+    // The shading is inline: a stitching function for three stops, an exponential one for two.
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(text.contains("/FunctionType 3") && text.contains("/FunctionType 2"));
+    assert!(text.contains("/ShadingType 2") && text.contains("/ShadingType 3"));
+}
+
+#[test]
+fn a_document_without_a_gradient_has_no_pattern_resource() {
+    let bytes = one(r#"<svg viewBox="0 0 10 10"><rect width="5" height="5" fill="red"/></svg>"#, 100.0);
+    assert!(!String::from_utf8_lossy(&bytes).contains("/Pattern"));
+}
+
+#[test]
+fn the_checker_walks_the_pattern_shading_and_function_models() {
+    let bytes = one(
+        r##"<svg viewBox="0 0 10 10"><linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><rect width="5" height="5" fill="url(#g)"/></svg>"##,
+        100.0,
+    );
+    assert!(common::arlington_errors(&bytes).is_empty());
+    // Same-length corruptions inside the pattern, its shading and its function must each be reported.
+    for (from, to, key) in [
+        ("/Extend [true true]", "/Extend [true 1111]", "Extend"),
+        ("/ShadingType 2", "/ShadingType /2", "ShadingType"),
+        ("/PatternType 2", "/PatternType /2", "PatternType"),
+        ("/FunctionType 2", "/FunctionTypX 2", "FunctionType"),
+        ("/N 1 ", "/N /1", "N"),
+    ] {
+        let at = bytes.windows(from.len()).position(|w| w == from.as_bytes()).unwrap_or_else(|| panic!("{from} not found"));
+        let mut mutated = bytes.clone();
+        mutated[at..at + to.len()].copy_from_slice(to.as_bytes());
+        let errs = common::arlington_errors(&mutated);
+        assert!(errs.iter().any(|e| e.contains(key)), "{from}: {errs:?}");
+    }
 }

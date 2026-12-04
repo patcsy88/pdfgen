@@ -29,7 +29,7 @@ Facts about the current code that shape the design (`core/src/lib.rs`):
 ## Non-goals
 
 - A public drawing API (rectangles, lines, colours in Rust or the C ABI). Callers who want a shape write one line of SVG. See decision 1.
-- Gradients, patterns, markers, masks, filters, `image`, `symbol`, `switch`, `foreignObject`, scripts, animation, `style` sheets and CSS selectors, nested `svg`, `a` (links inside an SVG), `tspan` and `textPath`. Each is rejected by name, not ignored. Gradients are the first follow-up (see "Risks"); clip paths are done (section 5a).
+- Patterns, markers, masks, filters, `image`, `symbol`, `switch`, `foreignObject`, scripts, animation, `style` sheets and CSS selectors, nested `svg`, `a` (links inside an SVG), `tspan` and `textPath`. Each is rejected by name, not ignored. Clip paths (section 5a) and gradients (`docs/design/svg-gradients.md`) are done.
 - Group opacity that needs a transparency group (`opacity` on a group, or on a shape that is both filled and stroked).
 - Text in an added font, bidirectional or shaped text, italic (the four built-in faces have no oblique), letter and word spacing, `textLength`.
 - Colour management: all colour is `DeviceRGB`. No CMYK, ICC profile or spot colour.
@@ -75,7 +75,7 @@ Every error message carries a line number and names the element or attribute.
 | `use` | `href="#id"` to a drawable element or `g`, with `x` and `y`; the target may be in `defs`; a cycle, or an expansion deeper than `MAX_SVG_DEPTH`, is an error |
 | Units | A number, or a number with `px`, `pt`, `pc`, `mm`, `cm` or `in` (1 px = 0.75 pt). On the root `width` and `height` only; elsewhere all lengths are user units |
 | Presentation | `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `fill-rule`, `fill-opacity`, `stroke-opacity`, `opacity`, `color`, `display` (`none` skips the subtree), `font-family`, `font-size`, `font-weight`, `text-anchor`, as attributes or in `style="a:b;c:d"`; a `style` declaration beats an attribute; all inherit as SVG 1.1 says |
-| Colour | `#rgb`, `#rrggbb`, `rgb(r,g,b)` with integers or percentages, the 147 SVG colour keywords, `none`, `currentColor`. `url(...)` (a paint server) is an error |
+| Colour | `#rgb`, `#rrggbb`, `rgb(r,g,b)` with integers or percentages, the 147 SVG colour keywords, `none`, `currentColor`. `url(#id)` names a gradient (`docs/design/svg-gradients.md`); any other `url(...)` is an error |
 | `transform` | `matrix`, `translate`, `scale`, `rotate(a [cx cy])`, `skewX`, `skewY`, a list of them |
 | Viewport | `viewBox`, `width`, `height`, `preserveAspectRatio` (`none`, or any alignment with `meet` or `slice`; default `xMidYMid meet`). The root needs a `viewBox`, or both a `width` and a `height` |
 | Path data | `M m L l H h V v C c S s Q q T t A a Z z` with implicit repeats, optional separators (`a1 1 0 00.5.5`) and arc flags without separators; an error in the data is an error, not "render up to it" |
@@ -83,7 +83,7 @@ Every error message carries a line number and names the element or attribute.
 | Opacity | `fill-opacity` and `stroke-opacity` on any element. `opacity` below 1 is accepted on a shape that paints only a fill or only a stroke (then it equals the matching `-opacity`) and is an error otherwise |
 | Clipping | `clipPath` (one `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon` or `path`; `transform`, `clip-rule`, `clipPathUnits="userSpaceOnUse"`) and `clip-path="none"` or `url(#id)` on a shape, `g`, `use` or `text`. See section 5a |
 
-Anything else is `BadSvg`: `style`, `image`, `filter`, `mask`, `pattern`, `marker`, `linearGradient`, `radialGradient`, `symbol`, `switch`, `foreignObject`, `script`, `a`, `tspan`, `textPath`, `animate*`, `set`, a nested `svg`, and a property value outside the table (`fill="url(#g)"`, `stroke-width="2em"`, `stroke-width="-1"`). An unknown attribute that has no effect on rendering (`class`, `data-*`, `aria-*`, `role`, `focusable`, `xml:space`) is ignored.
+Anything else is `BadSvg`: `style`, `image`, `filter`, `mask`, `pattern`, `marker`, `symbol`, `switch`, `foreignObject`, `script`, `a`, `tspan`, `textPath`, `animate*`, `set`, a nested `svg`, and a property value outside the table (`fill="url(#g)"`, `stroke-width="2em"`, `stroke-width="-1"`). An unknown attribute that has no effect on rendering (`class`, `data-*`, `aria-*`, `role`, `focusable`, `xml:space`) is ignored.
 
 ### 4. Geometry
 
@@ -235,7 +235,7 @@ It adds a public type, a `Block` variant and an `Error` variant, so it is a mino
 ## Risks
 
 - **A security-sensitive parser.** XML and path parsing of untrusted input is where a hand-written parser goes wrong. The mitigations are the subset (no DOCTYPE, no references), the fixed constants, the counters that run during the build, an iterative or depth-bounded walk, and the mutation fuzz. A `security-reviewer` pass is required for S1a, and the parser modules should not use `unsafe`.
-- **Silent wrongness is the main quality risk, loud failure the main usability risk.** Strict rejection (decision 2) means many real-world SVGs, which carry gradients, clip paths or a `style` sheet, are refused until those are added. The messages say which feature, so a caller can simplify the file. Clip paths are done (section 5a); linear and radial gradients (shading objects and functions, with their own Arlington models) are the first follow-ups, each its own note.
+- **Silent wrongness is the main quality risk, loud failure the main usability risk.** Strict rejection (decision 2) means many real-world SVGs, which carry masks, filters or a `style` sheet, are refused. The messages say which feature, so a caller can simplify the file. Clip paths (section 5a) and linear and radial gradients (`docs/design/svg-gradients.md`) are done.
 - **Pixel correctness has no oracle in `qpdf` or Arlington.** The y flip, the viewBox mapping and arcs are exactly what a structure check cannot see, hence the Ghostscript tests. They depend on one rasteriser, so a failure may be Ghostscript's; the asserted pixels are chosen well away from anti-aliased edges.
 - **Fidelity.** Text uses the four built-in faces, so a logo with a custom font draws in Helvetica; an author cannot ask for another face. `font-style: italic` is ignored (and not an error, because failing every italic caption would be unusable): this is the one place a feature is dropped silently, and the README says so.
 - **Document size.** One `q`/`Q` and a few colour operators per element; an SVG of 100 000 shapes writes a few MB, bounded by the content cap and compressed by deflate.

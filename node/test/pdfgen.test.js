@@ -442,11 +442,11 @@ describe('svg', () => {
       doc.addText('kept', Font.Helvetica, 12);
       const before = doc.render();
       assert.throws(
-        () => doc.addSvg('<svg viewBox="0 0 10 10">\n<linearGradient id="g"/></svg>', 100),
-        (e) => e instanceof PdfError && e.code === -4 && /line 2/.test(e.message) && /linearGradient/.test(e.message),
+        () => doc.addSvg('<svg viewBox="0 0 10 10">\n<pattern id="g"/></svg>', 100),
+        (e) => e instanceof PdfError && e.code === -4 && /line 2/.test(e.message) && /pattern/.test(e.message),
       );
       assert.throws(
-        () => doc.addSvg('<svg viewBox="0 0 10 10"><rect width="1" height="1" fill="url(#g)"/></svg>', 100),
+        () => doc.addSvg('<svg viewBox="0 0 10 10"><rect width="1" height="1" fill="url(x.svg#g)"/></svg>', 100),
         (e) => e instanceof PdfError && /paint server/.test(e.message),
       );
       assert.throws(() => doc.addSvg('<!DOCTYPE svg [<!ENTITY x "y">]><svg viewBox="0 0 1 1"/>', 100), (e) => e instanceof PdfError && /DOCTYPE/.test(e.message));

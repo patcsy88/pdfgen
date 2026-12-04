@@ -410,6 +410,52 @@ fn svg_colour(r: &mut Rng, hostile: bool) -> String {
     }
 }
 
+thread_local! {
+    /// Whether the SVG being generated defines the gradient `gr`, so a paint may name it.
+    static GRADIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A `fill` or `stroke` value: a colour, or the gradient `gr` when the document has one.
+fn svg_paint(r: &mut Rng, hostile: bool) -> String {
+    if GRADIENT.with(|g| g.get()) && r.chance(25) {
+        "url(#gr)".to_string()
+    } else {
+        svg_colour(r, hostile)
+    }
+}
+
+/// A `linearGradient` or `radialGradient` with the id `gr`, mostly valid; with `hostile` sometimes a feature that
+/// must be rejected.
+fn svg_gradient(r: &mut Rng, hostile: bool) -> String {
+    let mut attrs = String::from(r#" id="gr""#);
+    let user = r.chance(40);
+    if user {
+        attrs.push_str(r#" gradientUnits="userSpaceOnUse""#);
+    }
+    if r.chance(25) {
+        attrs.push_str(&format!(r#" gradientTransform="{}""#, svg_transform(r, hostile)));
+    }
+    if hostile && r.chance(15) {
+        attrs.push_str(r.pick(&[r#" spreadMethod="reflect""#, r##" href="#x""##, r#" fr="0.1""#, r#" gradientUnits="viewport""#]));
+    }
+    let (lo, hi) = if user { (0.0, 100.0) } else { (0.0, 1.0) };
+    let linear = r.chance(50);
+    for n in if linear { &["x1", "y1", "x2", "y2"][..] } else { &["cx", "cy", "r"][..] } {
+        if r.chance(60) {
+            attrs.push_str(&format!(r#" {n}="{}""#, svg_num(r, lo, hi, hostile)));
+        }
+    }
+    let mut stops = String::new();
+    for _ in 0..r.below(6) {
+        let colour = *r.pick(&["red", "#0f0", "#12ab34", "rgb(10,20,30)", "steelblue", "black", "White"]);
+        let offset = if r.chance(20) { format!("{}%", r.below(101)) } else { svg_num(r, -0.2, 1.2, hostile) };
+        let opacity = if hostile && r.chance(10) { r#" stop-opacity="0.5""# } else { "" };
+        stops.push_str(&format!(r#"<stop offset="{offset}" stop-color="{colour}"{opacity}/>"#));
+    }
+    let tag = if linear { "linearGradient" } else { "radialGradient" };
+    format!("<{tag}{attrs}>{stops}</{tag}>")
+}
+
 fn svg_transform(r: &mut Rng, hostile: bool) -> String {
     let mut parts = Vec::new();
     for _ in 0..r.below(4) {
@@ -461,10 +507,10 @@ fn svg_style(r: &mut Rng, hostile: bool) -> String {
     let mut a = String::new();
     let mut add = |name: &str, v: String| a.push_str(&format!(r#" {name}="{v}""#));
     if r.chance(60) {
-        add("fill", svg_colour(r, hostile));
+        add("fill", svg_paint(r, hostile));
     }
     if r.chance(40) {
-        add("stroke", svg_colour(r, hostile));
+        add("stroke", svg_paint(r, hostile));
     }
     if r.chance(30) {
         add("stroke-width", svg_num(r, 0.0, 12.0, hostile));
@@ -503,7 +549,7 @@ fn svg_style(r: &mut Rng, hostile: bool) -> String {
         add("display", (*r.pick(&["none", "inline"])).into());
     }
     if r.chance(15) {
-        add("style", format!("fill:{};stroke-width:{}", svg_colour(r, hostile), svg_num(r, 0.0, 5.0, hostile)));
+        add("style", format!("fill:{};stroke-width:{}", svg_paint(r, hostile), svg_num(r, 0.0, 5.0, hostile)));
     }
     let t = svg_transform(r, hostile);
     if !t.is_empty() {
@@ -533,6 +579,7 @@ fn svg_shape(r: &mut Rng, hostile: bool) -> String {
         _ => {
             let fam = *r.pick(&["Helvetica", "monospace", "Courier New", "Georgia, serif", "'Courier'"]);
             // A stroked text is rejected, so the text carries `stroke="none"` and not the random stroke.
+            let st = st.replace("fill=\"url(#gr)\"", "fill=\"red\"").replace("fill:url(#gr)", "fill:red");
             let st = format!("{} stroke=\"none\"", st.replace(" stroke=\"", " data-s=\""));
             format!(
                 r#"<text x="{}" y="{}" font-size="{}" font-family="{fam}" font-weight="{}" text-anchor="{}"{st}>{}</text>"#,
@@ -559,6 +606,11 @@ fn svg_source(r: &mut Rng, hostile: bool) -> String {
         root.push_str(&format!(r#" preserveAspectRatio="{}""#, r.pick(&["none", "xMinYMin", "xMidYMid slice", "xMaxYMax meet", "xMinYMax slice"])));
     }
     root.push('>');
+    let gradient = r.chance(40);
+    GRADIENT.with(|g| g.set(gradient));
+    if gradient {
+        root.push_str(&svg_gradient(r, hostile));
+    }
     let mut ids = 0;
     if r.chance(30) {
         root.push_str("<defs>");

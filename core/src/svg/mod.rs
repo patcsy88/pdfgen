@@ -11,6 +11,7 @@ mod value;
 mod xml;
 
 pub(crate) use emit::opacity;
+pub(crate) use value::Matrix;
 
 use crate::Error;
 use std::sync::Arc;
@@ -71,23 +72,28 @@ impl Svg {
         self.doc.items.iter().any(|i| matches!(i.shape, build::Shape::Text { .. }))
     }
 
-    /// The content-stream operators that open the box at `(x, y)` (bottom left) of `w` x `h` points.
-    pub(crate) fn open(&self, x: f64, y: f64, w: f64, h: f64) -> Result<String, String> {
+    /// The content-stream operators that open the box at `(x, y)` (bottom left) of `w` x `h` points, and the
+    /// matrix from the SVG's root user space to the page, which a gradient's pattern needs.
+    pub(crate) fn open(&self, x: f64, y: f64, w: f64, h: f64) -> Result<(String, Matrix), String> {
         emit::open(&self.doc, x, y, w, h)
     }
 
     /// Writes every item's operators through `put`, which appends them (and checks the content cap). An item
     /// is handed over in pieces of about 64 KiB, so `buf` stays that small however long a path is.
-    /// `gs` maps a (fill, stroke) opacity pair, in ten-thousandths, to its `/GS` number minus one.
+    /// `gs` maps a (fill, stroke) opacity pair, in ten-thousandths, to its `/GS` number minus one; `pat` maps
+    /// the dictionary of a pattern (a gradient painted with the page matrix) to its `/P` number minus one;
+    /// `boxm` is the matrix `open` returned.
     pub(crate) fn emit<E>(
         &self,
+        boxm: &Matrix,
         buf: &mut String,
         gs: &mut impl FnMut(u16, u16) -> Result<usize, E>,
+        pat: &mut impl FnMut(&str) -> Result<usize, E>,
         mut put: impl FnMut(&str) -> Result<(), E>,
     ) -> Result<(), E> {
         for item in &self.doc.items {
             buf.clear();
-            emit::item(item, buf, gs, &mut put)?;
+            emit::item(item, boxm, buf, gs, pat, &mut put)?;
             put(buf)?;
         }
         Ok(())

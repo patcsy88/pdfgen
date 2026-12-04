@@ -7,7 +7,8 @@
 //! and within +-32767, so nothing here can fail but the opacity callback and `put`. An item is handed to `put`
 //! in chunks of about `CHUNK` bytes, so one item never buffers more than that however long its path is.
 
-use super::build::{Doc, Item, Shape, Stroke, OPAQUE};
+use super::build::{Doc, Fill, Geom, Gradient, Item, Shape, Stop, Stroke, OPAQUE};
+use std::sync::Arc;
 use super::path::Seg;
 use super::value::Matrix;
 use crate::{winansi_code, MAX_COORD};
@@ -56,7 +57,7 @@ fn cm_decimals(v: f64) -> usize {
 }
 
 /// `v` as `cm` writes it: rounded to `cm_decimals(v)` decimals. The text written is exactly this value.
-fn cm_round(v: f64) -> f64 {
+pub(crate) fn cm_round(v: f64) -> f64 {
     let p = 10f64.powi(cm_decimals(v) as i32);
     (v * p).round() / p
 }
@@ -116,7 +117,7 @@ fn in_range(v: f64) -> bool {
 ///
 /// The caller writes the items and a closing `Q`. Fails when the mapping needs a number outside +-32767
 /// (a tiny `viewBox` scaled up a long way).
-pub(crate) fn open(doc: &Doc, x: f64, y: f64, w: f64, h: f64) -> Result<String, String> {
+pub(crate) fn open(doc: &Doc, x: f64, y: f64, w: f64, h: f64) -> Result<(String, Matrix), String> {
     let [vx, vy, vw, vh] = doc.view_box;
     let (sx, sy) = (w / vw, h / vh);
     let (sx, sy, ox, oy) = match doc.align {
@@ -143,7 +144,7 @@ pub(crate) fn open(doc: &Doc, x: f64, y: f64, w: f64, h: f64) -> Result<String, 
     s.push_str("q\n");
     op(&mut s, &[x, y, w, h], "re W n");
     cm(&mut s, &m);
-    Ok(s)
+    Ok((s, m))
 }
 
 /// Hands `buf` to `put` and empties it once it holds a chunk.
@@ -215,14 +216,101 @@ fn stroke_state(buf: &mut String, s: &Stroke) {
     }
 }
 
+/// A number of a pattern dictionary: the six significant digits of a matrix entry, and at least 4 decimals.
+fn gnum(buf: &mut String, v: f64) {
+    fixed(buf, cm_round(v), cm_decimals(v));
+}
+
+fn colour(buf: &mut String, c: &[f64; 3]) {
+    buf.push('[');
+    for (i, &v) in c.iter().enumerate() {
+        if i > 0 {
+            buf.push(' ');
+        }
+        num(buf, v);
+    }
+    buf.push(']');
+}
+
+/// The PDF function of the stops: one exponential interpolation for two stops, else a stitching function.
+fn function(buf: &mut String, stops: &[Stop]) {
+    let piece = |buf: &mut String, a: &Stop, b: &Stop| {
+        buf.push_str("<< /FunctionType 2 /Domain [0 1] /C0 ");
+        colour(buf, &a.rgb);
+        buf.push_str(" /C1 ");
+        colour(buf, &b.rgb);
+        buf.push_str(" /N 1 >>");
+    };
+    if let [a, b] = stops {
+        piece(buf, a, b);
+        return;
+    }
+    buf.push_str("<< /FunctionType 3 /Domain [0 1] /Functions [");
+    for (i, w) in stops.windows(2).enumerate() {
+        if i > 0 {
+            buf.push(' ');
+        }
+        piece(buf, &w[0], &w[1]);
+    }
+    buf.push_str("] /Bounds [");
+    for (i, s) in stops[1..stops.len() - 1].iter().enumerate() {
+        if i > 0 {
+            buf.push(' ');
+        }
+        fixed(buf, s.offset, 6);
+    }
+    buf.push_str("] /Encode [");
+    for i in 0..stops.len() - 1 {
+        buf.push_str(if i > 0 { " 0 1" } else { "0 1" });
+    }
+    buf.push_str("] >>");
+}
+
+/// A pattern matrix as the PDF array text.
+fn matrix_text(m: &Matrix) -> String {
+    let mut s = String::with_capacity(48);
+    s.push('[');
+    for (i, v) in [m.a, m.b, m.c, m.d, m.e, m.f].into_iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        gnum(&mut s, v);
+    }
+    s.push(']');
+    s
+}
+
+/// The pattern dictionary of a gradient painted with `matrix` (the array text of the matrix from the gradient's
+/// space to the page). The shading and its function are inline, so one pattern is one object.
+pub(crate) fn pattern_dict(g: &Gradient, matrix: &str) -> String {
+    let mut s = String::with_capacity(256 + 80 * g.stops.len());
+    let (kind, coords): (u8, Vec<f64>) = match g.geom {
+        Geom::Linear { x1, y1, x2, y2 } => (2, vec![x1, y1, x2, y2]),
+        Geom::Radial { cx, cy, r, fx, fy } => (3, vec![fx, fy, 0.0, cx, cy, r]),
+    };
+    let _ = write!(s, "<< /Type /Pattern /PatternType 2 /Matrix {matrix} /Shading << /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [");
+    for (i, v) in coords.into_iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        gnum(&mut s, v);
+    }
+    s.push_str("] /Function ");
+    function(&mut s, &g.stops);
+    s.push_str(" /Extend [true true] >> >>");
+    s
+}
+
 /// Writes one item as a `q ... Q` group into `buf`, handing the buffer to `put` each time it holds a chunk
 /// (the caller hands over what is left), so a long path never sits in memory whole and the content cap is
 /// checked as it is written. `gs` maps a (fill, stroke) opacity pair to the number of its `ExtGState` minus
 /// one; it is called only for an item with an opacity below 1. Their errors are the only ones this returns.
 pub(crate) fn item<E>(
     item: &Item,
+    boxm: &Matrix,
     buf: &mut String,
     gs: &mut impl FnMut(u16, u16) -> Result<usize, E>,
+    pat: &mut impl FnMut(&Arc<Gradient>, &str) -> Result<usize, E>,
     put: &mut impl FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
     buf.push_str("q\n");
@@ -235,11 +323,29 @@ pub(crate) fn item<E>(
     if *m != Matrix::IDENTITY {
         cm(buf, m);
     }
-    if let Some(c) = item.fill {
-        op(buf, &c, "rg");
+    // A gradient is a pattern whose matrix maps to the page, so it is the box mapping, the item's matrix and the
+    // gradient's own matrix. A product that is written as a point cannot be inverted: the paint is the last stop's
+    // colour, which is what pad shows beyond a point.
+    let mut paint = |buf: &mut String, f: &Fill, stroke: bool| -> Result<(), E> {
+        match f {
+            Fill::Rgb(c) => op(buf, c, if stroke { "RG" } else { "rg" }),
+            Fill::Gradient(g, local) => {
+                let m = boxm.mul(item.matrix).mul(**local);
+                if cm_singular(&m) {
+                    op(buf, &g.stops[g.stops.len() - 1].rgb, if stroke { "RG" } else { "rg" });
+                } else {
+                    let n = pat(g, &matrix_text(&m))?;
+                    let _ = writeln!(buf, "/Pattern {}\n/P{} {}", if stroke { "CS" } else { "cs" }, n + 1, if stroke { "SCN" } else { "scn" });
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Some(f) = &item.fill {
+        paint(buf, f, false)?;
     }
     if let Some(s) = &item.stroke {
-        op(buf, &s.rgb, "RG");
+        paint(buf, &s.paint, true)?;
         stroke_state(buf, s);
     }
     if item.fill_op != OPAQUE || item.stroke_op != OPAQUE {
@@ -364,7 +470,7 @@ mod tests {
         let svg = doc_of(&format!(r#"<svg viewBox="0 0 10 10"><path d="M0 0 {d}" stroke="red" fill-opacity="0.5"/></svg>"#));
         let (mut sizes, mut total) = (Vec::new(), 0);
         let mut buf = String::new();
-        svg.emit::<Infallible>(&mut buf, &mut |_, _| Ok(0), |s| {
+        svg.emit::<Infallible>(&Matrix::IDENTITY, &mut buf, &mut |_, _| Ok(0), &mut |_| Ok(0), |s| {
             sizes.push(s.len());
             total += s.len();
             Ok(())
@@ -380,7 +486,7 @@ mod tests {
     }
 
     fn open_of(svg: &str, x: f64, y: f64, w: f64, h: f64) -> Vec<String> {
-        doc_of(svg).open(x, y, w, h).unwrap().lines().map(String::from).collect()
+        doc_of(svg).open(x, y, w, h).unwrap().0.lines().map(String::from).collect()
     }
 
     #[test]
@@ -422,17 +528,26 @@ mod tests {
         assert!(doc_of(r#"<svg viewBox="0 0 1 1"/>"#).open(50.0, 50.0, 400.0, 400.0).is_ok());
     }
 
-    fn emit_all(svg: &str) -> (String, Vec<(u16, u16)>) {
+    /// The output, the opacity pairs and the pattern dictionaries of an emission with the identity box matrix.
+    fn emit_full(svg: &str) -> (String, Vec<(u16, u16)>, Vec<String>) {
         let svg = doc_of(svg);
         let mut out = String::new();
         let mut pairs: Vec<(u16, u16)> = Vec::new();
+        let mut pats: Vec<String> = Vec::new();
         let mut buf = String::new();
         svg.emit::<Infallible>(
+            &Matrix::IDENTITY,
             &mut buf,
             &mut |f, s| {
                 Ok(pairs.iter().position(|p| *p == (f, s)).unwrap_or_else(|| {
                     pairs.push((f, s));
                     pairs.len() - 1
+                }))
+            },
+            &mut |b| {
+                Ok(pats.iter().position(|p| p == b).unwrap_or_else(|| {
+                    pats.push(b.to_string());
+                    pats.len() - 1
                 }))
             },
             |s| {
@@ -441,6 +556,11 @@ mod tests {
             },
         )
         .unwrap();
+        (out, pairs, pats)
+    }
+
+    fn emit_all(svg: &str) -> (String, Vec<(u16, u16)>) {
+        let (out, pairs, _) = emit_full(svg);
         (out, pairs)
     }
 
@@ -544,7 +664,7 @@ mod tests {
         let svg = doc_of(r#"<svg viewBox="0 0 1 1"><rect width="1" height="1" fill-opacity="0.5"/></svg>"#);
         let mut buf = String::new();
         let mut puts = 0;
-        let r = svg.emit(&mut buf, &mut |_, _| Err::<usize, &str>("too many"), |_| {
+        let r = svg.emit(&Matrix::IDENTITY, &mut buf, &mut |_, _| Err::<usize, &str>("too many"), &mut |_| Ok(0), |_| {
             puts += 1;
             Ok(())
         });
@@ -572,5 +692,80 @@ mod tests {
         assert_eq!(b.matches(" c\n").count(), 4);
         assert!(b.contains("60 50 m\n"));
         assert!(b.contains("50 60 "), "{b}");
+    }
+
+    const LG: &str = r##"<linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="#00f"/></linearGradient>"##;
+
+    #[test]
+    fn a_linear_gradient_is_one_pattern_with_an_inline_shading() {
+        let (out, _, pats) = emit_full(&format!(r#"<svg viewBox="0 0 100 100">{LG}<rect x="10" y="20" width="40" height="10" fill="url(#g)"/></svg>"#));
+        assert_eq!(out, "q\n/Pattern cs\n/P1 scn\n10 20 m\n50 20 l\n50 30 l\n10 30 l\nh\nf\nQ\n");
+        assert_eq!(
+            pats,
+            ["<< /Type /Pattern /PatternType 2 /Matrix [40 0 0 10 10 20] /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >> >>"]
+        );
+    }
+
+    #[test]
+    fn a_radial_gradient_starts_at_its_focal_point() {
+        let (_, _, pats) = emit_full(
+            r##"<svg viewBox="0 0 100 100"><radialGradient id="g" gradientUnits="userSpaceOnUse" cx="50" cy="40" r="30" fx="45" fy="35"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="black"/></radialGradient><circle cx="50" cy="40" r="30" fill="url(#g)"/></svg>"##,
+        );
+        assert_eq!(pats.len(), 1);
+        assert!(pats[0].contains("/ShadingType 3") && pats[0].contains("/Coords [45 35 0 50 40 30]"), "{}", pats[0]);
+        assert!(pats[0].contains("/Matrix [1 0 0 1 0 0]"), "{}", pats[0]);
+    }
+
+    #[test]
+    fn three_stops_are_a_stitching_function() {
+        let (_, _, pats) = emit_full(
+            r##"<svg viewBox="0 0 100 100"><linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="0.25" stop-color="lime"/><stop offset="1" stop-color="blue"/></linearGradient><rect width="9" height="9" fill="url(#g)"/></svg>"##,
+        );
+        assert!(
+            pats[0].contains(
+                "/Function << /FunctionType 3 /Domain [0 1] /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 1 0] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 0 1] /N 1 >>] /Bounds [0.25] /Encode [0 1 0 1] >>"
+            ),
+            "{}",
+            pats[0]
+        );
+    }
+
+    #[test]
+    fn a_stroke_gradient_uses_the_stroking_operators_and_equal_patterns_are_shared() {
+        let (out, _, pats) = emit_full(&format!(r#"<svg viewBox="0 0 100 100">{LG}<rect width="9" height="9" fill="url(#g)" stroke="url(#g)"/></svg>"#));
+        assert_eq!(pats.len(), 1);
+        assert!(out.starts_with("q\n/Pattern cs\n/P1 scn\n/Pattern CS\n/P1 SCN\n"), "{out}");
+        assert!(out.ends_with("h\nB\nQ\n"), "{out}");
+        // Two shapes with different boxes need two patterns.
+        let (_, _, pats) = emit_full(&format!(r#"<svg viewBox="0 0 100 100">{LG}<rect width="9" height="9" fill="url(#g)"/><rect width="8" height="9" fill="url(#g)"/></svg>"#));
+        assert_eq!(pats.len(), 2);
+    }
+
+    #[test]
+    fn the_pattern_matrix_is_the_box_item_and_gradient_matrices_in_order() {
+        let svg = doc_of(&format!(r#"<svg viewBox="0 0 100 100">{LG}<g transform="translate(3 4)"><rect x="10" y="20" width="40" height="10" fill="url(#g)"/></g></svg>"#));
+        let mut pats: Vec<String> = Vec::new();
+        let mut buf = String::new();
+        let boxm = Matrix { a: 2.0, b: 0.0, c: 0.0, d: -2.0, e: 5.0, f: 100.0 };
+        svg.emit::<Infallible>(
+            &boxm,
+            &mut buf,
+            &mut |_, _| Ok(0),
+            &mut |b| {
+                pats.push(b.to_string());
+                Ok(0)
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        // x: 2 * (40 x + 10 + 3) + 5 = 80 x + 31; y: -2 * (10 y + 20 + 4) + 100 = -20 y + 52.
+        assert!(pats[0].contains("/Matrix [80 0 0 -20 31 52]"), "{}", pats[0]);
+    }
+
+    #[test]
+    fn an_opaque_document_without_gradients_asks_for_no_pattern() {
+        let (_, pairs, pats) = emit_full(r#"<svg viewBox="0 0 10 10"><rect width="5" height="5" fill="red" fill-opacity="0.5"/></svg>"#);
+        assert!(pats.is_empty());
+        assert_eq!(pairs.len(), 1);
     }
 }

@@ -47,7 +47,7 @@ pub(crate) struct Doc {
 pub(crate) struct Item {
     /// The element's transform from its user space to the root user space (all ancestors included).
     pub matrix: Matrix,
-    pub fill: Option<[f64; 3]>,
+    pub fill: Option<Fill>,
     pub even_odd: bool,
     pub stroke: Option<Stroke>,
     /// Fill and stroke opacity in ten-thousandths; `OPAQUE` for a paint the item does not use.
@@ -67,7 +67,7 @@ pub(crate) struct Clip {
 
 #[derive(Debug)]
 pub(crate) struct Stroke {
-    pub rgb: [f64; 3],
+    pub paint: Fill,
     pub width: f64,
     /// PDF line cap: 0 butt, 1 round, 2 square.
     pub cap: u8,
@@ -77,6 +77,35 @@ pub(crate) struct Stroke {
     /// An even number of entries (an odd list is repeated once) or empty for a solid line.
     pub dash: Arc<[f64]>,
     pub dash_offset: f64,
+}
+
+/// What an item is painted with: a colour, or a gradient with the matrix from its own space (its coordinates as
+/// written, after `gradientTransform` and, for bounding-box units, the box mapping) to the item's user space.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Fill {
+    Rgb([f64; 3]),
+    Gradient(Arc<Gradient>, Box<Matrix>),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Gradient {
+    pub geom: Geom,
+    /// At least two stops, offsets strictly increasing from 0 to 1 (after `build` has separated equal ones).
+    pub stops: Vec<Stop>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Geom {
+    /// Start and end points.
+    Linear { x1: f64, y1: f64, x2: f64, y2: f64 },
+    /// Centre, radius and focal point.
+    Radial { cx: f64, cy: f64, r: f64, fx: f64, fy: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Stop {
+    pub offset: f64,
+    pub rgb: [f64; 3],
 }
 
 #[derive(Debug)]
@@ -157,16 +186,19 @@ struct Props {
     clip_rule: Option<bool>,
     /// `clip-path`: `Some(None)` is `none`, `Some(Some(id))` is `url(#id)`. It does not inherit.
     clip_path: Option<Option<String>>,
+    /// `stop-color` and `stop-opacity` of a `stop`; they do not inherit.
+    stop_color: Option<Paint>,
+    stop_opacity: Option<f64>,
 }
 
 impl Props {
     fn apply(&self, base: &Style) -> Style {
         let mut s = base.clone();
-        if let Some(v) = self.fill {
-            s.fill = v;
+        if let Some(v) = &self.fill {
+            s.fill = v.clone();
         }
-        if let Some(v) = self.stroke {
-            s.stroke = v;
+        if let Some(v) = &self.stroke {
+            s.stroke = v.clone();
         }
         if let Some(v) = self.color {
             s.color = v;
@@ -285,7 +317,7 @@ fn set_prop(p: &mut Props, name: &str, value: &str) -> Result<Set, String> {
     let v = value.trim();
     let inherit = v == "inherit";
     match name {
-        "opacity" | "display" if inherit => return Err("`inherit` is not supported".to_string()),
+        "opacity" | "display" | "stop-color" | "stop-opacity" if inherit => return Err("`inherit` is not supported".to_string()),
         "opacity" => p.opacity = Some(value::parse_opacity(v)?),
         "display" => match v {
             "none" => p.display_none = true,
@@ -299,7 +331,10 @@ fn set_prop(p: &mut Props, name: &str, value: &str) -> Result<Set, String> {
             Paint::Rgb(r, g, b) => p.color = Some([r, g, b]),
             Paint::CurrentColor => {}
             Paint::None => return Err("color must be a colour, not none".to_string()),
+            Paint::Url(_) => return Err("color must be a colour, not a paint server".to_string()),
         },
+        "stop-color" => p.stop_color = Some(value::parse_paint(v)?),
+        "stop-opacity" => p.stop_opacity = Some(value::parse_opacity(v)?),
         "stroke-width" => p.stroke_width = Some(nonneg(value::parse_length(v)?, "stroke-width")?),
         "stroke-linecap" => p.cap = Some(pick(v, &[("butt", 0u8), ("round", 1), ("square", 2)], "stroke-linecap")?),
         "stroke-linejoin" => p.join = Some(pick(v, &[("miter", 0u8), ("round", 1), ("bevel", 2)], "stroke-linejoin")?),
@@ -381,6 +416,9 @@ enum Tag {
     Path,
     Text,
     ClipPath,
+    LinearGradient,
+    RadialGradient,
+    Stop,
 }
 
 impl Tag {
@@ -399,6 +437,9 @@ impl Tag {
             "path" => Tag::Path,
             "text" => Tag::Text,
             "clipPath" => Tag::ClipPath,
+            "linearGradient" => Tag::LinearGradient,
+            "radialGradient" => Tag::RadialGradient,
+            "stop" => Tag::Stop,
             _ => return None,
         })
     }
@@ -417,12 +458,24 @@ impl Tag {
             Tag::Path => &["d"],
             Tag::Text => &["x", "y"],
             Tag::ClipPath => &["clipPathUnits"],
+            Tag::LinearGradient => &["x1", "y1", "x2", "y2", "gradientUnits", "gradientTransform", "spreadMethod", "href"],
+            Tag::RadialGradient => &["cx", "cy", "r", "fx", "fy", "fr", "gradientUnits", "gradientTransform", "spreadMethod", "href"],
+            Tag::Stop => &["offset"],
         }
     }
 
     fn has_transform(self) -> bool {
-        !matches!(self, Tag::Svg | Tag::Defs)
+        !matches!(self, Tag::Svg | Tag::Defs | Tag::LinearGradient | Tag::RadialGradient | Tag::Stop)
     }
+}
+
+/// What a gradient element makes of the paints that name it.
+enum GradPaint {
+    /// No stops, or a box with no size: the paint is `none`.
+    None,
+    /// One stop, or a degenerate geometry: a plain colour.
+    Solid([f64; 3]),
+    Grad { grad: Arc<Gradient>, bbox_units: bool, transform: Matrix },
 }
 
 enum Kind {
@@ -433,6 +486,8 @@ enum Kind {
     Text { x: f64, y: f64, text: Arc<str> },
     /// A `clipPath`: its one shape in the clipPath's own user space (the shape's transform applied).
     Clip { segs: Arc<[Seg]>, even_odd: bool },
+    /// A `linearGradient` or `radialGradient`.
+    Gradient(GradPaint),
 }
 
 struct Node {
@@ -445,9 +500,15 @@ struct Node {
     children: Vec<Node>,
 }
 
+/// Largest entry, in magnitude, of the matrix from a gradient's space to its item's user space. With the box
+/// mapping and the item's matrix (each within 32767) the page matrix stays far inside what PDF readers take.
+const MAX_GRADIENT_ENTRY: f64 = 1e6;
+
 #[derive(Default)]
 struct Pass1 {
     segments: usize,
+    /// The size of the root `viewBox`: what a percentage in a user-space gradient is a fraction of.
+    viewport: (f64, f64),
     ids: HashMap<String, u32>,
     /// The `defs` found below a drawing element. They are never drawn, so they are kept out of their parent's
     /// children (which every visit of the parent walks) and only supply ids.
@@ -621,7 +682,7 @@ fn unsupported_element(el: &Element) -> String {
     let hint = match el.name.as_str() {
         "style" => " (style sheets and CSS selectors are not supported)",
         "svg" => " (a nested svg is not supported)",
-        "linearGradient" | "radialGradient" | "pattern" => " (paint servers are not supported)",
+        "pattern" => " (paint servers other than gradients are not supported)",
         "mask" | "filter" | "marker" | "symbol" | "image" => "",
         _ => "",
     };
@@ -757,6 +818,181 @@ fn clip_shape(parent: &Element, el: &Element, p: &mut Pass1) -> Result<(Vec<Seg>
     Ok((segs, props.clip_rule))
 }
 
+/// A gradient coordinate as written: a number, or a percentage (kept as a fraction).
+#[derive(Clone, Copy)]
+enum Coord {
+    Num(f64),
+    Pct(f64),
+}
+
+fn coord(el: &Element, name: &str, default: Coord) -> Result<Coord, String> {
+    let Some(v) = attr(el, name) else { return Ok(default) };
+    let at = |m: String| err_at(el.line, format!("<{}> {name}: {m}", el.name));
+    let t = v.trim();
+    match t.strip_suffix('%') {
+        Some(p) => Ok(Coord::Pct(value::parse_number(p).map_err(at)? / 100.0)),
+        None => Ok(Coord::Num(value::parse_length(t).map_err(at)?)),
+    }
+}
+
+/// The value of a coordinate. A percentage is a fraction of the shape's box in bounding-box units, and of the
+/// root viewport (the `viewBox`: its width for x, its height for y, `sqrt((w² + h²) / 2)` for a radius) in
+/// user-space units. The result is rounded as it is written, so what is compared is what is drawn.
+fn resolve(el: &Element, name: &str, c: Coord, bbox_units: bool, viewport: (f64, f64)) -> Result<f64, String> {
+    let v = match c {
+        Coord::Num(v) => v,
+        Coord::Pct(f) if bbox_units => f,
+        Coord::Pct(f) => {
+            let (w, h) = viewport;
+            f * match name {
+                "x1" | "x2" | "cx" | "fx" => w,
+                "y1" | "y2" | "cy" | "fy" => h,
+                _ => ((w * w + h * h) / 2.0).sqrt(),
+            }
+        }
+    };
+    if !coord_ok(v) {
+        return Err(err_at(el.line, format!("<{}> {name}: out of range (at most {MAX_COORD} in magnitude)", el.name)));
+    }
+    Ok(emit::cm_round(v))
+}
+
+/// Equal offsets are this far apart in the PDF function, which needs its bounds strictly increasing.
+const STOP_EPS: f64 = 1e-5;
+
+/// The stops of a gradient with at least one, padded to cover 0 to 1, with every interior offset strictly
+/// between its neighbours.
+fn finish_stops(raw: &[Stop]) -> Vec<Stop> {
+    let mut s = raw.to_vec();
+    if s[0].offset > 0.0 {
+        s.insert(0, Stop { offset: 0.0, rgb: s[0].rgb });
+    } else {
+        s[0].offset = 0.0;
+    }
+    let last = s[s.len() - 1];
+    if last.offset < 1.0 {
+        s.push(Stop { offset: 1.0, rgb: last.rgb });
+    } else {
+        let n = s.len();
+        s[n - 1].offset = 1.0;
+    }
+    let n = s.len();
+    for i in 1..n - 1 {
+        s[i].offset = s[i].offset.max(s[i - 1].offset + STOP_EPS);
+    }
+    for i in (1..n - 1).rev() {
+        s[i].offset = s[i].offset.min(s[i + 1].offset - STOP_EPS);
+    }
+    s
+}
+
+/// Most stops one gradient may have.
+const MAX_STOPS: usize = 256;
+
+fn stop(el: &Element, prev: f64) -> Result<Stop, String> {
+    let at = |m: String| err_at(el.line, format!("<stop> {m}"));
+    let (props, _, id) = read_attrs(el, Tag::Stop, "stop")?;
+    if id.is_some() {
+        return Err(at("id: an id on a stop is not supported".to_string()));
+    }
+    for c in &el.children {
+        match c {
+            Child::Element(e) => return Err(unexpected(el, e)),
+            Child::Text(t) if t.trim().is_empty() => {}
+            Child::Text(_) => return Err(at("contains character data".to_string())),
+        }
+    }
+    let offset = match attr(el, "offset") {
+        None => 0.0,
+        Some(v) => {
+            let t = v.trim();
+            match t.strip_suffix('%') {
+                Some(p) => value::parse_number(p).map(|n| n / 100.0),
+                None => value::parse_number(t),
+            }
+            .map_err(|e| at(format!("offset: {e}")))?
+        }
+    };
+    if props.stop_opacity.is_some_and(|o| o < 1.0) {
+        return Err(at("stop-opacity below 1 needs a soft mask, which is not supported".to_string()));
+    }
+    let rgb = match props.stop_color {
+        None => [0.0; 3],
+        Some(Paint::Rgb(r, g, b)) => [r, g, b],
+        Some(Paint::CurrentColor) => return Err(at("stop-color: currentColor is not supported".to_string())),
+        Some(Paint::None) => return Err(at("stop-color: none is not a colour".to_string())),
+        Some(Paint::Url(_)) => return Err(at("stop-color: a paint server is not a colour".to_string())),
+    };
+    Ok(Stop { offset: offset.clamp(0.0, 1.0).max(prev), rgb })
+}
+
+/// A `linearGradient` or `radialGradient`: what a paint that names it becomes.
+fn gradient(el: &Element, tag: Tag, viewport: (f64, f64)) -> Result<GradPaint, String> {
+    let at = |m: String| err_at(el.line, format!("<{}> {m}", el.name));
+    if attr(el, "href").is_some() {
+        return Err(at("href: inheriting stops or attributes from another gradient is not supported".to_string()));
+    }
+    if attr(el, "fr").is_some() {
+        return Err(at("fr: a focal radius is not supported".to_string()));
+    }
+    match attr(el, "spreadMethod").map(str::trim) {
+        None | Some("pad") => {}
+        Some(o) => return Err(at(format!("spreadMethod: only \"pad\" is supported, got \"{o}\""))),
+    }
+    let bbox_units = match attr(el, "gradientUnits").map(str::trim) {
+        None | Some("objectBoundingBox") => true,
+        Some("userSpaceOnUse") => false,
+        Some(o) => return Err(at(format!("gradientUnits: expected objectBoundingBox or userSpaceOnUse, got \"{o}\""))),
+    };
+    let transform = match attr(el, "gradientTransform") {
+        None => Matrix::IDENTITY,
+        Some(v) => value::parse_transform(v).map_err(|e| at(format!("gradientTransform: {e}")))?,
+    };
+    let mut raw: Vec<Stop> = Vec::new();
+    for c in &el.children {
+        match c {
+            Child::Element(e) if e.name == "stop" => {
+                if raw.len() == MAX_STOPS {
+                    return Err(err_at(e.line, format!("<{}> has more than {MAX_STOPS} stops", el.name)));
+                }
+                raw.push(stop(e, raw.last().map_or(0.0, |s| s.offset))?);
+            }
+            Child::Element(e) => return Err(unexpected(el, e)),
+            Child::Text(t) if t.trim().is_empty() => {}
+            Child::Text(_) => return Err(at("contains character data".to_string())),
+        }
+    }
+    let Some(last) = raw.last().copied() else { return Ok(GradPaint::None) };
+    let num = |n: &str, d: Coord| -> Result<f64, String> { resolve(el, n, coord(el, n, d)?, bbox_units, viewport) };
+    let half = Coord::Pct(0.5);
+    let geom = if tag == Tag::LinearGradient {
+        let (x1, y1) = (num("x1", Coord::Num(0.0))?, num("y1", Coord::Num(0.0))?);
+        let (x2, y2) = (num("x2", Coord::Pct(1.0))?, num("y2", Coord::Num(0.0))?);
+        if (x1, y1) == (x2, y2) {
+            return Ok(GradPaint::Solid(last.rgb));
+        }
+        Geom::Linear { x1, y1, x2, y2 }
+    } else {
+        let (cx, cy, r) = (num("cx", half)?, num("cy", half)?, num("r", half)?);
+        if r < 0.0 {
+            return Err(at(format!("r: must not be negative, got {r}")));
+        }
+        let fx = if attr(el, "fx").is_some() { num("fx", half)? } else { cx };
+        let fy = if attr(el, "fy").is_some() { num("fy", half)? } else { cy };
+        if r == 0.0 {
+            return Ok(GradPaint::Solid(last.rgb));
+        }
+        if (fx - cx).hypot(fy - cy) >= r {
+            return Err(at("fx and fy: the focal point must be inside the circle (SVG 1.1 would move it onto the circle, which PDF cannot pad: it leaves part of the plane unpainted)".to_string()));
+        }
+        Geom::Radial { cx, cy, r, fx, fy }
+    };
+    if raw.len() == 1 {
+        return Ok(GradPaint::Solid(last.rgb));
+    }
+    Ok(GradPaint::Grad { grad: Arc::new(Gradient { geom, stops: finish_stops(&raw) }), bbox_units, transform })
+}
+
 fn analyze(el: &Element, root: bool, p: &mut Pass1) -> Result<Node, String> {
     let tag = match Tag::of(&el.name) {
         Some(Tag::Svg) if !root => return Err(unsupported_element(el)),
@@ -777,6 +1013,9 @@ fn analyze(el: &Element, root: bool, p: &mut Pass1) -> Result<Node, String> {
         Tag::Path => "path",
         Tag::Text => "text",
         Tag::ClipPath => "clipPath",
+        Tag::LinearGradient => "linearGradient",
+        Tag::RadialGradient => "radialGradient",
+        Tag::Stop => "stop",
     };
     let line = el.line;
     let here = |m: String| err_at(line, format!("<{name}> {m}"));
@@ -790,6 +1029,9 @@ fn analyze(el: &Element, root: bool, p: &mut Pass1) -> Result<Node, String> {
     if tag != Tag::ClipPath && props.clip_rule.is_some() {
         return Err(here("clip-rule applies only to a <clipPath> and its shape".to_string()));
     }
+    if !matches!(tag, Tag::Stop) && (props.stop_color.is_some() || props.stop_opacity.is_some()) {
+        return Err(here("stop-color and stop-opacity apply only to a <stop>".to_string()));
+    }
 
     let mut children = Vec::new();
     let kind = match tag {
@@ -798,7 +1040,7 @@ fn analyze(el: &Element, root: bool, p: &mut Pass1) -> Result<Node, String> {
                 match c {
                     Child::Element(e) => {
                         let n = analyze(e, false, p)?;
-                        if tag != Tag::Defs && matches!(n.kind, Kind::Defs | Kind::Clip { .. }) {
+                        if tag != Tag::Defs && matches!(n.kind, Kind::Defs | Kind::Clip { .. } | Kind::Gradient(_)) {
                             p.defs.push(n);
                         } else {
                             children.push(n);
@@ -839,6 +1081,8 @@ fn analyze(el: &Element, root: bool, p: &mut Pass1) -> Result<Node, String> {
             let (segs, rule) = shape.unwrap_or_default();
             Kind::Clip { segs: Arc::from(segs), even_odd: rule.or(props.clip_rule).unwrap_or(false) }
         }
+        Tag::LinearGradient | Tag::RadialGradient => Kind::Gradient(gradient(el, tag, p.viewport)?),
+        Tag::Stop => return Err(here("is allowed only inside a <linearGradient> or a <radialGradient>".to_string())),
         Tag::Text => {
             let text = text_content(el)?;
             let (x, y) = (length(el, "x", 0.0)?, length(el, "y", 0.0)?);
@@ -904,6 +1148,71 @@ fn index<'a>(n: &'a Node, map: &mut HashMap<&'a str, &'a Node>) {
 
 fn q(v: f64) -> u16 {
     (v.clamp(0.0, 1.0) * f64::from(OPAQUE)).round() as u16
+}
+
+/// The exact bounding box `[x0, y0, x1, y1]` of a path, curve extrema included; `None` for no points.
+fn path_bbox(segs: &[Seg]) -> Option<[f64; 4]> {
+    fn cubic(p: [f64; 4], t: f64) -> f64 {
+        let u = 1.0 - t;
+        u * u * u * p[0] + 3.0 * u * u * t * p[1] + 3.0 * u * t * t * p[2] + t * t * t * p[3]
+    }
+    /// The `t` in `(0, 1)` where one axis of a cubic has a zero derivative.
+    fn extrema(p: [f64; 4]) -> Vec<f64> {
+        let a = -p[0] + 3.0 * p[1] - 3.0 * p[2] + p[3];
+        let b = 2.0 * (p[0] - 2.0 * p[1] + p[2]);
+        let c = p[1] - p[0];
+        let mut out = Vec::new();
+        // `a` is rounding noise for a quadratic that was written as a cubic: it is judged against the other terms.
+        if a.abs() <= 1e-9 * b.abs().max(c.abs()) {
+            if b != 0.0 {
+                out.push(-c / b);
+            }
+        } else {
+            let d = b * b - 4.0 * a * c;
+            if d >= 0.0 {
+                // The stable form: no cancellation between `-b` and the root of the discriminant.
+                let q = -0.5 * (b + b.signum() * d.sqrt());
+                out.push(q / a);
+                if q != 0.0 {
+                    out.push(c / q);
+                }
+            }
+        }
+        out.retain(|t| *t > 0.0 && *t < 1.0);
+        out
+    }
+    let mut bb: Option<[f64; 4]> = None;
+    let mut add = |x: f64, y: f64| {
+        let r = bb.get_or_insert([x, y, x, y]);
+        r[0] = r[0].min(x);
+        r[1] = r[1].min(y);
+        r[2] = r[2].max(x);
+        r[3] = r[3].max(y);
+    };
+    let (mut cur, mut start) = ((0.0, 0.0), (0.0, 0.0));
+    for s in segs {
+        match *s {
+            Seg::Move(x, y) => {
+                add(x, y);
+                cur = (x, y);
+                start = cur;
+            }
+            Seg::Line(x, y) => {
+                add(x, y);
+                cur = (x, y);
+            }
+            Seg::Cubic(x1, y1, x2, y2, x3, y3) => {
+                let (px, py) = ([cur.0, x1, x2, x3], [cur.1, y1, y2, y3]);
+                add(x3, y3);
+                for t in extrema(px).into_iter().chain(extrema(py)) {
+                    add(cubic(px, t), cubic(py, t));
+                }
+                cur = (x3, y3);
+            }
+            Seg::Close => cur = start,
+        }
+    }
+    bb
 }
 
 impl<'a> Expand<'a> {
@@ -973,7 +1282,7 @@ impl<'a> Expand<'a> {
     fn element(&mut self, node: &'a Node, style: &Style, m: Matrix, depth: usize, here: &dyn Fn(String) -> String) -> Result<(), String> {
         let group_opacity = node.props.opacity.is_some_and(|o| o < 1.0);
         match &node.kind {
-            Kind::Defs | Kind::Clip { .. } => {}
+            Kind::Defs | Kind::Clip { .. } | Kind::Gradient(_) => {}
             Kind::Group => {
                 if group_opacity {
                     return Err(here("opacity below 1 on a group needs a transparency group, which is not supported (put fill-opacity or stroke-opacity on the shapes)".to_string()));
@@ -992,7 +1301,7 @@ impl<'a> Expand<'a> {
                 if self.stack.iter().any(|n| std::ptr::eq(*n, t)) {
                     return Err(here(format!("href \"#{target}\" refers to an element that contains this use (a cycle)")));
                 }
-                if matches!(t.kind, Kind::Defs | Kind::Clip { .. }) || t.name == "svg" {
+                if matches!(t.kind, Kind::Defs | Kind::Clip { .. } | Kind::Gradient(_)) || t.name == "svg" {
                     return Err(here(format!("href \"#{target}\" names a <{}>, which cannot be used", t.name)));
                 }
                 self.visit(t, style, m, depth + 1)?;
@@ -1037,26 +1346,68 @@ impl<'a> Expand<'a> {
         Ok(())
     }
 
+    /// What `p` paints with on `shape`, or `None` when it paints nothing. A gradient becomes the matrix from its
+    /// own space to the user space of the item, which needs the bounding box of the shape for bounding-box units.
+    fn paint_fill(&self, p: &Paint, what: &str, style: &Style, shape: &Shape, here: &dyn Fn(String) -> String) -> Result<Option<Fill>, String> {
+        let id = match p {
+            Paint::None => return Ok(None),
+            Paint::CurrentColor => return Ok(Some(Fill::Rgb(style.color))),
+            Paint::Rgb(r, g, b) => return Ok(Some(Fill::Rgb([*r, *g, *b]))),
+            Paint::Url(id) => id,
+        };
+        let Some(&target) = self.ids.get(&**id) else {
+            return Err(here(format!("{what}: \"#{id}\" names no element")));
+        };
+        let Kind::Gradient(g) = &target.kind else {
+            return Err(here(format!("{what}: \"#{id}\" names a <{}>, not a gradient", target.name)));
+        };
+        let (grad, bbox_units, transform) = match g {
+            GradPaint::None => return Ok(None),
+            GradPaint::Solid(c) => return Ok(Some(Fill::Rgb(*c))),
+            GradPaint::Grad { grad, bbox_units, transform } => (grad, *bbox_units, *transform),
+        };
+        let Shape::Path(segs) = shape else {
+            return Err(here(format!("{what}: a gradient on text is not supported (use a plain colour)")));
+        };
+        let local = if bbox_units {
+            // A box with no width or height paints nothing (SVG).
+            let Some([x0, y0, x1, y1]) = path_bbox(segs).filter(|b| b[2] > b[0] && b[3] > b[1]) else { return Ok(None) };
+            Matrix { a: x1 - x0, b: 0.0, c: 0.0, d: y1 - y0, e: x0, f: y0 }.mul(transform)
+        } else {
+            transform
+        };
+        let det = local.a * local.d - local.b * local.c;
+        let entries = [local.a, local.b, local.c, local.d, local.e, local.f];
+        if !entries.iter().chain([&det]).all(|v| v.is_finite()) || entries.iter().any(|v| v.abs() > MAX_GRADIENT_ENTRY) {
+            return Err(here(format!("{what}: the gradient's transform is out of range (an entry of its matrix is over {MAX_GRADIENT_ENTRY} in magnitude)")));
+        }
+        if det == 0.0 {
+            return Ok(None); // a gradient that cannot be inverted paints nothing (SVG)
+        }
+        if emit::cm_singular(&local) {
+            // So small that it is written as a point: everything lies beyond the end, which pad paints with the last stop.
+            return Ok(Some(Fill::Rgb(grad.stops[grad.stops.len() - 1].rgb)));
+        }
+        Ok(Some(Fill::Gradient(Arc::clone(grad), Box::new(local))))
+    }
+
     /// Resolves the paints of `style` and appends the item if it paints anything.
     fn paint(&mut self, node: &Node, style: &Style, m: Matrix, shape: Shape, here: &dyn Fn(String) -> String) -> Result<(), String> {
         // A clip with no area hides everything below it.
         if self.clips.iter().any(|c| c.segs.is_empty()) {
             return Ok(());
         }
-        let rgb = |p: Paint| match p {
-            Paint::None => None,
-            Paint::CurrentColor => Some(style.color),
-            Paint::Rgb(r, g, b) => Some([r, g, b]),
-        };
         let is_text = matches!(shape, Shape::Text { .. });
-        let fill = rgb(style.fill);
-        let stroke_rgb = if is_text || style.stroke_width <= 0.0 { None } else { rgb(style.stroke) };
-        if fill.is_none() && stroke_rgb.is_none() {
+        let fill = self.paint_fill(&style.fill, "fill", style, &shape, here)?;
+        // The stroke is resolved even when it is not drawn, so a reference to nothing is never silent.
+        let stroke_paint = self.paint_fill(&style.stroke, "stroke", style, &shape, here)?;
+        let stroke_fill = if is_text || style.stroke_width <= 0.0 { None } else { stroke_paint };
+        if fill.is_none() && stroke_fill.is_none() {
             return Ok(());
         }
         let (mut fo, mut so) = (style.fill_opacity, style.stroke_opacity);
         if let Some(o) = node.props.opacity.filter(|&o| o < 1.0) {
-            match (fill.is_some(), stroke_rgb.is_some()) {
+            match (fill.is_some(), stroke_fill.is_some()) {
                 (true, true) => {
                     return Err(here("opacity below 1 on a shape that is both filled and stroked needs a transparency group, which is not supported (use fill-opacity and stroke-opacity)".to_string()));
                 }
@@ -1064,8 +1415,9 @@ impl<'a> Expand<'a> {
                 _ => so *= o,
             }
         }
-        let stroke = stroke_rgb.map(|rgb| Stroke {
-            rgb,
+        let (fill_op, stroke_op) = (if fill.is_some() { q(fo) } else { OPAQUE }, if stroke_fill.is_some() { q(so) } else { OPAQUE });
+        let stroke = stroke_fill.map(|paint| Stroke {
+            paint,
             width: style.stroke_width,
             cap: style.cap,
             join: style.join,
@@ -1092,16 +1444,7 @@ impl<'a> Expand<'a> {
         if self.segments > MAX_SVG_SEGMENTS {
             return Err(here(format!("brings the path segments after use expansion (clips included) past {MAX_SVG_SEGMENTS}")));
         }
-        self.items.push(Item {
-            matrix: m,
-            fill,
-            even_odd: style.even_odd,
-            stroke,
-            fill_op: if fill.is_some() { q(fo) } else { OPAQUE },
-            stroke_op: if stroke_rgb.is_some() { q(so) } else { OPAQUE },
-            shape,
-            clips: self.clips.clone(),
-        });
+        self.items.push(Item { matrix: m, fill, even_odd: style.even_odd, stroke, fill_op, stroke_op, shape, clips: self.clips.clone() });
         Ok(())
     }
 }
@@ -1196,7 +1539,7 @@ fn root_geometry(el: &Element) -> Result<Geometry, String> {
 
 pub(crate) fn build(root: &Element) -> Result<Doc, String> {
     let g = root_geometry(root)?;
-    let mut pass1 = Pass1::default();
+    let mut pass1 = Pass1 { viewport: (g.view_box[2], g.view_box[3]), ..Pass1::default() };
     let tree = analyze(root, true, &mut pass1)?;
     let mut ex = Expand { ids: HashMap::new(), items: Vec::new(), elements: 0, segments: 0, text_bytes: 0, stack: Vec::new(), clips: Vec::new() };
     index(&tree, &mut ex.ids);
@@ -1397,7 +1740,7 @@ mod tests {
     fn style_defaults_and_inheritance() {
         let d = ok(&svg(r#"<rect width="5" height="5"/>"#));
         let it = &d.items[0];
-        assert_eq!(it.fill, Some([0.0; 3]));
+        assert_eq!(it.fill, Some(Fill::Rgb([0.0; 3])));
         assert!(it.stroke.is_none() && !it.even_odd);
         assert_eq!((it.fill_op, it.stroke_op), (OPAQUE, OPAQUE));
         let d = ok(&svg(
@@ -1407,10 +1750,10 @@ mod tests {
                </g>"##,
         ));
         let it = &d.items[0];
-        assert_eq!(it.fill, Some([1.0, 0.0, 0.0]));
+        assert_eq!(it.fill, Some(Fill::Rgb([1.0, 0.0, 0.0])));
         assert!(it.even_odd);
         let s = it.stroke.as_ref().unwrap();
-        assert_eq!(s.rgb, [0.0, 0.0, 1.0]);
+        assert_eq!(s.paint, Fill::Rgb([0.0, 0.0, 1.0]));
         assert_eq!((s.width, s.cap, s.join, s.miter, s.dash_offset), (5.0, 1, 2, 2.0, 1.0));
         assert_eq!(&*s.dash, [4.0, 2.0]);
     }
@@ -1418,24 +1761,24 @@ mod tests {
     #[test]
     fn root_properties_inherit() {
         let d = ok(r#"<svg viewBox="0 0 10 10" fill="red"><rect width="5" height="5"/></svg>"#);
-        assert_eq!(d.items[0].fill, Some([1.0, 0.0, 0.0]));
+        assert_eq!(d.items[0].fill, Some(Fill::Rgb([1.0, 0.0, 0.0])));
     }
 
     #[test]
     fn style_beats_attribute() {
         let d = ok(&svg(r#"<rect width="5" height="5" fill="red" style="fill: lime; stroke:blue;stroke-width:2"/>"#));
         let it = &d.items[0];
-        assert_eq!(it.fill, Some([0.0, 1.0, 0.0]));
+        assert_eq!(it.fill, Some(Fill::Rgb([0.0, 1.0, 0.0])));
         assert_eq!(it.stroke.as_ref().unwrap().width, 2.0);
         // Declarations in a style attribute: later wins; `!important` is dropped.
         let d = ok(&svg(r#"<rect width="5" height="5" style="fill:red;fill:blue !important"/>"#));
-        assert_eq!(d.items[0].fill, Some([0.0, 0.0, 1.0]));
+        assert_eq!(d.items[0].fill, Some(Fill::Rgb([0.0, 0.0, 1.0])));
     }
 
     #[test]
     fn inherit_keyword_and_none() {
         let d = ok(&svg(r#"<g fill="red" stroke="blue"><rect width="5" height="5" fill="inherit" stroke="none"/></g>"#));
-        assert_eq!(d.items[0].fill, Some([1.0, 0.0, 0.0]));
+        assert_eq!(d.items[0].fill, Some(Fill::Rgb([1.0, 0.0, 0.0])));
         assert!(d.items[0].stroke.is_none());
         bad(&svg(r#"<g opacity="inherit"/>"#), &["opacity", "inherit"]);
     }
@@ -1445,11 +1788,11 @@ mod tests {
         let d = ok(&svg(
             r#"<g color="red" fill="currentColor" stroke="currentColor"><rect width="5" height="5"/><rect width="5" height="5" color="blue"/></g>"#,
         ));
-        assert_eq!(d.items[0].fill, Some([1.0, 0.0, 0.0]));
-        assert_eq!(d.items[1].fill, Some([0.0, 0.0, 1.0]));
-        assert_eq!(d.items[1].stroke.as_ref().unwrap().rgb, [0.0, 0.0, 1.0]);
+        assert_eq!(d.items[0].fill, Some(Fill::Rgb([1.0, 0.0, 0.0])));
+        assert_eq!(d.items[1].fill, Some(Fill::Rgb([0.0, 0.0, 1.0])));
+        assert_eq!(d.items[1].stroke.as_ref().unwrap().paint, Fill::Rgb([0.0, 0.0, 1.0]));
         let d = ok(&svg(r#"<rect width="5" height="5" fill="currentColor"/>"#));
-        assert_eq!(d.items[0].fill, Some([0.0; 3]));
+        assert_eq!(d.items[0].fill, Some(Fill::Rgb([0.0; 3])));
     }
 
     #[test]
@@ -1485,8 +1828,9 @@ mod tests {
 
     #[test]
     fn property_rejects() {
-        bad(&svg(r#"<rect width="5" height="5" fill="url(#g)"/>"#), &["fill", "paint server", "line 1"]);
-        bad(&svg(r#"<rect width="5" height="5" stroke="url(#g)"/>"#), &["stroke", "paint server"]);
+        bad(&svg(r#"<rect width="5" height="5" fill="url(#g)"/>"#), &["fill", "names no element", "line 1"]);
+        bad(&svg(r#"<rect width="5" height="5" stroke="url(#g)"/>"#), &["stroke", "names no element"]);
+        bad(&svg(r#"<rect width="5" height="5" fill="url(file.svg#g)"/>"#), &["fill", "paint servers", "only url(#id)"]);
         bad(&svg(r#"<rect width="5" height="5" stroke-width="2em"/>"#), &["stroke-width", "em"]);
         bad(&svg(r#"<rect width="5" height="5" stroke-width="-1"/>"#), &["stroke-width", "negative"]);
         bad(&svg(r#"<rect width="5" height="5" stroke-miterlimit="0.5"/>"#), &["stroke-miterlimit"]);
@@ -1496,7 +1840,7 @@ mod tests {
         bad(&svg(r#"<rect width="5" height="5" fill="nonsense"/>"#), &["fill", "nonsense"]);
         bad(&svg(r#"<rect width="5" height="5" fill="transparent"/>"#), &["transparent"]);
         bad(&svg(r#"<rect width="5" height="5" display="flex"/>"#), &["display"]);
-        bad(&svg(r#"<rect width="5" height="5" style="fill:url(#g)"/>"#), &["style", "fill", "paint server"]);
+        bad(&svg(r#"<rect width="5" height="5" style="fill:url(#g)"/>"#), &["fill", "names no element"]);
         bad(&svg(r#"<rect width="5" height="5" style="fill"/>"#), &["style"]);
         bad(&svg(r#"<rect width="5" height="5" style="x:1"/>"#), &["style", "x"]);
         bad(&svg(r#"<rect width="5" height="5" clip-path="url(#c)"/>"#), &["clip-path"]);
@@ -1518,7 +1862,7 @@ mod tests {
     #[test]
     fn element_rejects() {
         for el in [
-            "style", "image", "filter", "mask", "pattern", "marker", "linearGradient", "radialGradient", "symbol",
+            "style", "image", "filter", "mask", "pattern", "marker", "symbol",
             "switch", "foreignObject", "script", "a", "tspan", "textPath", "animate", "animateTransform", "set", "svg", "stop",
             "view", "font", "mpath", "unknown",
         ] {
@@ -1562,9 +1906,9 @@ mod tests {
         // translate(x, y) comes after the use's own transform: scale(2) then translate(10 20) in the use's space.
         let m = d.items[0].matrix;
         assert!(close(m.a, 2.0) && close(m.e, 20.0) && close(m.f, 40.0));
-        assert_eq!(d.items[0].fill, Some([1.0, 0.0, 0.0]));
+        assert_eq!(d.items[0].fill, Some(Fill::Rgb([1.0, 0.0, 0.0])));
         // The target inherits from the `use`, not from where it was defined.
-        assert_eq!(d.items[1].fill, Some([0.0, 0.0, 1.0]));
+        assert_eq!(d.items[1].fill, Some(Fill::Rgb([0.0, 0.0, 1.0])));
         assert!(d.items[1].stroke.is_some());
         assert_eq!(d.items[2].matrix.e, 1.0);
         // An element outside defs is drawn in place and can be used too.
@@ -1572,7 +1916,7 @@ mod tests {
         assert_eq!(d.items.len(), 2);
         // A target's own properties beat the use's.
         let d = ok(&svg(r##"<defs><rect id="a" width="1" height="1" fill="blue"/></defs><use href="#a" fill="red"/>"##));
-        assert_eq!(d.items[0].fill, Some([0.0, 0.0, 1.0]));
+        assert_eq!(d.items[0].fill, Some(Fill::Rgb([0.0, 0.0, 1.0])));
         // Defs draw nothing in place.
         assert!(ok(&svg(r##"<defs><rect id="a" width="1" height="1"/></defs>"##)).items.is_empty());
     }
@@ -1731,7 +2075,7 @@ mod tests {
         ));
         let Shape::Text { font, size, x, y, text } = &d.items[0].shape else { panic!() };
         assert_eq!((*font, *size, *x, *y, &**text), (Font::Helvetica, 12.0, 10.0, 20.0, "Hello world"));
-        assert_eq!(d.items[0].fill, Some([1.0, 0.0, 0.0]));
+        assert_eq!(d.items[0].fill, Some(Fill::Rgb([1.0, 0.0, 0.0])));
         assert!(d.items[0].stroke.is_none());
         let face = |attrs: &str| {
             let d = ok(&svg(&format!(r#"<text {attrs}>a</text>"#)));
@@ -2008,7 +2352,6 @@ mod tests {
         bad(&with(r##"<clipPath id="d"/><clipPath id="c" clip-path="url(#d)"><rect width="1" height="1"/></clipPath>"##), &["clip-path", "nested"]);
         bad(&with(r##"<clipPath id="d"/><clipPath id="c"><rect width="1" height="1" clip-path="url(#d)"/></clipPath>"##), &["clip-path", "shape of a clipPath"]);
         bad(&with(r#"<clipPath id="c">text</clipPath>"#), &["character data"]);
-        bad(&with(r#"<clipPath id="c"><rect width="1" height="1" fill="url(#g)"/></clipPath>"#), &["fill", "paint server"]);
         bad(&svg(r#"<rect width="5" height="5" clip-rule="evenodd"/>"#), &["clip-rule", "clipPath"]);
         bad(&with(r#"<clipPath id="c" clip-rule="sideways"><rect width="1" height="1"/></clipPath>"#), &["clip-rule"]);
         bad(&with(r#"<clipPath id="c"><rect id="a" width="1" height="1"/></clipPath>"#), &["id", "shape of a clipPath"]);
@@ -2030,5 +2373,186 @@ mod tests {
             r#"<rect width="1" height="1"/>"#.repeat(600)
         ));
         bad(&s, &["segments", "clips included"]);
+    }
+
+    fn grad(d: &Doc, i: usize) -> (&Gradient, Matrix) {
+        match &d.items[i].fill {
+            Some(Fill::Gradient(g, m)) => (g, **m),
+            o => panic!("not a gradient: {o:?}"),
+        }
+    }
+
+    const RB: &str = r##"<stop offset="0" stop-color="red"/><stop offset="1" stop-color="#0000ff"/>"##;
+
+    #[test]
+    fn a_bounding_box_gradient_maps_its_unit_square_onto_the_shape() {
+        let d = ok(&svg(&format!(r##"<linearGradient id="g">{RB}</linearGradient><rect x="10" y="20" width="40" height="10" fill="url(#g)"/>"##)));
+        let (g, m) = grad(&d, 0);
+        assert_eq!(g.geom, Geom::Linear { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0 });
+        assert_eq!(g.stops, [Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0] }, Stop { offset: 1.0, rgb: [0.0, 0.0, 1.0] }]);
+        assert_eq!(m, Matrix { a: 40.0, b: 0.0, c: 0.0, d: 10.0, e: 10.0, f: 20.0 });
+        // gradientTransform acts in the box's unit space, before the box mapping.
+        let d = ok(&svg(&format!(
+            r##"<linearGradient id="g" gradientTransform="translate(0.5 0)">{RB}</linearGradient><rect x="10" y="20" width="40" height="10" fill="url(#g)"/>"##
+        )));
+        assert_eq!(grad(&d, 0).1, Matrix { a: 40.0, b: 0.0, c: 0.0, d: 10.0, e: 30.0, f: 20.0 });
+    }
+
+    #[test]
+    fn a_user_space_gradient_keeps_its_own_coordinates() {
+        let d = ok(&svg(&format!(
+            r##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="5" y1="6" x2="7" y2="8" gradientTransform="scale(2)">{RB}</linearGradient><rect width="9" height="9" fill="url(#g)" stroke="url(#g)"/>"##
+        )));
+        let (g, m) = grad(&d, 0);
+        assert_eq!(g.geom, Geom::Linear { x1: 5.0, y1: 6.0, x2: 7.0, y2: 8.0 });
+        assert_eq!(m, Matrix { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 0.0, f: 0.0 });
+        // The stroke uses the same gradient and the same matrix.
+        match &d.items[0].stroke.as_ref().unwrap().paint {
+            Fill::Gradient(sg, sm) => assert!(std::ptr::eq(&**sg, g) && **sm == m),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn radial_gradients_and_their_defaults() {
+        let d = ok(&svg(&format!(r##"<radialGradient id="g">{RB}</radialGradient><rect width="10" height="10" fill="url(#g)"/>"##)));
+        assert_eq!(grad(&d, 0).0.geom, Geom::Radial { cx: 0.5, cy: 0.5, r: 0.5, fx: 0.5, fy: 0.5 });
+        let d = ok(&svg(&format!(
+            r##"<radialGradient id="g" cx="30%" cy="0.4" r="0.25" fx="0.2" fy="0.45">{RB}</radialGradient><rect width="10" height="10" fill="url(#g)"/>"##
+        )));
+        assert_eq!(grad(&d, 0).0.geom, Geom::Radial { cx: 0.3, cy: 0.4, r: 0.25, fx: 0.2, fy: 0.45 });
+    }
+
+    #[test]
+    fn stops_are_clamped_ordered_padded_and_separated() {
+        let one = |stops: &str| -> Vec<(f64, [f64; 3])> {
+            let d = ok(&svg(&format!(r##"<linearGradient id="g">{stops}</linearGradient><rect width="10" height="10" fill="url(#g)"/>"##)));
+            grad(&d, 0).0.stops.iter().map(|s| (s.offset, s.rgb)).collect()
+        };
+        // Percentages, clamping, and an offset below its predecessor is raised to it.
+        let s = one(r#"<stop offset="-1" stop-color="red"/><stop offset="50%" stop-color="lime"/><stop offset="0.25" stop-color="blue"/><stop offset="2" stop-color="white"/>"#);
+        let offs: Vec<f64> = s.iter().map(|p| p.0).collect();
+        assert_eq!(offs.len(), 4);
+        assert_eq!((offs[0], offs[3]), (0.0, 1.0));
+        assert!(offs[1] > 0.49 && offs[1] < 0.51 && offs[2] > offs[1] && offs[2] < 0.51, "{offs:?}");
+        // Padding: a first stop after 0 and a last stop before 1 are extended with their own colour.
+        let s = one(r#"<stop offset="0.25" stop-color="red"/><stop offset="0.75" stop-color="blue"/>"#);
+        assert_eq!(s.iter().map(|p| p.0).collect::<Vec<_>>(), [0.0, 0.25, 0.75, 1.0]);
+        assert_eq!((s[0].1, s[3].1), ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+        // Equal offsets (a hard edge) are separated, strictly increasing, and stay where they are to 1e-4.
+        let s = one(r#"<stop offset="0" stop-color="red"/><stop offset="0.5" stop-color="red"/><stop offset="0.5" stop-color="blue"/><stop offset="1" stop-color="blue"/>"#);
+        let offs: Vec<f64> = s.iter().map(|p| p.0).collect();
+        assert!(offs.windows(2).all(|w| w[0] < w[1]), "{offs:?}");
+        assert!((offs[1] - 0.5).abs() < 1e-4 && (offs[2] - 0.5).abs() < 1e-4, "{offs:?}");
+        // Everything at 0 or at 1.
+        for stops in [
+            r#"<stop offset="0" stop-color="red"/><stop offset="0" stop-color="blue"/>"#,
+            r#"<stop offset="1" stop-color="red"/><stop offset="1" stop-color="blue"/>"#,
+            r#"<stop offset="0" stop-color="red"/><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="lime"/><stop offset="1" stop-color="blue"/>"#,
+        ] {
+            let offs: Vec<f64> = one(stops).iter().map(|p| p.0).collect();
+            assert!(offs.windows(2).all(|w| w[0] < w[1]) && offs[0] == 0.0 && *offs.last().unwrap() == 1.0, "{stops}: {offs:?}");
+        }
+        // Colours: the default is black and a `style` declaration works.
+        let s = one(r##"<stop/><stop offset="1" style="stop-color:#fff"/>"##);
+        assert_eq!((s[0].1, s[1].1), ([0.0; 3], [1.0; 3]));
+    }
+
+    #[test]
+    fn degenerate_gradients_follow_svg() {
+        let fill = |def: &str| -> Option<Fill> {
+            let d = ok(&svg(&format!(r##"{def}<rect width="10" height="10" fill="url(#g)"/>"##)));
+            d.items.first().and_then(|i| i.fill.clone())
+        };
+        // No stops: nothing is painted. One stop, or coinciding points, or a zero radius: the last stop's colour.
+        assert_eq!(fill(r#"<linearGradient id="g"/>"#), None);
+        assert_eq!(fill(r#"<linearGradient id="g"><stop stop-color="lime"/></linearGradient>"#), Some(Fill::Rgb([0.0, 1.0, 0.0])));
+        assert_eq!(fill(&format!(r#"<linearGradient id="g" x1="0.3" x2="0.3">{RB}</linearGradient>"#)), Some(Fill::Rgb([0.0, 0.0, 1.0])));
+        assert_eq!(fill(&format!(r#"<radialGradient id="g" r="0">{RB}</radialGradient>"#)), Some(Fill::Rgb([0.0, 0.0, 1.0])));
+        // A gradient that cannot be inverted paints nothing.
+        assert_eq!(fill(&format!(r#"<linearGradient id="g" gradientTransform="scale(0)">{RB}</linearGradient>"#)), None);
+        // A box with no width or height paints nothing in bounding-box units, but a user-space gradient paints.
+        let d = ok(&svg(&format!(r##"<linearGradient id="g">{RB}</linearGradient><path d="M0 5 H10" stroke="url(#g)" fill="none"/>"##)));
+        assert!(d.items.is_empty());
+        let d = ok(&svg(&format!(r##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x2="10">{RB}</linearGradient><path d="M0 5 H10" stroke="url(#g)" fill="none"/>"##)));
+        assert_eq!(d.items.len(), 1);
+    }
+
+    #[test]
+    fn the_bounding_box_has_the_curve_extrema() {
+        let b = path_bbox(&[Seg::Move(0.0, 0.0), Seg::Cubic(0.0, 10.0, 10.0, 10.0, 10.0, 0.0), Seg::Close]).unwrap();
+        assert!(close(b[0], 0.0) && close(b[1], 0.0) && close(b[2], 10.0) && close(b[3], 7.5), "{b:?}");
+        // A circle path: the box is the circle's, not the control polygon's.
+        let d = ok(&svg(r#"<circle cx="50" cy="20" r="10"/>"#));
+        let Shape::Path(p) = &d.items[0].shape else { panic!() };
+        let b = path_bbox(p).unwrap();
+        assert!(close(b[0], 40.0) && close(b[1], 10.0) && close(b[2], 60.0) && close(b[3], 30.0), "{b:?}");
+        // A curve that leaves the endpoints' box on both sides in x.
+        let b = path_bbox(&[Seg::Move(0.0, 0.0), Seg::Cubic(-20.0, 0.0, 30.0, 10.0, 10.0, 10.0)]).unwrap();
+        assert!(b[0] < -2.0 && b[2] > 10.0, "{b:?}");
+        assert_eq!(path_bbox(&[]), None);
+    }
+
+    #[test]
+    fn a_gradient_follows_its_item_through_groups_and_use() {
+        let d = ok(&svg(&format!(
+            r##"<defs><linearGradient id="g">{RB}</linearGradient><rect id="r" width="10" height="10" fill="url(#g)"/></defs>
+            <use href="#r" x="5"/><g transform="translate(0 7)"><use href="#r"/></g>"##
+        )));
+        assert_eq!(d.items.len(), 2);
+        // The local matrix is in the item's own user space; the item's matrix carries the placement.
+        assert_eq!(grad(&d, 0).1, Matrix { a: 10.0, b: 0.0, c: 0.0, d: 10.0, e: 0.0, f: 0.0 });
+        assert_eq!(d.items[0].matrix.e, 5.0);
+        assert_eq!(d.items[1].matrix.f, 7.0);
+        assert!(std::ptr::eq(grad(&d, 0).0, grad(&d, 1).0));
+    }
+
+    #[test]
+    fn gradient_rejects() {
+        let g = |attrs: &str, body: &str| svg(&format!(r##"<linearGradient id="g" {attrs}>{body}</linearGradient><rect width="5" height="5" fill="url(#g)"/>"##));
+        bad(&g(r#"spreadMethod="reflect""#, RB), &["spreadMethod", "pad", "reflect"]);
+        bad(&g(r#"spreadMethod="repeat""#, RB), &["spreadMethod"]);
+        bad(&g(r##"href="#h""##, RB), &["href", "another gradient"]);
+        bad(&g(r#"gradientUnits="viewport""#, RB), &["gradientUnits"]);
+        bad(&g(r#"gradientTransform="skew(1)""#, RB), &["gradientTransform"]);
+        bad(&g(r#"x1="5%" gradientUnits="userSpaceOnUse""#, RB), &["x1", "percentage"]);
+        bad(&g(r#"x1="1e9""#, RB), &["x1", "out of range"]);
+        bad(&g("", r#"<stop offset="x"/>"#), &["<stop>", "offset"]);
+        bad(&g("", r#"<stop stop-opacity="0.5"/>"#), &["stop-opacity", "soft mask"]);
+        bad(&g("", r#"<stop stop-color="currentColor"/>"#), &["stop-color", "currentColor"]);
+        bad(&g("", r#"<stop stop-color="none"/>"#), &["stop-color"]);
+        bad(&g("", r#"<stop id="s"/>"#), &["<stop>", "id"]);
+        bad(&g("", r#"<stop stop-color="inherit"/>"#), &["stop-color", "inherit"]);
+        bad(&g("", r#"<g/>"#), &["<g>", "<linearGradient>"]);
+        bad(&g("", "text"), &["character data"]);
+        bad(&g("", r#"<stop><stop/></stop>"#), &["<stop>"]);
+        bad(&g("", &r#"<stop/>"#.repeat(257)), &["more than 256 stops"]);
+        bad(&svg(&format!(r##"<radialGradient id="g" fr="0.1">{RB}</radialGradient><rect width="5" height="5" fill="url(#g)"/>"##)), &["fr"]);
+        bad(&svg(&format!(r##"<radialGradient id="g" r="-1">{RB}</radialGradient><rect width="5" height="5" fill="url(#g)"/>"##)), &["r", "negative"]);
+        bad(&svg(&format!(r##"<radialGradient id="g" fx="1.2">{RB}</radialGradient><rect width="5" height="5" fill="url(#g)"/>"##)), &["focal point", "inside"]);
+        bad(&svg(r#"<stop/>"#), &["<stop>", "linearGradient"]);
+        bad(&svg(r##"<rect id="g" width="1" height="1"/><rect width="5" height="5" fill="url(#g)"/>"##), &["fill", "names a <rect>", "not a gradient"]);
+        bad(&svg(&format!(r##"<linearGradient id="g">{RB}</linearGradient><text fill="url(#g)">x</text>"##)), &["fill", "text", "gradient"]);
+        bad(&svg(r#"<rect width="5" height="5" fill="red" stop-color="red"/>"#), &["stop-color", "<stop>"]);
+        bad(&svg(&format!(r##"<linearGradient id="g">{RB}</linearGradient><use href="#g"/>"##)), &["names a <linearGradient>"]);
+        bad(&svg(&format!(r##"<linearGradient id="g">{RB}</linearGradient><rect width="5" height="5" color="url(#g)"/>"##)), &["color", "paint server"]);
+        bad(&svg(&format!(r##"<linearGradient id="g">{RB}</linearGradient><rect width="5" height="5" fill="url(#g) red"/>"##)), &["fallback"]);
+        // A transform that overflows when combined with the box.
+        bad(
+            &svg(&format!(r##"<linearGradient id="g" gradientTransform="scale(1e300)">{RB}</linearGradient><rect width="5" height="5" fill="url(#g)"/>"##)),
+            &["gradient", "out of range"],
+        );
+    }
+
+    #[test]
+    fn gradient_and_opacity_rules_combine() {
+        // A gradient fill takes fill-opacity like a colour, and opacity on a gradient-filled shape that is only filled.
+        let d = ok(&svg(&format!(r##"<linearGradient id="g">{RB}</linearGradient><rect width="5" height="5" fill="url(#g)" fill-opacity="0.5" opacity="0.5"/>"##)));
+        assert_eq!((d.items[0].fill_op, d.items[0].stroke_op), (2500, OPAQUE));
+        // Filled by a gradient and stroked still needs a transparency group for `opacity`.
+        bad(
+            &svg(&format!(r##"<linearGradient id="g">{RB}</linearGradient><rect width="5" height="5" fill="url(#g)" stroke="red" opacity="0.5"/>"##)),
+            &["opacity", "transparency group"],
+        );
     }
 }

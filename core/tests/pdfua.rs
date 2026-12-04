@@ -1872,3 +1872,20 @@ fn random_documents_are_valid_tagged_files() {
     }
     assert!(failures.is_empty(), "{} of {iters} documents failed:\n{}", failures.len(), failures.join("\n"));
 }
+
+#[test]
+fn an_svg_gradient_figure_is_ua_conformant() {
+    let (mut d, f) = ua();
+    d.add_text(TEXT, f, 12.0);
+    d.add_svg(
+        Svg::parse(
+            br##"<svg viewBox="0 0 10 10"><linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <rect width="10" height="10" fill="url(#g)" stroke="url(#g)" stroke-width="1"/></svg>"##,
+        )
+        .unwrap(),
+        50.0,
+    );
+    d.alt_last("a gradient square").unwrap();
+    let pdf = validated("gradient", &d);
+    assert!(pdf.windows(13).any(|w| w == b"/PatternType "));
+}

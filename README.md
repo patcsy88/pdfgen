@@ -502,28 +502,29 @@ down to the text area when wider or taller, moved to a new page when it does not
 anchor or bookmark can point at it. A document without an SVG renders byte for byte as before.
 
 **Strict by design.** The accepted subset is below. Anything outside it is not ignored: parsing fails with
-`Error::BadSvg` and a message that names the feature and the line (`line 7: <linearGradient> unsupported element`),
+`Error::BadSvg` and a message that names the feature and the line (`line 7: <pattern> unsupported element`),
 so a picture is never silently wrong. The one feature that is dropped without an error is `font-style: italic`
 (the four built-in faces have no oblique).
 
 | Area | Accepted |
 |---|---|
-| Elements | `svg` (the root only), `g`, `defs`, `use`, `rect` (with `rx`, `ry`), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `text`, `clipPath` |
+| Elements | `svg` (the root only), `g`, `defs`, `use`, `rect` (with `rx`, `ry`), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `text`, `clipPath`, `linearGradient`, `radialGradient`, `stop` |
 | `use` | `href="#id"` (or `xlink:href`) to a `g` or a drawable element, with `x` and `y`; the target may be in `defs`. A reference to anything else, a cycle, or an expansion deeper than 32 levels is an error |
 | Lengths | A number, or a number with `px`, `pt`, `pc`, `mm`, `cm` or `in`. On the root `width` and `height` 1 px is 0.75 pt; elsewhere a length is in user units (1 px is 1 user unit). `%`, `em` and `ex` are errors |
 | Viewport | `viewBox`, `width`, `height` and `preserveAspectRatio` (`none`, or any alignment with `meet` or `slice`; the default is `xMidYMid meet`) on the root, which needs a `viewBox` or both a `width` and a `height`. The box is clipped, as SVG's root has `overflow: hidden` |
 | Presentation | `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `fill-rule`, `fill-opacity`, `stroke-opacity`, `opacity`, `color`, `display` (`none`, `inline`, `block`), `font-family`, `font-size`, `font-weight`, `text-anchor`, as attributes or in `style="a:b;c:d"`. A `style` declaration beats an attribute; all but `opacity` and `display` inherit, through `g` and `use` |
-| Colour | `#rgb`, `#rrggbb`, `rgb(r, g, b)` with integers or percentages, the 147 SVG colour keywords, `none`, `currentColor`. All colour is `DeviceRGB`. `url(...)` (a paint server) and `transparent` are errors |
+| Colour | `#rgb`, `#rrggbb`, `rgb(r, g, b)` with integers or percentages, the 147 SVG colour keywords, `none`, `currentColor`. All colour is `DeviceRGB`. `fill` and `stroke` may be `url(#id)` naming a gradient (see Gradients); any other `url(...)` and `transparent` are errors |
 | `transform` | `matrix`, `translate`, `scale`, `rotate(a [cx cy])`, `skewX`, `skewY`, in a list. An element whose transform is singular is not drawn, as in SVG |
 | Path data | Every command `M m L l H h V v C c S s Q q T t A a Z z`, implicit repeats, separators left out (`a1 1 0 00.5.5`). Arcs become Bézier curves of at most 90 degrees. An error in the data is an error, not "draw up to it" |
 | Text | One `text` element with character data (white space as in a browser, or kept with `xml:space="preserve"`), `x`, `y`, `font-size`, `font-family`, `font-weight`, `text-anchor`, `fill`. `font-family` is mapped by its first known name: `monospace`, `courier` and `courier new` to Courier, `helvetica`, `arial` and `sans-serif` to Helvetica, otherwise Helvetica; a `font-weight` of `bold` or 600 and up selects the bold face. A character outside WinAnsi is written as `?`, as in body text. A stroked text is an error (put `stroke="none"` on it) |
 | Opacity | `fill-opacity` and `stroke-opacity` on anything; `opacity` below 1 on a shape that paints only a fill or only a stroke (it multiplies the matching one) |
 | Clipping | `clipPath` (with or without `clipPathUnits="userSpaceOnUse"`) holding one `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon` or `path` (its own `transform` and `clip-rule`, `nonzero` by default, apply), and `clip-path="none"` or `clip-path="url(#id)"` on any shape, `g`, `use` or `text`. A clip is read in the user space of the clipped element, its `transform` included (and a `use`'s `x` and `y`), and clips on nested elements intersect. A `clipPath` with no area (no shape, a zero size, `display="none"`, a singular transform) hides what it clips. A `clipPath` with two shapes (a union), with `text` or `use`, with `objectBoundingBox` units, or with a `clip-path` of its own is an error; so is `clip-rule` anywhere else |
+| Gradients | `linearGradient` and `radialGradient`, with `stop` children, as `fill` or `stroke` (`url(#id)`), drawn as PDF shading patterns. Linear: `x1`, `y1`, `x2`, `y2` (default `0%`, `0%`, `100%`, `0%`); radial: `cx`, `cy`, `r` (default `50%`) and `fx`, `fy` (default the centre, and inside the circle); both: `gradientUnits` (`objectBoundingBox`, the default, where a coordinate is a fraction or a percentage of the shape's box, or `userSpaceOnUse`, where a percentage is an error), `gradientTransform`, `spreadMethod="pad"`. A `stop` has `offset` (a number or a percentage, clamped and kept in order), `stop-color` (a colour, black by default) and `stop-opacity` of 1; equal offsets make a hard edge. As SVG says: no stops paints nothing; one stop, coinciding end points or `r="0"` paint the last stop's colour; a bounding-box gradient on a shape with no width or height, or a `gradientTransform` that cannot be inverted, paints nothing. An error: `spreadMethod` other than `pad`, `href` on a gradient, `fr`, a focal point outside the circle, `stop-opacity` below 1, `currentColor` as a `stop-color`, more than 256 stops, a gradient on `text`, a fallback colour after `url(#id)` |
 | Ignored | `class`, `data-*`, `aria-*`, `role`, `focusable`, `version`, `baseProfile`, `shape-rendering`, `text-rendering`, `font-style`; the properties `mask`, `filter`, `marker*`, `vector-effect`, `visibility`, `overflow`, `paint-order`, `text-decoration`, `letter-spacing` and `word-spacing` when set to their default (`none`, `visible`, `hidden`, `normal`); comments, processing instructions, `title`, `desc`, `metadata` and any element or attribute of another namespace (`inkscape:`, `sodipodi:`) |
 
-**Rejected, by name:** `style`, `image`, `filter`, `mask`, `pattern`, `marker`, `linearGradient`, `radialGradient`,
+**Rejected, by name:** `style`, `image`, `filter`, `mask`, `pattern`, `marker`,
 `symbol`, `switch`, `foreignObject`, `script`, `a`, `tspan`, `textPath`, `animate*`, `set`, a nested `svg`, any other
-element, any other attribute (`onclick`, `pathLength`, ...), a property value outside the table (`fill="url(#g)"`,
+element, any other attribute (`onclick`, `pathLength`, ...), a property value outside the table (`fill="url(x.svg#g)"`,
 `stroke-width="2em"`, `stroke-width="-1"`, `stroke-miterlimit="0.5"`), `opacity` below 1 on a group, on a `use`, or on a
 shape that is both filled and stroked (it needs a transparency group), a `<!DOCTYPE`, an entity other than the five
 predefined ones and numeric references, UTF-16 or another `encoding`, a duplicate attribute or `id`, and every
@@ -589,10 +590,10 @@ let mut doc = Document::new();
 doc.add_svg(svg, 300.0);
 ```
 
-Not supported, on purpose: gradients, patterns, clip paths, masks, filters, markers, `image`, `symbol`, nested `svg`, `style`
+Not supported, on purpose: patterns, masks, filters, markers, `image`, `symbol`, nested `svg`, `style`
 sheets and CSS selectors, `tspan` and `textPath`, text in an added font, italic, bidirectional or shaped text, group
-opacity, CMYK or ICC colour, and an SVG with text in PDF/A or PDF/UA mode (both refuse it; in PDF/UA mode an SVG
-without text is a figure, see [PDF/UA](#pdfua)). Gradients and clip paths are the first follow-ups. The design note is `docs/design/svg.md`.
+opacity, CMYK or ICC colour, gradients that inherit from another gradient (`href`), `reflect` and `repeat` spreads, and an SVG with text in PDF/A or PDF/UA mode (both refuse it; in PDF/UA mode an SVG
+without text is a figure, see [PDF/UA](#pdfua)). The design notes are `docs/design/svg.md` and `docs/design/svg-gradients.md`.
 
 ### PDF/UA
 

@@ -476,3 +476,81 @@ fn empty_defs_are_not_walked_on_every_use() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(peak < 128 * MIB, "{} MiB", peak / MIB);
 }
+
+fn stops(n: usize) -> String {
+    (0..n).map(|i| format!(r#"<stop offset="{}" stop-color="rgb({},0,0)"/>"#, i as f64 / n as f64, i % 256)).collect()
+}
+
+#[test]
+fn a_gradient_with_too_many_stops_fails_quickly() {
+    let one = |n: usize| svg(&format!(r##"<linearGradient id="g">{}</linearGradient><rect width="5" height="5" fill="url(#g)"/>"##, stops(n)));
+    assert!(Svg::parse(one(256).as_bytes()).is_ok());
+    rejects(one(257).as_bytes(), &["more than 256 stops"], 5, 64 * MIB);
+    // Sixty thousand stops are refused at the 257th, not parsed and kept.
+    rejects(one(60_000).as_bytes(), &["more than 256 stops"], 5, 64 * MIB);
+}
+
+#[test]
+fn more_than_4096_distinct_gradient_patterns_fail_with_too_large() {
+    let _serial = serial();
+    let uses: String = (0..4200).map(|i| format!(r##"<use href="#r" x="{i}"/>"##)).collect();
+    let src = svg(&format!(
+        r##"<defs><linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><rect id="r" width="1" height="1" fill="url(#g)"/></defs>{uses}"##
+    ));
+    let parsed = Svg::parse(src.as_bytes()).unwrap();
+    let (r, took, peak) = measure(move || {
+        let mut doc = Document::new();
+        doc.add_svg(parsed, 200.0);
+        doc.render()
+    });
+    match r {
+        Err(Error::TooLarge(m)) => assert!(m.contains("gradient patterns"), "{m}"),
+        other => panic!("{:?}", other.map(|b| b.len())),
+    }
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert!(peak < 64 * MIB, "{} MiB", peak / MIB);
+    // The same uses at one place share one pattern and render.
+    let same: String = r##"<use href="#r"/>"##.repeat(4200);
+    let src = svg(&format!(
+        r##"<defs><linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><rect id="r" width="1" height="1" fill="url(#g)"/></defs>{same}"##
+    ));
+    let mut doc = Document::new();
+    doc.add_svg(Svg::parse(src.as_bytes()).unwrap(), 200.0);
+    let bytes = doc.render().unwrap();
+    assert_eq!(bytes.windows(14).filter(|w| *w == b"/PatternType 2").count(), 1);
+}
+
+#[test]
+fn large_patterns_count_against_the_content_cap() {
+    let _serial = serial();
+    // 256 stops make a pattern of about 25 KB; 300 distinct ones are 7 MB, over a cap of 1 MiB.
+    let uses: String = (0..300).map(|i| format!(r##"<use href="#r" x="{i}"/>"##)).collect();
+    let src = svg(&format!(
+        r##"<defs><linearGradient id="g">{}</linearGradient><rect id="r" width="1" height="1" fill="url(#g)"/></defs>{uses}"##,
+        stops(256)
+    ));
+    let parsed = Svg::parse(src.as_bytes()).unwrap();
+    let mut limits = Limits::default();
+    limits.max_content_bytes = MIB;
+    let (r, took, peak) = measure(move || {
+        let mut doc = Document::new();
+        doc.set_limits(limits).unwrap();
+        doc.add_svg(parsed, 200.0);
+        doc.render()
+    });
+    assert!(matches!(r, Err(Error::TooLarge(_))), "{:?}", r.map(|b| b.len()));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(peak < 16 * MIB, "{} MiB", peak / MIB);
+}
+
+#[test]
+fn a_gradient_used_by_many_shapes_is_parsed_once_and_shared() {
+    let _serial = serial();
+    let shapes: String = (0..20_000).map(|i| format!(r#"<rect x="{}" y="{}" width="3" height="3" fill="url(#g)"/>"#, i % 100, i / 100)).collect();
+    let src = svg(&format!(r##"<linearGradient id="g">{}</linearGradient>{shapes}"##, stops(256)));
+    let (r, took, peak) = measure(|| Svg::parse(src.as_bytes()));
+    assert!(r.is_ok(), "{:?}", r.err());
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // One gradient, not 20 000 copies of its 256 stops.
+    assert!(peak < 64 * MIB, "{} MiB", peak / MIB);
+}

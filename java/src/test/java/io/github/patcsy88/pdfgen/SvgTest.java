@@ -57,12 +57,12 @@ public class SvgTest {
             doc.addText("kept", Font.HELVETICA, 12);
             byte[] before = doc.render();
             PdfException gradient = expectThrows(PdfException.class,
-                    () -> doc.addSvg("<svg viewBox=\"0 0 10 10\">\n<linearGradient id=\"g\"/></svg>", 100));
+                    () -> doc.addSvg("<svg viewBox=\"0 0 10 10\">\n<pattern id=\"g\"/></svg>", 100));
             assertEquals(gradient.code(), -4);
-            assertTrue(gradient.getMessage().contains("line 2") && gradient.getMessage().contains("linearGradient"),
+            assertTrue(gradient.getMessage().contains("line 2") && gradient.getMessage().contains("pattern"),
                     gradient.getMessage());
             PdfException paint = expectThrows(PdfException.class, () -> doc
-                    .addSvg("<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\" fill=\"url(#g)\"/></svg>", 100));
+                    .addSvg("<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\" fill=\"url(x.svg#g)\"/></svg>", 100));
             assertTrue(paint.getMessage().contains("paint server"), paint.getMessage());
             PdfException doctype = expectThrows(PdfException.class,
                     () -> doc.addSvg("<!DOCTYPE svg [<!ENTITY x \"y\">]><svg viewBox=\"0 0 1 1\"/>", 100));

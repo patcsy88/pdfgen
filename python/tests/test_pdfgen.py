@@ -440,12 +440,12 @@ class SvgTests(unittest.TestCase):
             doc.add_text("kept", Font.HELVETICA, 12)
             before = doc.render()
             with self.assertRaises(PdfError) as cm:
-                doc.add_svg('<svg viewBox="0 0 10 10">\n<linearGradient id="g"/></svg>', 100)
+                doc.add_svg('<svg viewBox="0 0 10 10">\n<pattern id="g"/></svg>', 100)
             self.assertEqual(cm.exception.code, -4)
             self.assertIn("line 2", str(cm.exception))
-            self.assertIn("linearGradient", str(cm.exception))
+            self.assertIn("pattern", str(cm.exception))
             with self.assertRaisesRegex(PdfError, "paint server"):
-                doc.add_svg('<svg viewBox="0 0 10 10"><rect width="1" height="1" fill="url(#g)"/></svg>', 100)
+                doc.add_svg('<svg viewBox="0 0 10 10"><rect width="1" height="1" fill="url(x.svg#g)"/></svg>', 100)
             with self.assertRaisesRegex(PdfError, "DOCTYPE"):
                 doc.add_svg('<!DOCTYPE svg [<!ENTITY x "y">]><svg viewBox="0 0 1 1"/>', 100)
             with self.assertRaisesRegex(PdfError, "UTF-8"):

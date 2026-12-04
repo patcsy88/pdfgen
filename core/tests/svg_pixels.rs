@@ -475,3 +475,153 @@ fn clip_paths() {
     assert_px(&s, 30.0, 50.0, RED, "stroke inside the clip");
     assert_px(&s, 70.0, 50.0, WHITE, "stroke outside the clip");
 }
+
+const RB: &str = r##"<stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>"##;
+
+/// `p` is within `tol` of `want` in every channel.
+#[track_caller]
+fn assert_within(p: [u8; 3], want: [u8; 3], tol: u8, what: &str) {
+    assert!(close(p, want, tol), "{what}: {p:?}, expected about {want:?}");
+}
+
+#[test]
+fn linear_gradients_run_from_the_first_to_the_last_stop() {
+    let Some(r) = scene("grad_linear", &format!(r##"<linearGradient id="g">{RB}</linearGradient><rect x="10" y="10" width="80" height="80" fill="url(#g)"/>"##)) else {
+        return;
+    };
+    assert_within(at(&r, 11.0, 50.0), [250, 0, 5], 12, "left edge is red");
+    assert_within(at(&r, 50.0, 50.0), [127, 0, 127], 12, "the middle is half way");
+    assert_within(at(&r, 89.0, 50.0), [5, 0, 250], 12, "right edge is blue");
+    assert_within(at(&r, 50.0, 15.0), at(&r, 50.0, 85.0), 3, "a horizontal gradient is constant down a column");
+    assert_px(&r, 5.0, 50.0, WHITE, "nothing outside the shape");
+}
+
+#[test]
+fn bounding_box_and_user_space_units_differ_where_the_gradient_starts() {
+    let rect = r##"<rect x="10" y="10" width="80" height="80" fill="url(#g)"/>"##;
+    let Some(bb) = scene("grad_bbox", &format!(r##"<linearGradient id="g">{RB}</linearGradient>{rect}"##)) else { return };
+    let Some(us) = scene("grad_user", &format!(r##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="100">{RB}</linearGradient>{rect}"##)) else { return };
+    // The box starts at x = 10; the user-space gradient is already 10 % along there and 90 % at x = 90.
+    assert_within(at(&bb, 11.0, 50.0), [250, 0, 5], 12, "bounding box: pure red at the left edge");
+    assert_within(at(&us, 11.0, 50.0), [230, 0, 25], 14, "user space: 11 % along");
+    assert_within(at(&us, 89.0, 50.0), [28, 0, 227], 14, "user space: 89 % along");
+}
+
+#[test]
+fn a_gradient_transform_turns_the_gradient() {
+    let Some(r) = scene(
+        "grad_rotate",
+        &format!(r##"<linearGradient id="g" gradientTransform="rotate(90 0.5 0.5)">{RB}</linearGradient><rect x="10" y="10" width="80" height="80" fill="url(#g)"/>"##),
+    ) else {
+        return;
+    };
+    assert_within(at(&r, 50.0, 11.0), [250, 0, 5], 12, "top is red");
+    assert_within(at(&r, 50.0, 89.0), [5, 0, 250], 12, "bottom is blue");
+    assert_within(at(&r, 15.0, 50.0), at(&r, 85.0, 50.0), 3, "constant along a row");
+}
+
+#[test]
+fn radial_gradients_start_at_the_centre() {
+    let Some(r) = scene(
+        "grad_radial",
+        &format!(r##"<radialGradient id="g">{RB}</radialGradient><circle cx="50" cy="50" r="40" fill="url(#g)"/>"##),
+    ) else {
+        return;
+    };
+    assert_within(at(&r, 50.0, 50.0), [255, 0, 0], 10, "the centre is the first stop");
+    assert_within(at(&r, 70.0, 50.0), [127, 0, 127], 16, "half the radius is half way");
+    assert_within(at(&r, 50.0, 88.0), [10, 0, 245], 22, "near the edge is the last stop");
+    assert_px(&r, 5.0, 5.0, WHITE, "outside the circle");
+}
+
+#[test]
+fn a_focal_point_moves_the_start_of_a_radial_gradient() {
+    let Some(r) = scene(
+        "grad_focal",
+        &format!(r##"<radialGradient id="g" gradientUnits="userSpaceOnUse" cx="50" cy="50" r="40" fx="30" fy="50">{RB}</radialGradient><circle cx="50" cy="50" r="40" fill="url(#g)"/>"##),
+    ) else {
+        return;
+    };
+    assert_within(at(&r, 31.0, 50.0), [255, 0, 0], 20, "red at the focal point");
+    // Beyond the focal point the colours bunch up on the far side and spread out on the near side.
+    let near = at(&r, 14.0, 50.0);
+    let far = at(&r, 86.0, 50.0);
+    assert!(near[0] > far[0] && far[2] > near[2], "{near:?} {far:?}");
+}
+
+#[test]
+fn a_stroke_can_be_a_gradient() {
+    let Some(r) = scene(
+        "grad_stroke",
+        &format!(r##"<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="10" x2="90">{RB}</linearGradient><path d="M10 50 H90" stroke="url(#g)" stroke-width="10" fill="none"/>"##),
+    ) else {
+        return;
+    };
+    assert_within(at(&r, 14.0, 50.0), [242, 0, 13], 14, "stroke starts red");
+    assert_within(at(&r, 86.0, 50.0), [13, 0, 242], 14, "stroke ends blue");
+    assert_px(&r, 50.0, 60.0, WHITE, "outside the stroke");
+}
+
+#[test]
+fn equal_offsets_make_a_hard_edge() {
+    let Some(r) = scene(
+        "grad_hard",
+        r##"<linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="0.5" stop-color="red"/><stop offset="0.5" stop-color="blue"/><stop offset="1" stop-color="blue"/></linearGradient><rect x="10" y="10" width="80" height="80" fill="url(#g)"/>"##,
+    ) else {
+        return;
+    };
+    assert_within(at(&r, 49.0, 50.0), [255, 0, 0], 4, "just before the edge");
+    assert_within(at(&r, 51.0, 50.0), [0, 0, 255], 4, "just after the edge");
+    assert_within(at(&r, 12.0, 50.0), [255, 0, 0], 4, "flat red before it");
+}
+
+#[test]
+fn three_stops_pass_through_the_middle_colour() {
+    let Some(r) = scene(
+        "grad_three",
+        r##"<linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="0.5" stop-color="lime"/><stop offset="1" stop-color="blue"/></linearGradient><rect x="10" y="10" width="80" height="80" fill="url(#g)"/>"##,
+    ) else {
+        return;
+    };
+    assert_within(at(&r, 50.0, 50.0), [0, 255, 0], 12, "the middle stop");
+    assert_within(at(&r, 30.0, 50.0), [127, 127, 0], 16, "half way to it");
+}
+
+#[test]
+fn a_gradient_follows_the_transform_of_its_element() {
+    // The same gradient on a rect that a group moves and scales: the gradient moves with it.
+    let Some(r) = scene(
+        "grad_transformed",
+        &format!(r##"<linearGradient id="g">{RB}</linearGradient><g transform="translate(40 20) scale(0.5)"><rect x="0" y="0" width="100" height="100" fill="url(#g)"/></g>"##),
+    ) else {
+        return;
+    };
+    // The rect now covers x 40 to 90 and y 20 to 70.
+    assert_within(at(&r, 41.0, 40.0), [250, 0, 5], 14, "left edge of the moved rect");
+    assert_within(at(&r, 89.0, 40.0), [5, 0, 250], 14, "right edge of the moved rect");
+    assert_px(&r, 20.0, 40.0, WHITE, "nothing where the rect was");
+}
+
+#[test]
+fn a_gradient_takes_fill_opacity() {
+    let Some(r) = scene(
+        "grad_opacity",
+        &format!(r##"<linearGradient id="g">{RB}</linearGradient><rect x="10" y="10" width="80" height="80" fill="url(#g)" fill-opacity="0.5"/>"##),
+    ) else {
+        return;
+    };
+    assert_within(at(&r, 11.0, 50.0), [255, 128, 128], 14, "half red over white");
+    assert_within(at(&r, 89.0, 50.0), [128, 128, 255], 14, "half blue over white");
+}
+
+#[test]
+fn a_gradient_is_clipped_like_any_fill() {
+    let Some(r) = scene(
+        "grad_clipped",
+        &format!(r##"<linearGradient id="g">{RB}</linearGradient><clipPath id="c"><rect width="50" height="100"/></clipPath><rect x="10" y="10" width="80" height="80" fill="url(#g)" clip-path="url(#c)"/>"##),
+    ) else {
+        return;
+    };
+    assert_within(at(&r, 30.0, 50.0), [191, 0, 64], 16, "inside the clip");
+    assert_px(&r, 70.0, 50.0, WHITE, "outside the clip");
+}

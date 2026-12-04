@@ -229,11 +229,11 @@ fn svg_errors_are_codes_with_messages() {
             assert!(last_error().contains("svg width"), "{}", last_error());
         }
         // A document the core rejects: the message has the line and the feature; the document is unchanged.
-        let bad = "<svg viewBox=\"0 0 10 10\">\n<linearGradient/></svg>";
+        let bad = "<svg viewBox=\"0 0 10 10\">\n<pattern/></svg>";
         assert_eq!(pdfgen_doc_add_svg(doc, bad.as_ptr(), bad.len(), 100.0), PDFGEN_ERR_CORE);
         let m = last_error();
-        assert!(m.contains("line 2") && m.contains("linearGradient"), "{m}");
-        let bad = "<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\" fill=\"url(#g)\"/></svg>";
+        assert!(m.contains("line 2") && m.contains("pattern"), "{m}");
+        let bad = "<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\" fill=\"url(x.svg#g)\"/></svg>";
         assert_eq!(pdfgen_doc_add_svg(doc, bad.as_ptr(), bad.len(), 100.0), PDFGEN_ERR_CORE);
         assert!(last_error().contains("paint server"), "{}", last_error());
         let bad = [0xFFu8, 0xFE, b'<', 0];

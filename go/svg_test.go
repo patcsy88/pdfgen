@@ -62,10 +62,10 @@ func TestRejectedSvgCarriesTheLineAndFeatureAndChangesNothing(t *testing.T) {
 	before, err := d.Render()
 	must(t, err)
 
-	err = d.AddSvgString("<svg viewBox=\"0 0 10 10\">\n<linearGradient id=\"g\"/></svg>", 100)
+	err = d.AddSvgString("<svg viewBox=\"0 0 10 10\">\n<pattern id=\"g\"/></svg>", 100)
 	wantError(t, err, -4, "line 2")
-	wantError(t, err, -4, "linearGradient")
-	wantError(t, d.AddSvgString(`<svg viewBox="0 0 10 10"><rect width="1" height="1" fill="url(#g)"/></svg>`, 100), -4, "paint server")
+	wantError(t, err, -4, "pattern")
+	wantError(t, d.AddSvgString(`<svg viewBox="0 0 10 10"><rect width="1" height="1" fill="url(x.svg#g)"/></svg>`, 100), -4, "paint server")
 	wantError(t, d.AddSvgString(`<!DOCTYPE svg [<!ENTITY x "y">]><svg viewBox="0 0 1 1"/>`, 100), -4, "DOCTYPE")
 	wantError(t, d.AddSvg([]byte{0x3c, 0x73, 0xff}, 100), -4, "UTF-8")
 	wantError(t, d.AddSvg(nil, 100), -4, "no root")

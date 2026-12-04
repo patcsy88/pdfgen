@@ -742,11 +742,11 @@ public class PdfTests
         doc.AddText("kept", PdfFont.Helvetica, 12f);
         var before = doc.Render();
 
-        var ex = Assert.Throws<PdfException>(() => doc.AddSvg("<svg viewBox=\"0 0 10 10\">\n<linearGradient id=\"g\"/></svg>", 100f));
+        var ex = Assert.Throws<PdfException>(() => doc.AddSvg("<svg viewBox=\"0 0 10 10\">\n<pattern id=\"g\"/></svg>", 100f));
         Assert.Equal(-4, ex.Code);
         Assert.Contains("line 2", ex.Message);
-        Assert.Contains("linearGradient", ex.Message);
-        ex = Assert.Throws<PdfException>(() => doc.AddSvg("<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\" fill=\"url(#g)\"/></svg>", 100f));
+        Assert.Contains("pattern", ex.Message);
+        ex = Assert.Throws<PdfException>(() => doc.AddSvg("<svg viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\" fill=\"url(x.svg#g)\"/></svg>", 100f));
         Assert.Contains("paint server", ex.Message);
         ex = Assert.Throws<PdfException>(() => doc.AddSvg("<!DOCTYPE svg [<!ENTITY x \"y\">]><svg viewBox=\"0 0 1 1\"/>", 100f));
         Assert.Contains("DOCTYPE", ex.Message);
