@@ -5,6 +5,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository = "https://github.com/patcsy88/pdfgen"
+readme = "../README.md"
+keywords = ["pdf", "report", "pdf-generation", "tables", "fonts"]
+categories = ["graphics", "text-processing"]
+# The tests are large (vendored Arlington models, fuzz and conformance suites) and need files outside this
+# crate (`ffi/tests/fixtures`, the wrappers), so they are not part of the published source.
+exclude = ["tests/"]
 
 [lib]
 name = "pdfgen_core"
