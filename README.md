@@ -49,7 +49,8 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 
 ### Release history
 
-The latest release is [v0.7.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.1) (2026-12-04). Earlier ones are
+The latest release is [v0.7.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.2) (2026-12-05). Earlier ones are
+[v0.7.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.1) (2026-12-04),
 [v0.7.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.0) (2026-12-01),
 [v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) (2026-11-29),
 [v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) (2026-11-29),
@@ -84,7 +85,8 @@ add `AnnotKind`, `Field`, `FieldKind`, `Block::Field`, `Document::annotate_last`
 `Document::add_html`, `Document::name_font`, `Error::BadAnnotation`, `Error::BadField` and `Error::BadHtml` (a `match`
 on `Error` or `Block` that lists every variant must add an arm). A document that uses none of them renders byte for
 byte as before.
-`git log v0.7.1..HEAD` lists anything pushed to `main` since.
+v0.7.2 changes no public API and no output: it adds a concurrent stress test to the Rust core and refreshes the
+roadmap. `git log v0.7.2..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
 |---|---|---|---|---|

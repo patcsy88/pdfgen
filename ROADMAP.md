@@ -1,6 +1,6 @@
 # Roadmap
 
-Status is as of v0.7.1 (hyperlinks and bookmarks, SVG, PDF/A, PDF/UA, annotations and interactive forms, and the HTML/CSS adapter). It comes from the README and the public API in `core/src/lib.rs`. Order is by priority and dependency, not by date.
+Status is as of v0.7.2 (hyperlinks and bookmarks, SVG, PDF/A, PDF/UA, annotations and interactive forms, and the HTML/CSS adapter). It comes from the README and the public API in `core/src/lib.rs`. Order is by priority and dependency, not by date.
 
 | Priority | Capability | Strategic value | Status | Main gap |
 |---|---|---|---|---|
