@@ -731,6 +731,66 @@ fn headers_and_footers_through_the_c_abi() {
 }
 
 #[test]
+fn page_size_and_margins_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_text(doc, cs("body").as_ptr(), 0, 12.0), PDFGEN_OK);
+        let plain = render(doc);
+        assert!(contains(&plain, "/MediaBox [0 0 595 842]"));
+
+        // The default, set explicitly, changes nothing.
+        assert_eq!(pdfgen_doc_set_page(doc, 595.0, 842.0, 50.0, 50.0, 50.0, 50.0), PDFGEN_OK, "{}", last_error());
+        assert_eq!(render(doc), plain);
+
+        // US Letter with a 72 pt left margin: the media box and the first line follow.
+        assert_eq!(pdfgen_doc_set_page(doc, 612.0, 792.0, 36.0, 50.0, 50.0, 72.0), PDFGEN_OK);
+        let bytes = render(doc);
+        qpdf_check("ffi_page_letter.pdf", &bytes);
+        assert!(contains(&bytes, "/MediaBox [0 0 612 792]"));
+        let text = qdf_text("ffi_page_letter", &bytes);
+        // Top of the line at 792 - 36; the line box is 14.4 tall and the baseline 2.4 above its bottom.
+        assert!(text.contains("72.00 744.00 Td"), "{text}");
+
+        // Four different margins: an image is as wide as the text area (612 - 40 - 72 = 500) and its top is at
+        // the top margin, so a swapped right/bottom or top/bottom argument changes the matrix.
+        let img = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_page(img, 612.0, 792.0, 36.0, 40.0, 60.0, 72.0), PDFGEN_OK);
+        let px = [0u8];
+        assert_eq!(pdfgen_doc_add_image_raw(img, 1, 1, 1, px.as_ptr(), px.len(), 10000.0), PDFGEN_OK, "{}", last_error());
+        let text = qdf_text("ffi_page_margins", &render(img));
+        assert!(text.contains("500.00 0 0 500.00 72.00 256.00 cm"), "{text}");
+        pdfgen_doc_free(img);
+
+        // A rejected value leaves the old page: out of range sides, margins and a text area that is too small.
+        let cases: [[f32; 6]; 8] = [
+            [71.0, 842.0, 50.0, 50.0, 50.0, 50.0],
+            [595.0, 14401.0, 50.0, 50.0, 50.0, 50.0],
+            [f32::NAN, 842.0, 50.0, 50.0, 50.0, 50.0],
+            [595.0, 842.0, -1.0, 50.0, 50.0, 50.0],
+            [595.0, 842.0, 50.0, f32::NAN, 50.0, 50.0],
+            [595.0, 842.0, 50.0, 50.0, f32::INFINITY, 50.0],
+            [595.0, 842.0, 50.0, 300.0, 50.0, 300.0],
+            [595.0, 100.0, 40.0, 50.0, 40.0, 50.0],
+        ];
+        for c in cases {
+            assert_eq!(pdfgen_doc_set_page(doc, c[0], c[1], c[2], c[3], c[4], c[5]), PDFGEN_ERR_ARG, "{c:?}");
+            assert!(last_error().contains("bad dimension"), "{}", last_error());
+        }
+        assert_eq!(render(doc), bytes);
+        assert_eq!(pdfgen_doc_set_page(ptr::null_mut(), 595.0, 842.0, 50.0, 50.0, 50.0, 50.0), PDFGEN_ERR_NULL);
+
+        // HTML added after the page is sized to its text width: a one-column table is as wide as the text area.
+        let page = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_page(page, 400.0, 600.0, 20.0, 20.0, 20.0, 20.0), PDFGEN_OK);
+        assert_eq!(add_html(page, "<table><tr><td>x</td></tr></table>", 0), PDFGEN_OK, "{}", last_error());
+        let text = qdf_text("ffi_page_html", &render(page));
+        assert!(text.contains("20.00 ") && text.contains("360.00 "), "{text}");
+        pdfgen_doc_free(page);
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
 fn links_and_bookmarks_through_the_c_abi() {
     unsafe {
         let doc = pdfgen_doc_new();

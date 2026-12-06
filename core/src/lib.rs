@@ -39,9 +39,6 @@ const LEADING: f32 = 1.2;
 /// Largest font size `render` accepts. A line is `size * LEADING` tall, so this keeps every coordinate
 /// written to a content stream well inside the +-32767 limit that PDF consumers implement (ISO 32000-2 Annex C).
 const MAX_FONT_SIZE: f32 = 1000.0;
-/// Largest text size `render` accepts: one line (`size * LEADING`) exactly fills the text area of a page.
-/// Table font sizes keep [`MAX_FONT_SIZE`]; a row too tall for a page fails with [`Error::RowTooTall`].
-const MAX_TEXT_SIZE: f32 = (PAGE_H - 2.0 * MARGIN) / LEADING;
 /// Largest x coordinate `render` lets a table reach.
 const MAX_COORD: f32 = 32767.0;
 /// Most columns a table may have. Every row draws a rectangle per column, empty cells included, so without a
@@ -133,6 +130,102 @@ impl Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits::CEILING
+    }
+}
+
+/// Page size and margins of a [`Document`], set with [`Document::set_page`]. The default is A4 (595 x 842 pt)
+/// with 50 pt margins on every side, which is what every document used before the page could be set.
+///
+/// All values are in points (1/72 inch). The page is `width` by `height`; text, tables, images, SVGs and form
+/// fields are laid out inside the text area, the page less the four margins. A page is
+/// [`PageSetup::MIN_SIDE`] to [`PageSetup::MAX_SIDE`] points on each side, a margin is 0 or more, and the text
+/// area is at least [`PageSetup::MIN_TEXT_AREA`] points wide and tall.
+///
+/// `PageSetup` is `non_exhaustive`: build one from `PageSetup::default()` and assign the fields to change.
+///
+/// ```
+/// # use pdfgen_core::{Document, PageSetup};
+/// let mut page = PageSetup::default();
+/// page.width = 612.0; // US Letter
+/// page.height = 792.0;
+/// page.margin_left = 72.0;
+/// let mut doc = Document::new();
+/// doc.set_page(page).unwrap();
+/// assert_eq!(doc.page().width, 612.0);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct PageSetup {
+    /// Page width in points.
+    pub width: f32,
+    /// Page height in points.
+    pub height: f32,
+    /// Distance from the top edge to the first line of a page.
+    pub margin_top: f32,
+    /// Distance from the right edge to the right edge of the text area.
+    pub margin_right: f32,
+    /// Distance from the bottom edge to the lowest point a block may reach.
+    pub margin_bottom: f32,
+    /// Distance from the left edge to the left edge of every block.
+    pub margin_left: f32,
+}
+
+impl PageSetup {
+    /// Smallest page side, in points (1 inch).
+    pub const MIN_SIDE: f32 = 72.0;
+    /// Largest page side, in points (200 inches, the largest page ISO 32000-2 Annex C asks every consumer to handle).
+    pub const MAX_SIDE: f32 = 14_400.0;
+    /// Smallest width and height of the text area, in points.
+    pub const MIN_TEXT_AREA: f32 = 36.0;
+
+    /// Width of the text area.
+    pub(crate) fn text_w(&self) -> f32 {
+        self.width - self.margin_left - self.margin_right
+    }
+
+    /// Height of the text area.
+    pub(crate) fn text_h(&self) -> f32 {
+        self.height - self.margin_top - self.margin_bottom
+    }
+
+    /// Largest text size `render` accepts: one line (`size * LEADING`) exactly fills the text area of a page, and
+    /// never more than [`MAX_FONT_SIZE`], which keeps every coordinate well inside the +-32767 limit on a large page.
+    /// Table font sizes keep [`MAX_FONT_SIZE`]; a row too tall for a page fails with [`Error::RowTooTall`].
+    pub(crate) fn max_text_size(&self) -> f32 {
+        (self.text_h() / LEADING).min(MAX_FONT_SIZE)
+    }
+
+    /// Fails with [`Error::BadDimension`] unless the page and margins are in range.
+    fn check(&self) -> Result<(), Error> {
+        for (name, v) in [("width", self.width), ("height", self.height)] {
+            if !(v.is_finite() && (Self::MIN_SIDE..=Self::MAX_SIDE).contains(&v)) {
+                return Err(Error::BadDimension(format!(
+                    "page {name} must be between {} and {} pt, got {v}",
+                    Self::MIN_SIDE,
+                    Self::MAX_SIDE
+                )));
+            }
+        }
+        for (name, v) in [("top", self.margin_top), ("right", self.margin_right), ("bottom", self.margin_bottom), ("left", self.margin_left)] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(Error::BadDimension(format!("{name} margin must be 0 or more, got {v}")));
+            }
+        }
+        for (name, v) in [("width", self.text_w()), ("height", self.text_h())] {
+            if !(v >= Self::MIN_TEXT_AREA) {
+                return Err(Error::BadDimension(format!(
+                    "the text area is {v} pt {name} after the margins, less than {} pt",
+                    Self::MIN_TEXT_AREA
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for PageSetup {
+    fn default() -> PageSetup {
+        PageSetup { width: PAGE_W, height: PAGE_H, margin_top: MARGIN, margin_right: MARGIN, margin_bottom: MARGIN, margin_left: MARGIN }
     }
 }
 
@@ -924,11 +1017,11 @@ const BAND_OFFSET: f32 = 30.0;
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Band {
-    /// Text at the left margin (x = 50).
+    /// Text at the left margin (x = `margin_left`).
     pub left: Option<String>,
-    /// Text centred on the page (x = 297.5).
+    /// Text centred in the text area (the page between the left and right margins).
     pub center: Option<String>,
-    /// Text ending at the right margin (x = 545).
+    /// Text ending at the right margin (x = `width - margin_right`).
     pub right: Option<String>,
     /// The font of all three slots: a built-in face or a font added to the same document.
     pub font: FontRef,
@@ -957,7 +1050,7 @@ impl Band {
 /// The header baseline is 30 pt below the top edge and the footer baseline 30 pt above the bottom edge, inside
 /// the margin, so the body never moves. A document whose bands have no text renders exactly as without this
 /// feature. `render` fails with [`Error::BadDimension`] if the slots of a band overlap on any page or one slot
-/// is wider than the text width (495 pt).
+/// is wider than the text width (495 pt on the default page).
 ///
 /// `HeaderFooter` is `non_exhaustive`: build one from `HeaderFooter::default()` and assign the fields.
 ///
@@ -1209,6 +1302,7 @@ pub struct Document {
     blocks: Vec<Block>,
     fonts: Vec<CustomFont>,
     limits: Limits,
+    page: PageSetup,
     metadata: Metadata,
     header_footer: HeaderFooter,
     /// `(block index, link)`, ascending by index.
@@ -1316,6 +1410,26 @@ impl Document {
             )));
         }
         self.limits = limits;
+        Ok(())
+    }
+
+    /// The page size and margins `render` uses; A4 with 50 pt margins unless changed with [`Document::set_page`].
+    pub fn page(&self) -> PageSetup {
+        self.page
+    }
+
+    /// Sets the page size and margins of the whole document (see [`PageSetup`]); every page has them. Call it
+    /// before [`Document::add_html`]: the HTML adapter sizes tables, rules and pictures to the text width of the
+    /// page when the HTML is added. Blocks added earlier by hand are laid out inside the new text area at `render`.
+    /// A note icon (see [`Document::annotate_last`]) is drawn in the left margin; a margin under 25 pt puts it
+    /// over the start of the text. A header or footer baseline is 30 pt from the page edge whatever the margin.
+    ///
+    /// Fails with [`Error::BadDimension`], leaving the old page, if a side is outside
+    /// [`PageSetup::MIN_SIDE`] to [`PageSetup::MAX_SIDE`], a margin is negative or not finite, or the text area is
+    /// under [`PageSetup::MIN_TEXT_AREA`] points wide or tall.
+    pub fn set_page(&mut self, page: PageSetup) -> Result<(), Error> {
+        page.check()?;
+        self.page = page;
         Ok(())
     }
 
@@ -1744,7 +1858,7 @@ impl Document {
 
     /// Lay out all blocks and serialise a PDF 2.0 file.
     ///
-    /// Fails with [`Error::BadDimension`] before any layout if a text size is not in `[1, 618.33]` (one line
+    /// Fails with [`Error::BadDimension`] before any layout if a text size is not in `[1, 618.33]` on the default page (the text height / 1.2, at most 1000; one line
     /// as tall as the page's text area), a table font size is not in `[1, 1000]`, a column width is not
     /// finite and above 8 (twice the cell padding), the columns together reach beyond x = 32767, a table
     /// has more than `max_columns` columns (default 256), or an image or svg width is not positive and finite. An image or svg wider than the text
@@ -1779,7 +1893,7 @@ impl Document {
     /// [`Document::add_field`]); in PDF/A mode with [`Error::BadPdfa`] for any field.
     pub fn render(&self) -> Result<Vec<u8>, Error> {
         self.check_nav()?;
-        forms::check_fields(&self.blocks)?;
+        forms::check_fields(&self.blocks, self.page.text_w(), self.page.text_h())?;
         if self.pdfa.is_some() {
             self.check_pdfa()?;
         }
@@ -1788,15 +1902,15 @@ impl Document {
         }
         for b in &self.blocks {
             match b {
-                Block::Text { size, .. } => check_dim("text size", *size, MIN_FONT_SIZE, MAX_TEXT_SIZE)?,
+                Block::Text { size, .. } => check_dim("text size", *size, MIN_FONT_SIZE, self.page.max_text_size())?,
                 Block::FontText { font, size, .. } => {
                     self.font_index(*font)?;
-                    check_dim("text size", *size, MIN_FONT_SIZE, MAX_TEXT_SIZE)?
+                    check_dim("text size", *size, MIN_FONT_SIZE, self.page.max_text_size())?
                 }
-                Block::Table(t) => check_table_dims(t, self.limits.max_columns)?,
+                Block::Table(t) => check_table_dims(t, self.limits.max_columns, self.page.margin_left)?,
                 Block::FontTable { table, font } => {
                     self.font_index(*font)?;
-                    check_table_dims(table, self.limits.max_columns)?
+                    check_table_dims(table, self.limits.max_columns, self.page.margin_left)?
                 }
                 Block::Image { width, .. } => check_dim("image width", *width, 0.0, f32::MAX)?,
                 Block::Svg { width, .. } => check_dim("svg width", *width, 0.0, f32::MAX)?,
@@ -1810,7 +1924,7 @@ impl Document {
             .iter()
             .map(|f| Ok(FontRt { data: &f.data, info: &f.info, glyphs: truetype::Glyphs::new(&f.data)?, referenced: false, gids: BTreeSet::new(), unicode: BTreeMap::new() }))
             .collect::<Result<Vec<_>, Error>>()?;
-        let mut lay = Layout::new(fonts, self.limits);
+        let mut lay = Layout::new(fonts, self.limits, self.page);
         // PDF/A and PDF/UA always have an XMP stream, even with no metadata.
         lay.metadata = if self.metadata.is_empty() && self.pdfa.is_none() && self.pdfua.is_none() { None } else { Some(&self.metadata) };
         lay.pdfa = self.pdfa.is_some();
@@ -1905,7 +2019,7 @@ fn check_dim(what: &str, v: f32, min: f32, max: f32) -> Result<(), Error> {
     }
 }
 
-fn check_table_dims(t: &Table, max_columns: usize) -> Result<(), Error> {
+fn check_table_dims(t: &Table, max_columns: usize, margin_left: f32) -> Result<(), Error> {
     if t.column_widths.len() > max_columns {
         return Err(Error::BadDimension(format!(
             "table has {} columns, more than {max_columns}",
@@ -1920,8 +2034,9 @@ fn check_table_dims(t: &Table, max_columns: usize) -> Result<(), Error> {
         }
     }
     let total: f32 = t.column_widths.iter().sum();
-    if !(total <= MAX_COORD - MARGIN) {
-        return Err(Error::BadDimension(format!("column widths add up to {total}, more than {}", MAX_COORD - MARGIN)));
+    let limit = MAX_COORD - margin_left;
+    if !(total <= limit) {
+        return Err(Error::BadDimension(format!("column widths add up to {total}, more than {limit}")));
     }
     Ok(())
 }
@@ -1930,10 +2045,10 @@ fn check_table_dims(t: &Table, max_columns: usize) -> Result<(), Error> {
 ///
 /// Wrapping stops at the first cell that already needs more than a page: the row is rejected as
 /// [`Error::RowTooTall`] whatever its other cells hold, so they are neither wrapped nor allocated.
-fn layout_cells(row: &[String], t: &Table, mut width_of: impl FnMut(char) -> u32) -> (Vec<Vec<String>>, f32) {
+fn layout_cells(row: &[String], t: &Table, max_h: f32, mut width_of: impl FnMut(char) -> u32) -> (Vec<Vec<String>>, f32) {
     let size = t.font_size;
     // One line more than fits a page: enough lines to be certain the row is too tall.
-    let max_lines = ((PAGE_H - 2.0 * MARGIN) / (size * LEADING)) as usize + 2;
+    let max_lines = (max_h / (size * LEADING)) as usize + 2;
     let mut cells = Vec::with_capacity(t.column_widths.len());
     let mut lines = 1;
     for (i, w) in t.column_widths.iter().enumerate() {
@@ -2030,6 +2145,7 @@ struct Layout<'a> {
     /// Bytes of the font files text has used; counted against `limits.max_content_bytes` with the page content.
     font_bytes: usize,
     limits: Limits,
+    page: PageSetup,
     /// Set by `render` when the document has any metadata.
     metadata: Option<&'a Metadata>,
     /// PDF/A mode: written by `finish` with an output intent and without the built-in fonts or `/Info`.
@@ -2082,16 +2198,17 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
-    fn new(fonts: Vec<FontRt<'a>>, limits: Limits) -> Self {
+    fn new(fonts: Vec<FontRt<'a>>, limits: Limits, page: PageSetup) -> Self {
         Layout {
             pages: vec![PageBuf { content: Vec::new(), images: Vec::new(), gs: Vec::new(), pats: Vec::new(), mcid: 0 }],
             done_bytes: 0,
-            y: PAGE_H - MARGIN,
+            y: page.height - page.margin_top,
             images: Vec::new(),
             image_bytes: 0,
             fonts,
             font_bytes: 0,
             limits,
+            page,
             metadata: None,
             pdfa: false,
             at: String::new(),
@@ -2123,7 +2240,7 @@ impl<'a> Layout<'a> {
     }
 
     fn at_top(&self) -> bool {
-        self.y >= PAGE_H - MARGIN - 0.01
+        self.y >= self.page.height - self.page.margin_top - 0.01
     }
 
     fn new_page(&mut self) -> Result<(), Error> {
@@ -2132,7 +2249,7 @@ impl<'a> Layout<'a> {
         }
         self.done_bytes += self.cur().content.len();
         self.pages.push(PageBuf { content: Vec::new(), images: Vec::new(), gs: Vec::new(), pats: Vec::new(), mcid: 0 });
-        self.y = PAGE_H - MARGIN;
+        self.y = self.page.height - self.page.margin_top;
         Ok(())
     }
 
@@ -2387,9 +2504,9 @@ impl<'a> Layout<'a> {
         let lh = size * LEADING;
         // More lines than the remaining pages can hold make `new_page` fail with `TooLarge`, so wrapping
         // further would only allocate lines that are never placed.
-        let per_page = ((PAGE_H - 2.0 * MARGIN) / lh) as usize + 1;
+        let per_page = (self.page.text_h() / lh) as usize + 1;
         let max_lines = (self.limits.max_pages - self.pages.len() + 1) * per_page + 1;
-        let max_w = PAGE_W - 2.0 * MARGIN;
+        let max_w = self.page.text_w();
         let lines = match face {
             Face::Std(font) => wrap(text, size, max_w, max_lines, |c| font.char_width(c)),
             Face::Custom(i) => {
@@ -2402,7 +2519,7 @@ impl<'a> Layout<'a> {
             }
         };
         for line in lines {
-            if self.y - lh < MARGIN && !self.at_top() {
+            if self.y - lh < self.page.margin_bottom && !self.at_top() {
                 self.new_page()?;
             }
             let top = self.y;
@@ -2414,8 +2531,8 @@ impl<'a> Layout<'a> {
             let y = self.y + size * 0.2;
             if !(self.ua && line.is_empty()) {
                 match face {
-                    Face::Std(font) => self.put_text(self.last(), MARGIN, y, font, size, &line)?,
-                    Face::Custom(i) => self.put_custom(self.last(), MARGIN, y, i, size, &line)?,
+                    Face::Std(font) => self.put_text(self.last(), self.page.margin_left, y, font, size, &line)?,
+                    Face::Custom(i) => self.put_custom(self.last(), self.page.margin_left, y, i, size, &line)?,
                 }
             }
             if self.active.is_some() || !self.active_annots.is_empty() {
@@ -2427,7 +2544,7 @@ impl<'a> Layout<'a> {
                     }
                 };
                 if w > 0.0 {
-                    self.quad(self.last(), MARGIN, self.y, MARGIN + w, top);
+                    self.quad(self.last(), self.page.margin_left, self.y, self.page.margin_left + w, top);
                 }
             }
             self.check_size()?;
@@ -2438,12 +2555,13 @@ impl<'a> Layout<'a> {
 
     /// Wraps the cells of `row` in `face` (a table cell is wrapped as text is) and returns the lines and height.
     fn layout_row(&mut self, row: &[String], t: &Table, face: Face) -> (Vec<Vec<String>>, f32) {
+        let max_h = self.page.text_h();
         match face {
-            Face::Std(font) => layout_cells(row, t, |c| font.char_width(c)),
+            Face::Std(font) => layout_cells(row, t, max_h, |c| font.char_width(c)),
             // A zero advance still counts as 1/1000 em, as in `text`.
             Face::Custom(i) => {
                 let g = &mut self.fonts[i].glyphs;
-                layout_cells(row, t, |c| g.glyph(c).1.max(1))
+                layout_cells(row, t, max_h, |c| g.glyph(c).1.max(1))
             }
         }
     }
@@ -2468,7 +2586,7 @@ impl<'a> Layout<'a> {
             None => (Face::Std(Font::HelveticaBold), Face::Std(Font::Helvetica)),
         };
         let size = t.font_size;
-        let max_row_h = PAGE_H - 2.0 * MARGIN;
+        let max_row_h = self.page.text_h();
 
         let header = t.header.as_ref().map(|h| self.layout_row(h, t, head_face));
         let header_h = header.as_ref().map_or(0.0, |(_, h)| *h);
@@ -2486,7 +2604,7 @@ impl<'a> Layout<'a> {
             let first_h = first.as_ref().map_or(0.0, |(_, rh)| *rh);
             // Subtract in the order the row loop below does, `(y - header) - row`: float32 rounds `y - (header +
             // row)` differently when the pair fills the space exactly, and the header would be drawn anyway.
-            if self.y - h - first_h < MARGIN && !self.at_top() && h + first_h <= max_row_h {
+            if self.y - h - first_h < self.page.margin_bottom && !self.at_top() && h + first_h <= max_row_h {
                 self.new_page()?;
             }
             self.draw_row(cells, head_face, size, *h, &t.column_widths, true, false)?;
@@ -2496,7 +2614,7 @@ impl<'a> Layout<'a> {
             if header_h + h > max_row_h {
                 return Err(Error::RowTooTall);
             }
-            if self.y - h < MARGIN && !self.at_top() {
+            if self.y - h < self.page.margin_bottom && !self.at_top() {
                 self.new_page()?;
                 if let Some((hc, hh)) = &header {
                     self.draw_row(hc, head_face, size, *hh, &t.column_widths, true, true)?;
@@ -2521,7 +2639,7 @@ impl<'a> Layout<'a> {
         let lh = size * LEADING;
         let table = self.parent;
         let row = (self.ua && !repeat).then(|| self.push_rec(Sk::Tr, table, NONE, 0));
-        let mut x = MARGIN;
+        let mut x = self.page.margin_left;
         for (i, lines) in cells.iter().enumerate() {
             let w = widths[i];
             if let Some(tr) = row {
@@ -2568,8 +2686,8 @@ impl<'a> Layout<'a> {
     }
 
     fn image(&mut self, img: &'a Image, width: f32) -> Result<(), Error> {
-        let max_h = PAGE_H - 2.0 * MARGIN;
-        let max_w = PAGE_W - 2.0 * MARGIN;
+        let max_h = self.page.text_h();
+        let max_w = self.page.text_w();
         let mut w = width.min(max_w);
         let mut h = w * img.height as f32 / img.width as f32;
         if h > max_h {
@@ -2579,7 +2697,7 @@ impl<'a> Layout<'a> {
         if !(w > 0.0 && h > 0.0) {
             return Err(Error::BadDimension(format!("image renders with a zero-sized side ({w} x {h})")));
         }
-        if self.y - h < MARGIN && !self.at_top() {
+        if self.y - h < self.page.margin_bottom && !self.at_top() {
             self.new_page()?;
         }
         if self.marks_placed < self.marks.len() {
@@ -2598,9 +2716,9 @@ impl<'a> Layout<'a> {
         // Two decimals, except for a side under 0.01 pt: `{:.2}` would print 0.00, a singular matrix.
         let side = |v: f32| if v >= 0.01 { format!("{v:.2}") } else { format!("{v}") };
         let (pre, post) = self.mc_wrap(self.last());
-        let op = format!("{pre}q {} 0 0 {} {:.2} {:.2} cm /Im{} Do Q\n{post}", side(w), side(h), MARGIN, y, idx + 1);
+        let op = format!("{pre}q {} 0 0 {} {:.2} {:.2} cm /Im{} Do Q\n{post}", side(w), side(h), self.page.margin_left, y, idx + 1);
         self.append(op.as_bytes())?;
-        self.quad(self.last(), MARGIN, y, MARGIN + w, y + h);
+        self.quad(self.last(), self.page.margin_left, y, self.page.margin_left + w, y + h);
         self.y = y - 8.0;
         self.check_size()
     }
@@ -2609,8 +2727,8 @@ impl<'a> Layout<'a> {
     /// does not fit, with 8 pt below it. The box, then each element, is appended through `append`, so the content
     /// cap holds and is checked per element.
     fn svg(&mut self, svg: &Svg, width: f32) -> Result<(), Error> {
-        let max_h = f64::from(PAGE_H - 2.0 * MARGIN);
-        let max_w = f64::from(PAGE_W - 2.0 * MARGIN);
+        let max_h = f64::from(self.page.text_h());
+        let max_w = f64::from(self.page.text_w());
         let (sw, sh) = svg.size();
         let mut w = f64::from(width).min(max_w);
         let mut h = w * sh / sw;
@@ -2622,7 +2740,7 @@ impl<'a> Layout<'a> {
         if !(w > 0.0 && h > 0.0) {
             return Err(Error::BadDimension(format!("svg renders with a zero-sized side ({w} x {h})")));
         }
-        if self.y - h < MARGIN && !self.at_top() {
+        if self.y - h < self.page.margin_bottom && !self.at_top() {
             self.new_page()?;
         }
         if self.marks_placed < self.marks.len() {
@@ -2630,7 +2748,7 @@ impl<'a> Layout<'a> {
         }
         self.note_here(self.last(), self.y);
         let y = self.y - h;
-        let (open, boxm) = svg.open(f64::from(MARGIN), f64::from(y), f64::from(w), f64::from(h)).map_err(Error::BadSvg)?;
+        let (open, boxm) = svg.open(f64::from(self.page.margin_left), f64::from(y), f64::from(w), f64::from(h)).map_err(Error::BadSvg)?;
         let (pre, post) = self.mc_wrap(self.last());
         if !pre.is_empty() {
             self.append(pre.as_bytes())?;
@@ -2650,7 +2768,7 @@ impl<'a> Layout<'a> {
         if !post.is_empty() {
             self.append(post.as_bytes())?;
         }
-        self.quad(self.last(), MARGIN, y, MARGIN + w, y + h);
+        self.quad(self.last(), self.page.margin_left, y, self.page.margin_left + w, y + h);
         self.y = y - 8.0;
         self.check_size()
     }
@@ -2712,8 +2830,8 @@ impl<'a> Layout<'a> {
     fn decorate(&mut self, hf: &HeaderFooter, faces: [Face; 2]) -> Result<(), Error> {
         let pages = self.pages.len();
         let last_no = u64::from(hf.first_page_number) + pages as u64 - 1;
-        let text_w = PAGE_W - 2.0 * MARGIN;
-        let bands = [("header", &hf.header, faces[0], PAGE_H - BAND_OFFSET), ("footer", &hf.footer, faces[1], BAND_OFFSET)];
+        let text_w = self.page.text_w();
+        let bands = [("header", &hf.header, faces[0], self.page.height - BAND_OFFSET), ("footer", &hf.footer, faces[1], BAND_OFFSET)];
         let parsed = bands.map(|(_, b, _, _)| {
             b.slots().map(|s| s.as_deref().map(|t| parse_template(t).expect("slot text is checked by set_header_footer")))
         });
@@ -2751,9 +2869,9 @@ impl<'a> Layout<'a> {
                         )));
                     }
                     let x = match k {
-                        0 => MARGIN,
-                        1 => PAGE_W / 2.0 - w / 2.0,
-                        _ => PAGE_W - MARGIN - w,
+                        0 => self.page.margin_left,
+                        1 => self.page.margin_left + text_w / 2.0 - w / 2.0,
+                        _ => self.page.width - self.page.margin_right - w,
                     };
                     placed.push((x, w, s));
                 }
@@ -2964,7 +3082,7 @@ impl<'a> Layout<'a> {
                 cid + 1,
                 format!(
                     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << /Font << {}>> /XObject << {}>>{}{} >>{}{} >>",
-                    PAGE_W, PAGE_H, cid, fonts, xo, gsres, patres, annots, ua_page
+                    self.page.width, self.page.height, cid, fonts, xo, gsres, patres, annots, ua_page
                 )
                 .into_bytes(),
             );
@@ -3287,7 +3405,7 @@ mod tests {
     fn capped(cap: usize) -> Layout<'static> {
         let mut limits = Limits::default();
         limits.max_content_bytes = cap;
-        Layout::new(Vec::new(), limits)
+        Layout::new(Vec::new(), limits, PageSetup::default())
     }
 
     /// An SVG is appended element by element through `append`, so the page buffer never passes the cap: the
@@ -3360,7 +3478,7 @@ mod tests {
                 .collect();
             let mut limits = Limits::default();
             limits.max_content_bytes = cap;
-            Layout::new(fonts, limits)
+            Layout::new(fonts, limits, PageSetup::default())
         };
         let prefix = format!("BT /F{} 10 Tf {:.2} 100.00 Td <", CUSTOM_FONT_FIRST, MARGIN);
         let chars = TEXT.chars().count();

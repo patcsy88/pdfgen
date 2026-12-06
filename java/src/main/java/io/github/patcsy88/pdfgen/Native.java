@@ -59,6 +59,7 @@ final class Native {
     private final MethodHandle docSetPageText;
     private final MethodHandle docSetPageBandStyle;
     private final MethodHandle docSetPageNumbering;
+    private final MethodHandle docSetPage;
     private final MethodHandle docAddAnchor;
     private final MethodHandle docAddBookmark;
     private final MethodHandle docLinkLast;
@@ -118,6 +119,8 @@ final class Native {
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_FLOAT));
         docSetPageNumbering = handle("pdfgen_doc_set_page_numbering",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT));
+        docSetPage = handle("pdfgen_doc_set_page", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
         docAddAnchor = handle("pdfgen_doc_add_anchor", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         docAddBookmark = handle("pdfgen_doc_add_bookmark",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
@@ -226,6 +229,15 @@ final class Native {
     int docSetPageNumbering(MemorySegment doc, int firstPageNumber, int skipFirstPage) {
         try {
             return (int) docSetPageNumbering.invokeExact(doc, firstPageNumber, skipFirstPage);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docSetPage(MemorySegment doc, float width, float height, float marginTop, float marginRight,
+            float marginBottom, float marginLeft) {
+        try {
+            return (int) docSetPage.invokeExact(doc, width, height, marginTop, marginRight, marginBottom, marginLeft);
         } catch (Throwable t) {
             throw rethrow(t);
         }

@@ -24,7 +24,7 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 ## Key features
 
 - **Layout:** wrapped text, tables whose header row repeats across pages, RGB, gray and JPEG images, SVG vector
-  graphics, and explicit page breaks, on A4 pages with 50 pt margins. The output is PDF 2.0 and byte-identical for
+  graphics, and explicit page breaks, on A4 pages with 50 pt margins unless the page is set. The output is PDF 2.0 and byte-identical for
   identical input.
 - **Fonts:** Helvetica, Helvetica-Bold, Courier and Courier-Bold in WinAnsi (ASCII and Latin-1; any other
   character is written as `?`; nothing is embedded; widths come from Adobe's AFM files), or a TrueType font
@@ -238,7 +238,7 @@ fn main() -> Result<(), pdfgen_core::Error> {
 }
 ```
 
-Page size is A4 (595 x 842 pt) with 50 pt margins. `Image::rgb` and `Image::gray`
+The default page is A4 (595 x 842 pt) with 50 pt margins; see Page size and margins below. `Image::rgb` and `Image::gray`
 take 8-bit pixels; `Image::jpeg` embeds a baseline or progressive gray/RGB JPEG
 unchanged (CMYK is rejected).
 
@@ -412,16 +412,52 @@ meta.created = Some(Timestamp::parse("2026-11-29T14:45:26+08:00")?);
 doc.set_metadata(meta)?;
 ```
 
+### Page size and margins
+
+A document has one page size and four margins, in points (1/72 inch), for every page. The default is A4 (595 x 842)
+with 50 pt on each side, and a document that never sets the page renders to the same bytes as before. `width` and
+`height` are 72 to 14400; a margin is 0 or more; the text area (the page less its margins) must stay at least 36 pt
+wide and 36 pt tall. Text wraps to the text width, images and SVGs are scaled down to fit the text area, blocks start
+at the left margin and stop at the bottom margin, and a text size or table row that no longer fits the text height is
+rejected by `render` as before. Headers and footers use the margins for left, centre and right text but keep their
+baselines 30 pt from the page edge, so a top or bottom margin under 30 pt puts them inside the text area. A note icon
+is drawn 25 to 5 pt left of the text; with a left margin under 25 pt it stays on the page and covers the start of the
+text. Set the page before `add_html`: tables, rules and images without a width are sized to the text width when the
+HTML is added.
+
+A rejected value is `bad dimension` (error code `-3` in the C ABI) and the old page stays. There is no getter in the
+C ABI or the wrappers; Rust has `Document::page()`. Design: `docs/design/page-setup.md`.
+
+| Where | Call |
+|---|---|
+| Rust | `Document::set_page(PageSetup)`: fields `width`, `height`, `margin_top`, `margin_right`, `margin_bottom`, `margin_left` (`#[non_exhaustive]`: start from `PageSetup::default()`) |
+| C ABI | `pdfgen_doc_set_page(doc, width, height, margin_top, margin_right, margin_bottom, margin_left)` |
+| .NET | `SetPage(width, height, marginTop, marginRight, marginBottom, marginLeft)` |
+| Node.js | `setPage(width, height, marginTop, marginRight, marginBottom, marginLeft)` |
+| Python | `set_page(width, height, margin_top, margin_right, margin_bottom, margin_left)` |
+| Java | `setPage(width, height, marginTop, marginRight, marginBottom, marginLeft)` |
+| Go | `SetPage(width, height, marginTop, marginRight, marginBottom, marginLeft float32)` |
+
+```rust
+use pdfgen_core::PageSetup;
+
+let mut page = PageSetup::default();
+page.width = 612.0; // US Letter
+page.height = 792.0;
+page.margin_left = 72.0;
+doc.set_page(page)?;
+```
+
 ### Headers, footers and page numbers
 
 Since v0.7.0 (built as 0.6.0, which was never tagged) a page can carry up to three one-line texts (left, centre, right) in a header band and three in a footer band, drawn inside the
-50 pt margin: the header baseline is 30 pt below the top edge, the footer baseline 30 pt above the bottom edge. The
+margin: the header baseline is 30 pt below the top edge, the footer baseline 30 pt above the bottom edge, whatever the margins. The
 body text area does not change, and a document that sets no text renders as before. A text is at most 1024 bytes
 of UTF-8 with no control character except TAB (drawn as a space), and may hold `{page}` (the page number),
 `{pages}` (the number of the last page: first page number plus the page count minus 1), `{{` and `}}` (a literal
 `{` and `}`); any other `{` or `}` is rejected. Each band has one font (a built-in face or an added font of the same
 document, default Helvetica) and one size (1 to 20 pt, default 9). `render` fails if the slots of a band overlap on
-some page or one is wider than 495 pt. Page numbering can start above 1 (up to 1000000), and the first page can be
+some page or one is wider than the text width (495 pt on the default page). Page numbering can start above 1 (up to 1000000), and the first page can be
 left without header and footer; its number still counts.
 
 A rejected value is error code `-3` through the C ABI (`-2` for invalid UTF-8, `-1` for a NULL document) and the old
@@ -1240,6 +1276,7 @@ constants that each wrapper declares for itself.
 | `pdfgen_table_set_header(t, cells, n)` / `pdfgen_table_add_row(t, cells, n)` | fill the table |
 | `pdfgen_doc_add_table(doc, t)` | copy the table into the document |
 | `pdfgen_doc_set_limit(doc, id, value)` / `pdfgen_doc_get_limit(doc, id, &value)` | lower or read one per-document limit (`PDFGEN_LIMIT_*`) |
+| `pdfgen_doc_set_page(doc, width, height, margin_top, margin_right, margin_bottom, margin_left)` | set the page size and margins of every page, in points |
 | `pdfgen_doc_set_pdfua(doc, level)` | PDF/UA level of `render` (`PDFGEN_PDFUA_OFF`, `PDFGEN_PDFUA_2`) |
 | `pdfgen_doc_heading_last(doc, level)` / `pdfgen_doc_alt_last(doc, text)` / `pdfgen_doc_artifact_last(doc)` | role of the last block: heading 1 to 6, alternative text, decorative |
 | `pdfgen_doc_set_metadata(doc, field, value)` | set or clear (NULL or `""`) one metadata field (`PDFGEN_META_*`); the dates are ISO 8601 strings |

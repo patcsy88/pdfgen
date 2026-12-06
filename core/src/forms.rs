@@ -7,7 +7,7 @@
 //! No action of any kind is written: a form is filled and saved by the viewer.
 
 use super::tagged::{Rec, Sk, NONE};
-use super::{deflate, pdf_text_string, winansi_code, wrap, Block, Error, Font, Layout, Writer, MARGIN};
+use super::{deflate, pdf_text_string, winansi_code, wrap, Block, Error, Font, Layout, Writer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -98,9 +98,9 @@ pub struct Field {
     /// 1 to [`MAX_FIELD_NAME_BYTES`] bytes of printable ASCII without `.`; unique in the document.
     pub name: String,
     pub kind: FieldKind,
-    /// Text field and drop-down: 8 to 495 pt (the text width); check box and radio button: 8 to 100 pt.
+    /// Text field and drop-down: 8 to 495 pt, and at most the text width of the page; check box and radio button: 8 to 100 pt, and at most the text width.
     pub width: f32,
-    /// Text field and drop-down: 8 to 700 pt; check box and radio button: 8 to 100 pt.
+    /// Text field and drop-down: 8 to 700 pt, and at most the text height of the page; check box and radio button: 8 to 100 pt, and at most the text height.
     pub height: f32,
     /// A description for assistive technology (`/TU`), 1 to [`MAX_TOOLTIP_BYTES`] bytes. PDF/UA mode requires one.
     pub tooltip: Option<String>,
@@ -174,7 +174,7 @@ struct GroupRule<'a> {
 }
 
 /// Checks every field of `blocks` against the rules of the design note, section 2.
-pub(crate) fn check_fields(blocks: &[Block]) -> Result<(), Error> {
+pub(crate) fn check_fields(blocks: &[Block], text_w: f32, text_h: f32) -> Result<(), Error> {
     let mut names: BTreeSet<&str> = BTreeSet::new();
     let mut groups: BTreeMap<&str, GroupRule> = BTreeMap::new();
     for (i, b) in blocks.iter().enumerate() {
@@ -229,15 +229,15 @@ pub(crate) fn check_fields(blocks: &[Block]) -> Result<(), Error> {
         }
         match &f.kind {
             FieldKind::Checkbox { .. } | FieldKind::Radio { .. } => {
-                side(i, label, "width", f.width, 8.0, 100.0)?;
-                side(i, label, "height", f.height, 8.0, 100.0)?;
+                side(i, label, "width", f.width, 8.0, 100.0f32.min(text_w))?;
+                side(i, label, "height", f.height, 8.0, 100.0f32.min(text_h))?;
                 if f.width != f.height {
                     return Err(err(i, label, format!("a check box or radio button is a square, got {} x {}", f.width, f.height)));
                 }
             }
             _ => {
-                side(i, label, "width", f.width, 8.0, 495.0)?;
-                side(i, label, "height", f.height, 8.0, 700.0)?;
+                side(i, label, "width", f.width, 8.0, 495.0f32.min(text_w))?;
+                side(i, label, "height", f.height, 8.0, 700.0f32.min(text_h))?;
             }
         }
         if let Some(t) = &f.tooltip {
@@ -590,7 +590,9 @@ impl<'a> Layout<'a> {
             if self.annots[a].kind != AnnotKind::Note {
                 continue;
             }
-            self.aquads.push(AQuad { annot: a, page, x0: MARGIN - 25.0, y0: top - 20.0, x1: MARGIN - 5.0, y1: top });
+            let x1 = (self.page.margin_left - 5.0).max(20.0);
+            let y1 = top.max(20.0);
+            self.aquads.push(AQuad { annot: a, page, x0: x1 - 20.0, y0: y1 - 20.0, x1, y1 });
             self.annots[a].n += 1;
             self.annots[a].last_page = page;
             self.charge_annot(a);
@@ -616,7 +618,7 @@ impl<'a> Layout<'a> {
     /// Lays out a field like an image: at the left margin, on a new page when it does not fit, 8 pt below it. It
     /// draws nothing on the page: its widget is an annotation with an appearance stream.
     pub(crate) fn field(&mut self, f: &'a Field) -> Result<(), Error> {
-        if self.y - f.height < MARGIN && !self.at_top() {
+        if self.y - f.height < self.page.margin_bottom && !self.at_top() {
             self.new_page()?;
         }
         if self.marks_placed < self.marks.len() {
@@ -631,7 +633,7 @@ impl<'a> Layout<'a> {
             form = self.push_rec(Sk::Form, 0, NONE, 0);
         }
         self.check_size()?;
-        self.fields.push(FieldPlace { field: f, page: self.last(), x: MARGIN, y, form, aps });
+        self.fields.push(FieldPlace { field: f, page: self.last(), x: self.page.margin_left, y, form, aps });
         self.y = y - 8.0;
         Ok(())
     }

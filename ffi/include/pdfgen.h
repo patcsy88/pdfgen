@@ -76,7 +76,8 @@ void pdfgen_doc_free(PdfgenDoc *doc);
 
 /* Adds wrapped text. font is a PDFGEN_FONT_* code or a code from pdfgen_doc_add_font() for this same
  * document; size is in points and must be finite and > 0.
- * A size below 1, or above (842 - 2 * 50) / 1.2 = 618.33 (one line as tall as the page's text area), is
+ * A size below 1, or above the text height / 1.2 (618.33 on the default page, and never above 1000: one line
+ * as tall as the page's text area), is
  * accepted here but makes pdfgen_doc_render() fail with PDFGEN_ERR_CORE.
  * Errors: NULL doc or text (PDFGEN_ERR_NULL), invalid UTF-8 (PDFGEN_ERR_UTF8), bad font or size
  * (PDFGEN_ERR_ARG). */
@@ -139,7 +140,8 @@ int32_t pdfgen_doc_set_metadata(PdfgenDoc *doc, int32_t field, const char *value
 
 /* Slot ids for pdfgen_doc_set_page_text(): up to three one-line texts in a header band (at the top, baseline
  * 30 pt from the top edge) and three in a footer band (baseline 30 pt from the bottom edge). Left text starts
- * at x = 50, right text ends at x = 545, centre text is centred on the page. Nothing is set by default. */
+ * at the left margin, right text ends at the right margin, centre text is centred between the margins. With the
+ * default page that is x = 50, x = 545 and x = 297.5. Nothing is set by default. */
 #define PDFGEN_SLOT_HEADER_LEFT   0
 #define PDFGEN_SLOT_HEADER_CENTER 1
 #define PDFGEN_SLOT_HEADER_RIGHT  2
@@ -156,7 +158,7 @@ int32_t pdfgen_doc_set_metadata(PdfgenDoc *doc, int32_t field, const char *value
  * space), and may hold {page} (the page number), {pages} (the number of the last page: first page number plus
  * the page count minus 1), {{ and }} (a literal { and }); any other { or } is rejected. A document whose
  * slots are all empty renders as before. pdfgen_doc_render() fails with PDFGEN_ERR_CORE if the slots of a
- * band overlap on some page or one is wider than 495 pt.
+ * band overlap on some page or one is wider than the text area (495 pt on the default page).
  * Errors: NULL doc (PDFGEN_ERR_NULL); an unknown slot id (PDFGEN_ERR_ARG); invalid UTF-8 (PDFGEN_ERR_UTF8); a
  * text the rules above reject (PDFGEN_ERR_ARG; the old text stays and the message is in
  * pdfgen_last_error()). */
@@ -173,6 +175,17 @@ int32_t pdfgen_doc_set_page_band_style(PdfgenDoc *doc, int32_t band, int32_t fon
  * Errors: NULL doc (PDFGEN_ERR_NULL); a first_page_number above 1000000 (PDFGEN_ERR_ARG; the old values
  * stay). */
 int32_t pdfgen_doc_set_page_numbering(PdfgenDoc *doc, uint32_t first_page_number, int32_t skip_first_page);
+
+/* Sets the page size and the four margins of every page, in points (1/72 inch). The default is A4 (595 x 842)
+ * with 50 pt on every side. width and height are 72 to 14400; a margin is 0 or more; the text area (the page
+ * less its margins) must stay at least 36 pt wide and 36 pt tall. Text, tables, images, SVGs and form fields
+ * are laid out inside the text area. Call it before pdfgen_doc_add_html(), which sizes tables and pictures to
+ * the text width of the page when the HTML is added. A note icon is drawn in the left margin and stays on the
+ * page, over the text, when that margin is under 25 pt. Header and footer baselines stay 30 pt from the page
+ * edge whatever the margins.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); a value outside the ranges above or NaN (PDFGEN_ERR_ARG; the old page
+ * stays and the message is in pdfgen_last_error()). */
+int32_t pdfgen_doc_set_page(PdfgenDoc *doc, float width, float height, float margin_top, float margin_right, float margin_bottom, float margin_left);
 
 /* Link kinds for pdfgen_doc_link_last(). */
 #define PDFGEN_LINK_URI    0
@@ -280,7 +293,7 @@ int32_t pdfgen_doc_annotate_last(PdfgenDoc *doc, int32_t kind, const char *conte
  * which fails with PDFGEN_ERR_CORE and the field in pdfgen_last_error(): a name of 1 to 128 printable ASCII
  * bytes without '.', unique in the document; a text value of at most 65536 bytes with no control character but
  * TAB, LF and CR (LF and CR only in a multiline field); a tooltip of 1 to 256 bytes; a text field or drop-down
- * 8 to 495 pt wide and 8 to 700 pt high, a check box or radio button 8 to 100 pt; a drop-down with 1 to 256
+ * 8 to 495 pt wide and 8 to 700 pt high (and at most the text width and height of the page), a check box or radio button 8 to 100 pt (same bound); a drop-down with 1 to 256
  * options of 1 to 256 bytes each and selected in range; a radio group of at most 64 buttons, each with its own
  * export value (1 to 64 printable ASCII bytes without '/'), at most one selected. In PDF/UA mode every field
  * needs a tooltip and a text field or drop-down is refused; in PDF/A mode every field is refused.
@@ -384,9 +397,10 @@ int32_t pdfgen_doc_add_table_with_font(PdfgenDoc *doc, const PdfgenTable *t, int
 
 /* Renders the document to PDF bytes. On success *out_data points to *out_len bytes, to be released with
  * pdfgen_buffer_free(*out_data, *out_len). On failure *out_data is NULL and *out_len is 0. Besides the
- * row-width case above, it fails with PDFGEN_ERR_CORE when a text size is below 1 or above 618.33, a
+ * row-width case above, it fails with PDFGEN_ERR_CORE when a text size is below 1 or above the text height / 1.2
+ * (618.33 on the default page, at most 1000), a
  * table font size is below 1 or above 1000, a column width is at most 8 or above 32767, the column
- * widths add up to more than 32717, a table has more columns than PDFGEN_LIMIT_COLUMNS (256 unless
+ * widths add up to more than 32767 less the left margin (32717 by default), a table has more columns than PDFGEN_LIMIT_COLUMNS (256 unless
  * lowered), a table row (together with the header) is taller than a page, or the layout needs more
  * pages than PDFGEN_LIMIT_PAGES (10000 unless lowered) or more bytes of uncompressed page content, image
  * data and font data than PDFGEN_LIMIT_CONTENT_BYTES (256 MiB unless lowered), or an image would render

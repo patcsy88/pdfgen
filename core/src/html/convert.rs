@@ -27,14 +27,12 @@
 
 use super::css::{self, Display, Sheet, Style};
 use super::tokenize::{self, Kind, Node, Tree, ROOT};
-use crate::{check_anchor_name, check_language, check_meta_text, Block, Document, Error, Field, FieldKind, Font, FontId, FontRef, HtmlOptions, Image, Link, Svg, Table, MARGIN, PAGE_W};
+use crate::{check_anchor_name, check_language, check_meta_text, Block, Document, Error, Field, FieldKind, Font, FontId, FontRef, HtmlOptions, Image, Link, Svg, Table};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 type R<T> = Result<T, String>;
 
-/// The text width of a page: what an image, a rule and a table get by default.
-const TEXT_W: f32 = PAGE_W - 2.0 * MARGIN;
 /// The size of text with no `font-size`: 16 px.
 const DEFAULT_SIZE: f32 = 12.0;
 /// Points per CSS pixel.
@@ -50,9 +48,13 @@ const BOX: f32 = 14.0;
 const LABEL_SCAN: usize = 4096;
 /// Most bytes in the text of one paragraph after `pre` expansion of tabs and spaces.
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
-/// `<hr>`: a 0.5 pt grey rule the width of the text.
-const HR_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"495\" height=\"1\" viewBox=\"0 0 495 1\">\
-<line x1=\"0\" y1=\"0.5\" x2=\"495\" y2=\"0.5\" stroke=\"#808080\" stroke-width=\"0.5\"/></svg>";
+/// `<hr>`: a 0.5 pt grey rule, `w` pt wide (the width of the text), drawn at its natural size.
+fn hr_svg(w: f32) -> String {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"1\" viewBox=\"0 0 {w} 1\">\
+<line x1=\"0\" y1=\"0.5\" x2=\"{w}\" y2=\"0.5\" stroke=\"#808080\" stroke-width=\"0.5\"/></svg>"
+    )
+}
 /// Browser defaults the base sheet [`css::UA_CSS`] does not have: `<b>` and `<strong>` are bold.
 const UA_INLINE: &str = "b { font-weight: bold }\nstrong { font-weight: bold }\n";
 
@@ -93,6 +95,8 @@ pub(crate) fn convert(target: &Document, tree: &Tree, options: &HtmlOptions) -> 
         title_seen: false,
         language: None,
         hr: None,
+        text_w: target.page.text_w(),
+        max_size: target.page.max_text_size(),
     };
     c.prepass()?;
     c.flow(ROOT, &Style::default(), &Flow::flow(1))?;
@@ -643,6 +647,10 @@ struct Conv<'a> {
     title_seen: bool,
     language: Option<String>,
     hr: Option<Svg>,
+    /// The text width of the page: what an image, a rule and a table get by default.
+    text_w: f32,
+    /// The largest text size the page can lay out.
+    max_size: f32,
 }
 
 impl<'a> Conv<'a> {
@@ -971,6 +979,9 @@ impl<'a> Conv<'a> {
 
     /// One paragraph: anchors, bookmark, text, heading role, link.
     fn text_block(&mut self, mut text: String, st: &Style, fl: &Flow, link: Option<(&str, u32)>, line: u32) -> R<()> {
+        if let Some(s) = st.font_size.filter(|s| *s > self.max_size) {
+            return err(line, format!("font-size {s} pt is larger than the {} pt this page can hold", self.max_size));
+        }
         let font = self.face(st, line)?;
         let size = st.font_size.unwrap_or(DEFAULT_SIZE);
         self.anchors();
@@ -1161,10 +1172,10 @@ impl<'a> Conv<'a> {
         self.open(idx, st)?;
         self.anchors();
         if self.hr.is_none() {
-            self.hr = Some(Svg::parse(HR_SVG.as_bytes()).map_err(|e| core(n.line, "<hr>", e))?);
+            self.hr = Some(Svg::parse(hr_svg(self.text_w).as_bytes()).map_err(|e| core(n.line, "<hr>", e))?);
         }
         let svg = self.hr.clone().unwrap_or_else(|| unreachable!("the rule was just parsed"));
-        self.doc.add_svg(svg, TEXT_W);
+        self.doc.add_svg(svg, self.text_w);
         self.doc.artifact_last().map_err(|e| core(n.line, "<hr>", e))?;
         self.close(st);
         Ok(())
@@ -1288,7 +1299,7 @@ impl<'a> Conv<'a> {
                 }
             }
         }
-        let total = table_w.unwrap_or(TEXT_W);
+        let total = table_w.unwrap_or(self.text_w);
         let fixed: f32 = widths.iter().flatten().sum();
         let free = widths.iter().filter(|w| w.is_none()).count();
         if free == 0 {
@@ -1301,6 +1312,9 @@ impl<'a> Conv<'a> {
         let share = (total - fixed) / free.max(1) as f32;
         let column_widths: Vec<f32> = widths.iter().map(|w| w.unwrap_or(share)).collect();
         let text = |r: Vec<Cell>| r.into_iter().map(|c| c.text).collect::<Vec<_>>();
+        if let Some(s) = st.font_size.filter(|s| *s > self.max_size) {
+            return err(n.line, format!("font-size {s} pt is larger than the {} pt this page can hold", self.max_size));
+        }
         let font = self.table_face(st, n.line)?;
         let table = Table {
             column_widths,
@@ -1427,7 +1441,7 @@ impl<'a> Conv<'a> {
 
     /// The width of an image or svg of natural size `nat` (points): CSS, else the attributes, else the natural
     /// width up to the text width; one dimension alone keeps the aspect ratio.
-    fn sized(n: &Node, st: &Style, attrs: bool, nat: (f32, f32)) -> R<f32> {
+    fn sized(n: &Node, st: &Style, attrs: bool, nat: (f32, f32), text_w: f32) -> R<f32> {
         let (aw, ah) = if attrs { (attr_len(n, "width")?, attr_len(n, "height")?) } else { (None, None) };
         let (w, h) = (st.width.or(aw), st.height.or(ah));
         let ratio = nat.0 / nat.1;
@@ -1443,7 +1457,7 @@ impl<'a> Conv<'a> {
                 }
                 w
             }
-            (None, None) => nat.0.min(TEXT_W),
+            (None, None) => nat.0.min(text_w),
         })
     }
 
@@ -1451,7 +1465,7 @@ impl<'a> Conv<'a> {
         let n = &self.tree.nodes[idx];
         let text = without_style_attr(&n.text);
         let svg = Svg::parse(text.as_bytes()).map_err(|e| svg_error(n.line, "in <svg>", e))?;
-        let width = Self::sized(n, st, false, (svg.width(), svg.height()))?;
+        let width = Self::sized(n, st, false, (svg.width(), svg.height()), self.text_w)?;
         self.anchors();
         self.doc.add_svg(svg, width);
         Ok(())
@@ -1466,13 +1480,13 @@ impl<'a> Conv<'a> {
             Pic::Jpeg(bytes) => {
                 let img = Image::jpeg(bytes).map_err(|e| core(n.line, "<img>", e))?;
                 let nat = (img.width() as f32 * PX, img.height() as f32 * PX);
-                let width = Self::sized(n, st, true, nat)?;
+                let width = Self::sized(n, st, true, nat, self.text_w)?;
                 self.anchors();
                 self.doc.add_image(img, width);
             }
             Pic::Svg(bytes) => {
                 let svg = Svg::parse(&bytes).map_err(|e| core(n.line, "<img> svg data", e))?;
-                let width = Self::sized(n, st, true, (svg.width(), svg.height()))?;
+                let width = Self::sized(n, st, true, (svg.width(), svg.height()), self.text_w)?;
                 self.anchors();
                 self.doc.add_svg(svg, width);
             }

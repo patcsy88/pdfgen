@@ -28,6 +28,8 @@ int32_t pdfgen_doc_set_metadata(PdfgenDoc* doc, int32_t field, char* value);
 int32_t pdfgen_doc_set_page_text(PdfgenDoc* doc, int32_t slot, char* text);
 int32_t pdfgen_doc_set_page_band_style(PdfgenDoc* doc, int32_t band, int32_t font, float size);
 int32_t pdfgen_doc_set_page_numbering(PdfgenDoc* doc, uint32_t first_page_number, int32_t skip_first_page);
+int32_t pdfgen_doc_set_page(PdfgenDoc* doc, float width, float height,
+	float margin_top, float margin_right, float margin_bottom, float margin_left);
 int32_t pdfgen_doc_get_limit(PdfgenDoc* doc, int32_t limit, size_t* out_value);
 int32_t pdfgen_doc_add_page_break(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_image_raw(PdfgenDoc* doc, uint32_t width, uint32_t height, uint32_t channels,
@@ -622,7 +624,7 @@ func (d *Document) SetModified(t time.Time) error {
 // -3, invalid UTF-8 is a *Error with code -2, and the old text stays. A text that contains a NUL character
 // is rejected before any native call with a plain error (not a *Error), like the other argument checks
 // made in Go, and the old text stays. Render fails with a *Error with code -4 if the slots of a band
-// overlap on some page or one is wider than 495 pt.
+// overlap on some page or one is wider than the text width (495 pt by default).
 func (d *Document) SetPageText(slot PageSlot, text string) error {
 	return d.use(func(h *C.PdfgenDoc) error {
 		c, err := cString(text, "page text")
@@ -672,6 +674,22 @@ func (d *Document) SetPageNumbering(firstPageNumber uint32, skipFirstPage bool) 
 	return d.use(func(h *C.PdfgenDoc) error {
 		return call(func() C.int32_t {
 			return C.pdfgen_doc_set_page_numbering(h, C.uint32_t(firstPageNumber), skip)
+		})
+	})
+}
+
+// SetPage sets the page size and the margins, all in points (1/72 inch). The default is A4, 595 x 842, with
+// 50 pt margins on every side. The width and the height must lie between 72 and 14400, each margin must be
+// finite and at least 0, and the text area (the page less its margins) must stay at least 36 pt wide and
+// 36 pt tall. A value outside these rules, or NaN, is a *Error with code -3 and the message "bad dimension:
+// ...", and the old page stays. Call it before AddHtml: HTML tables are sized to the text width when the
+// HTML is added. Every page of the document gets the size as its /MediaBox. A document that never calls
+// SetPage renders exactly as before.
+func (d *Document) SetPage(width, height, marginTop, marginRight, marginBottom, marginLeft float32) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_set_page(h, C.float(width), C.float(height),
+				C.float(marginTop), C.float(marginRight), C.float(marginBottom), C.float(marginLeft))
 		})
 	})
 }

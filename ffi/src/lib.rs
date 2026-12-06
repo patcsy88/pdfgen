@@ -477,6 +477,39 @@ pub unsafe extern "C" fn pdfgen_doc_set_page_numbering(doc: *mut PdfgenDoc, firs
     })
 }
 
+/// Sets the page size and the four margins of every page, in points. The old page stays when a value is
+/// rejected (a side outside 72 to 14400, a margin that is negative or NaN, or a text area under 36 pt wide or
+/// tall). Call it before `pdfgen_doc_add_html`.
+///
+/// # Safety
+/// `doc` valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_set_page(
+    doc: *mut PdfgenDoc,
+    width: f32,
+    height: f32,
+    margin_top: f32,
+    margin_right: f32,
+    margin_bottom: f32,
+    margin_left: f32,
+) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let mut page = doc.0.page();
+        page.width = width;
+        page.height = height;
+        page.margin_top = margin_top;
+        page.margin_right = margin_right;
+        page.margin_bottom = margin_bottom;
+        page.margin_left = margin_left;
+        match doc.0.set_page(page) {
+            Ok(()) => PDFGEN_OK,
+            Err(e @ Error::BadDimension(_)) => fail(PDFGEN_ERR_ARG, &e.to_string()),
+            Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+        }
+    })
+}
+
 /// # Safety
 /// `doc` valid handle.
 #[no_mangle]

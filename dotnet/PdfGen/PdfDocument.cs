@@ -410,7 +410,7 @@ public sealed class PdfDocument : IDisposable
     /// may hold <c>{page}</c> (the page number), <c>{pages}</c> (the number of the last page), <c>{{</c> and
     /// <c>}}</c> (a literal brace); any other brace is rejected. There is no getter. A document whose slots are
     /// all empty renders as before; <see cref="Render"/> throws <see cref="PdfException"/> if the slots of a band
-    /// overlap on some page or one is wider than 495 pt. An unknown slot or a rejected text throws
+    /// overlap on some page or one is wider than the text width (495 pt by default). An unknown slot or a rejected text throws
     /// <see cref="PdfException"/> (code -3) and keeps the old text. A text containing a NUL character throws
     /// <see cref="ArgumentException"/>.
     /// </summary>
@@ -468,6 +468,27 @@ public sealed class PdfDocument : IDisposable
         lock (_gate)
         {
             Interop.Check(Native.pdfgen_doc_set_page_numbering(Handle, firstPageNumber, skipFirstPage ? 1 : 0));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the page size and the margins, in points (1/72 inch). The default is A4, 595 x 842, with 50 pt
+    /// margins on every side. <paramref name="width"/> and <paramref name="height"/> are 72 to 14400; a margin is
+    /// finite and at least 0; the text area (the page less its margins) must stay at least 36 pt wide and 36 pt
+    /// tall. Call it before <see cref="AddHtml(string, bool)"/>: HTML tables are sized to the text width
+    /// when the HTML is added. Every page carries <c>/MediaBox [0 0 width height]</c>; a document that never calls
+    /// this renders as before. A value outside these ranges (or NaN) throws <see cref="PdfException"/> (code -3)
+    /// and keeps the old page.
+    /// </summary>
+    public PdfDocument SetPage(
+        float width, float height, float marginTop, float marginRight, float marginBottom, float marginLeft)
+    {
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_set_page(
+                Handle, width, height, marginTop, marginRight, marginBottom, marginLeft));
             GC.KeepAlive(this);
         }
         return this;

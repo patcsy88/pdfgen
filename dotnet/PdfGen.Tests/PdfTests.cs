@@ -931,6 +931,61 @@ public class PdfTests
         Assert.Throws<ObjectDisposedException>(() => doc.SetPageText(PdfPageSlot.HeaderLeft, "x"));
         Assert.Throws<ObjectDisposedException>(() => doc.SetPageBandStyle(PdfBand.Header, PdfFont.Courier, 9f));
         Assert.Throws<ObjectDisposedException>(() => doc.SetPageNumbering(1, false));
+        Assert.Throws<ObjectDisposedException>(() => doc.SetPage(612f, 792f, 36f, 50f, 50f, 72f));
+    }
+
+    [Fact]
+    public void SetPageWritesTheMediaBoxAndPlacesTextInsideTheMargins()
+    {
+        using var doc = new PdfDocument();
+        Assert.Same(doc, doc.SetPage(612f, 792f, 36f, 50f, 50f, 72f));
+        doc.AddText("body", PdfFont.Helvetica, 12f);
+        var pdf = doc.Render();
+        var path = CheckValid("dotnet_set_page.pdf", pdf);
+        // qpdf --qdf rewrites the MediaBox array, so check the raw bytes for it.
+        var raw = Encoding.Latin1.GetString(pdf);
+        Assert.Contains("/MediaBox [0 0 612 792]", raw);
+        Assert.DoesNotContain("/MediaBox [0 0 595 842]", raw);
+        var text = QdfText(path);
+        Assert.Contains("72.00 744.00 Td", text);
+    }
+
+    [Fact]
+    public void RejectedPageThrowsAndKeepsThePreviousPage()
+    {
+        using var doc = new PdfDocument();
+        doc.SetPage(612f, 792f, 36f, 50f, 50f, 72f).AddText("body", PdfFont.Helvetica, 12f);
+        var before = doc.Render();
+        var bad = Assert.Throws<PdfException>(() => doc.SetPage(71f, 792f, 36f, 50f, 50f, 72f));
+        Assert.Equal(-3, bad.Code);
+        Assert.Contains("bad dimension", bad.Message);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPage(612f, 14401f, 36f, 50f, 50f, 72f)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPage(float.NaN, 792f, 36f, 50f, 50f, 72f)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPage(612f, 792f, -1f, 50f, 50f, 72f)).Code);
+        // The text area would be 35 pt wide, then 35 pt tall.
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPage(612f, 792f, 36f, 300f, 50f, 277f)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.SetPage(612f, 792f, 400f, 50f, 357f, 72f)).Code);
+        Assert.Equal(before, doc.Render());
+    }
+
+    [Fact]
+    public void SetPageToTheDefaultsRendersTheSameBytesAsNeverSettingIt()
+    {
+        using var plain = new PdfDocument();
+        plain.AddText("body", PdfFont.Helvetica, 12f);
+        using var explicitDefaults = new PdfDocument();
+        explicitDefaults.SetPage(595f, 842f, 50f, 50f, 50f, 50f).AddText("body", PdfFont.Helvetica, 12f);
+        Assert.Equal(plain.Render(), explicitDefaults.Render());
+    }
+
+    [Fact]
+    public void SetPageUsesEachMarginForTheImagePlacement()
+    {
+        using var doc = new PdfDocument();
+        doc.SetPage(612f, 792f, 36f, 40f, 60f, 72f).AddRawImage(1, 1, 1, new byte[] { 0 }, 10000f);
+        var text = QdfText(CheckValid("dotnet_set_page_image.pdf", doc.Render()));
+        // Text width 612 - 40 - 72 = 500 (the image is capped to it); y = 792 - 36 - 500.
+        Assert.Contains("500.00 0 0 500.00 72.00 256.00 cm", text);
     }
 
     private static PdfDocument BuildStressDoc(int worker, int iter)

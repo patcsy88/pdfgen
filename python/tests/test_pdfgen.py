@@ -1018,6 +1018,78 @@ class HeaderFooterTests(unittest.TestCase):
                 call()
 
 
+class PageSetupTests(unittest.TestCase):
+    def assertMediaBox(self, text: str, width: int, height: int) -> None:
+        # qdf spreads the array over several lines.
+        self.assertRegex(text, rf"/MediaBox \[\s*0\s+0\s+{width}\s+{height}\s*\]")
+
+    def test_us_letter_with_margins_sets_the_media_box_and_the_first_line(self):
+        with PdfDocument() as doc:
+            self.assertIs(doc.set_page(612, 792, 36, 50, 50, 72), doc)
+            doc.add_text("body", Font.HELVETICA, 12)
+            text = qdf(checked("page_setup_letter.pdf", doc.render()))
+        self.assertMediaBox(text, 612, 792)
+        self.assertNotRegex(text, r"/MediaBox \[\s*0\s+0\s+595")
+        self.assertIn("/F1 12 Tf 72.00 744.00 Td (body) Tj", text)
+
+    def test_rejected_values_raise_the_argument_error_and_keep_the_old_page(self):
+        with PdfDocument() as doc:
+            doc.set_page(612, 792, 36, 50, 50, 72)
+            doc.add_text("body")
+            before = doc.render()
+            calls = (
+                ("width 71", (71, 792, 36, 50, 50, 72)),
+                ("height 14401", (612, 14401, 36, 50, 50, 72)),
+                ("width NaN", (float("nan"), 792, 36, 50, 50, 72)),
+                ("height infinity", (612, float("inf"), 36, 50, 50, 72)),
+                ("margin top -1", (612, 792, -1, 50, 50, 72)),
+                ("margin right NaN", (612, 792, 36, float("nan"), 50, 72)),
+                ("margin bottom infinity", (612, 792, 36, 50, float("inf"), 72)),
+                ("text area 35 wide", (612, 792, 36, 300, 50, 277)),
+                ("text area 35 tall", (612, 792, 400, 50, 357, 72)),
+            )
+            for name, args in calls:
+                with self.subTest(name), self.assertRaises(PdfError) as cm:
+                    doc.set_page(*args)
+                self.assertEqual(cm.exception.code, -3)
+                self.assertIn("bad dimension", str(cm.exception))
+                self.assertEqual(doc.render(), before)
+            checked("page_setup_rejected.pdf", before)
+
+    def test_the_smallest_text_area_is_accepted(self):
+        with PdfDocument() as doc:
+            doc.set_page(72, 72, 18, 18, 18, 18)
+            doc.add_text("x")
+            self.assertMediaBox(qdf(checked("page_setup_min.pdf", doc.render())), 72, 72)
+
+    def test_setting_the_default_page_renders_the_same_bytes_as_never_setting_it(self):
+        def build(d):
+            d.add_text("body").add_page_break().add_text("second")
+
+        untouched = render(build)
+        with PdfDocument() as doc:
+            doc.set_page(595, 842, 50, 50, 50, 50)
+            build(doc)
+            explicit = doc.render()
+        self.assertEqual(explicit, untouched)
+        self.assertMediaBox(qdf(checked("page_setup_default.pdf", untouched)), 595, 842)
+
+    def test_each_margin_moves_its_own_edge_of_the_text_area(self):
+        # Four different margins: a swapped argument changes the image's width, x or y.
+        with PdfDocument() as doc:
+            doc.set_page(612, 792, 36, 40, 60, 72)
+            doc.add_raw_image(1, 1, 1, b"\x00", 10000)
+            text = qdf(checked("page_setup_margins.pdf", doc.render()))
+        # Text width 612 - 40 - 72 = 500 caps the image; y = 792 - 36 - 500.
+        self.assertIn("500.00 0 0 500.00 72.00 256.00 cm", text)
+
+    def test_closed_document_raises(self):
+        doc = PdfDocument()
+        doc.close()
+        with self.assertRaisesRegex(ValueError, "closed"):
+            doc.set_page(612, 792, 36, 50, 50, 72)
+
+
 class LinkBookmarkTests(unittest.TestCase):
     def test_links_anchors_and_bookmarks_are_rendered(self):
         with PdfDocument() as doc:

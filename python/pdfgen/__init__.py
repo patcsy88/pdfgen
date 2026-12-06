@@ -453,7 +453,7 @@ class PdfDocument(_Handle):
 
         A rejected text or unknown slot raises PdfError (code -3) and keeps the old text. A `text` that is
         neither str nor None, or that contains NUL, raises TypeError / ValueError. `render` raises PdfError
-        (code -4) if the slots of a band overlap on some page or one is wider than 495 pt. Nothing is drawn
+        (code -4) if the slots of a band overlap on some page or one is wider than the text width (495 pt by default). Nothing is drawn
         for a document whose slots are all empty.
         """
         slot_id = _enum_id(slot, "PageSlot", "slot")
@@ -486,6 +486,31 @@ class PdfDocument(_Handle):
         first = _uint32(first_page_number, "first_page_number")
         with self._use() as h:
             _check(_n.doc_set_page_numbering(h, first, 1 if skip_first_page else 0))
+        return self
+
+    def set_page(
+        self,
+        width: float,
+        height: float,
+        margin_top: float,
+        margin_right: float,
+        margin_bottom: float,
+        margin_left: float,
+    ) -> PdfDocument:
+        """Sets the page size and margins, in points (1/72 inch). The default is A4, 595 x 842, with 50 pt
+        margins on every side; the size is written as the `/MediaBox` of every page.
+
+        `width` and `height` are 72 to 14400. Each margin is 0 or more and finite, and the text area (the
+        page less its margins) must stay at least 36 pt wide and 36 pt tall. A value outside these rules
+        (NaN and infinity included) raises PdfError (code -3, message "bad dimension: ...") and keeps the
+        old page.
+
+        Call it before `add_html`, which sizes tables to the text width when it is called. A header or footer
+        baseline stays 30 pt from the page edge whatever the margin. A document that never calls it renders
+        as before.
+        """
+        with self._use() as h:
+            _check(_n.doc_set_page(h, width, height, margin_top, margin_right, margin_bottom, margin_left))
         return self
 
     def add_anchor(self, name: str) -> PdfDocument:

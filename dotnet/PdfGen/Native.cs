@@ -45,6 +45,10 @@ internal static partial class Native
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int pdfgen_doc_set_page_numbering(IntPtr doc, uint firstPageNumber, int skipFirstPage);
 
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_set_page(
+        IntPtr doc, float width, float height, float marginTop, float marginRight, float marginBottom, float marginLeft);
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_add_page_break(IntPtr doc);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_add_anchor(IntPtr doc, IntPtr utf8Name);

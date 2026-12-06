@@ -370,7 +370,7 @@ public final class PdfDocument extends NativeHandle {
      * hold {@code {page}} (the page number), {@code {pages}} (the number of the last page: first page number plus the
      * page count minus 1), {@code {{} and {@code }}} (a literal brace); any other brace is rejected.
      * {@link #render()} throws {@link PdfException} with code -4 if the slots of a band overlap on some page or one is
-     * wider than 495 pt.
+     * wider than the text width (495 pt by default).
      *
      * @throws NullPointerException if {@code slot} is null
      * @throws IllegalArgumentException if {@code text} contains a NUL character
@@ -446,6 +446,30 @@ public final class PdfDocument extends NativeHandle {
         }
         try (Hold h = hold()) {
             PdfException.check(Native.get().docSetPageNumbering(h.handle, (int) firstPageNumber, skipFirstPage ? 1 : 0));
+        }
+        return this;
+    }
+
+    /**
+     * Sets the page size and the margins, all in points (1/72 inch). The default is A4, 595 x 842, with 50 points of
+     * margin on every side. Call it before {@link #addHtml}, which sizes tables to the text width when the HTML is
+     * added; a document that never calls it renders as it always did. Every page gets the size as its
+     * {@code /MediaBox}.
+     *
+     * @param width 72 to 14400
+     * @param height 72 to 14400
+     * @param marginTop 0 or more, finite
+     * @param marginRight 0 or more, finite
+     * @param marginBottom 0 or more, finite
+     * @param marginLeft 0 or more, finite
+     * @throws PdfException with code -3 if a value is outside its range or NaN, or the text area (the page less the
+     *     margins) would be under 36 points wide or tall; the old page is kept
+     */
+    public PdfDocument setPage(float width, float height, float marginTop, float marginRight, float marginBottom,
+            float marginLeft) {
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docSetPage(h.handle, width, height, marginTop, marginRight, marginBottom,
+                    marginLeft));
         }
         return this;
     }

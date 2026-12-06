@@ -444,7 +444,7 @@ export class PdfDocument {
    * other `{` or `}` is rejected. A document whose slots are all empty renders as before. There is no getter.
    * A `slot` that is not an int32 integer, or a `text` that is not a string, throws before any native call. A
    * rejected slot or text throws a `PdfError` with code -3 and keeps the old text. `render` fails with a
-   * `PdfError` (code -4) if the slots of a band overlap on some page or one is wider than 495 pt.
+   * `PdfError` (code -4) if the slots of a band overlap on some page or one is wider than the text width (495 pt by default).
    * @param {number} slot
    * @param {string | null | undefined} text
    */
@@ -668,6 +668,26 @@ export class PdfDocument {
     requireNonNegativeInt(firstPageNumber, 'firstPageNumber');
     if (typeof skipFirstPage !== 'boolean') throw new TypeError('skipFirstPage must be a boolean');
     check(n.pdfgen_doc_set_page_numbering(h, firstPageNumber, skipFirstPage ? 1 : 0));
+    return this;
+  }
+
+  /**
+   * Sets the page size and margins, in points (1/72 in). The default is A4, 595 x 842, with 50 pt margins on all
+   * sides. `width` and `height` are 72 to 14400; each margin is finite and at least 0; the text area (the page
+   * less its margins) must stay at least 36 pt wide and 36 pt tall. All six arguments are required. Call it
+   * before `addHtml`, which sizes tables to the text width when the HTML is added. `render` writes
+   * `/MediaBox [0 0 width height]` in every page dictionary; a document that never calls this renders as before.
+   * A value outside these ranges (or NaN) throws a `PdfError` with code -3 and keeps the old page.
+   * @param {number} width
+   * @param {number} height
+   * @param {number} marginTop
+   * @param {number} marginRight
+   * @param {number} marginBottom
+   * @param {number} marginLeft
+   */
+  setPage(width, height, marginTop, marginRight, marginBottom, marginLeft) {
+    const h = this.#h;
+    check(n.pdfgen_doc_set_page(h, width, height, marginTop, marginRight, marginBottom, marginLeft));
     return this;
   }
 

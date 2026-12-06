@@ -58,6 +58,9 @@ export const n = {
   pdfgen_doc_set_page_numbering: lib.func(
     'int pdfgen_doc_set_page_numbering(void *doc, uint32_t first_page_number, int skip_first_page)',
   ),
+  pdfgen_doc_set_page: lib.func(
+    'int pdfgen_doc_set_page(void *doc, float width, float height, float margin_top, float margin_right, float margin_bottom, float margin_left)',
+  ),
   pdfgen_doc_get_limit: lib.func('int pdfgen_doc_get_limit(const void *doc, int limit, _Out_ size_t *out_value)'),
   pdfgen_doc_add_page_break: lib.func('int pdfgen_doc_add_page_break(void *doc)'),
   pdfgen_doc_add_image_raw: lib.func(

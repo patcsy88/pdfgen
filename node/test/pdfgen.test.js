@@ -1063,6 +1063,68 @@ describe('page headers and footers', () => {
   });
 });
 
+describe('page size and margins', () => {
+  const argError = (e) => e instanceof PdfError && e.code === -3 && /bad dimension/.test(e.message);
+
+  it('sets the media box and the text origin from the page and margins', () => {
+    const doc = new PdfDocument();
+    try {
+      assert.strictEqual(doc.setPage(612, 792, 36, 50, 50, 72), doc);
+      doc.addText('body', Font.Helvetica, 12);
+      const path = checked('page_setup.pdf', doc.render());
+      assert.ok(readFileSync(path, 'latin1').includes('/MediaBox [0 0 612 792]'));
+      const t = qdf(path);
+      assert.ok(t.includes('72.00 744.00 Td'));
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('places content by each of the four margins', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.setPage(612, 792, 36, 40, 60, 72).addRawImage(1, 1, 1, Buffer.from([0]), 10000);
+      const t = qdf(checked('page_setup_margins.pdf', doc.render()));
+      assert.ok(t.includes('500.00 0 0 500.00 72.00 256.00 cm'));
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('rejects bad values with code -3 and keeps the previous page', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.setPage(612, 792, 36, 50, 50, 72).addText('body', Font.Helvetica, 12);
+      const before = doc.render();
+      const bad = [
+        [71, 792, 36, 50, 50, 72],
+        [612, 14401, 36, 50, 50, 72],
+        [Number.NaN, 792, 36, 50, 50, 72],
+        [612, 792, -1, 50, 50, 72],
+        [612, 792, 36, Number.POSITIVE_INFINITY, 50, 72],
+        [612, 792, 400, 50, 400, 72],
+        [612, 792, 36, 300, 50, 300],
+      ];
+      for (const args of bad) assert.throws(() => doc.setPage(...args), argError, args.join(','));
+      assert.deepEqual(doc.render(), before);
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('renders the default page identically to a document that never sets one', () => {
+    const plain = render((d) => d.addText('body', Font.Helvetica, 12));
+    const explicit = render((d) => d.setPage(595, 842, 50, 50, 50, 50).addText('body', Font.Helvetica, 12));
+    assert.deepEqual(explicit, plain);
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.setPage(612, 792, 36, 50, 50, 72), /disposed/);
+  });
+});
+
 describe('links and bookmarks', () => {
   const argError = (e) => e instanceof PdfError && e.code === -3;
   const coreError = (e) => e instanceof PdfError && e.code === -4;

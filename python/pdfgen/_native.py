@@ -116,6 +116,9 @@ doc_set_page_band_style = _declare(
     "pdfgen_doc_set_page_band_style", C.c_int32, _p, C.c_int32, C.c_int32, C.c_float
 )
 doc_set_page_numbering = _declare("pdfgen_doc_set_page_numbering", C.c_int32, _p, C.c_uint32, C.c_int32)
+doc_set_page = _declare(
+    "pdfgen_doc_set_page", C.c_int32, _p, C.c_float, C.c_float, C.c_float, C.c_float, C.c_float, C.c_float
+)
 doc_add_anchor = _declare("pdfgen_doc_add_anchor", C.c_int32, _p, C.c_char_p)
 doc_add_bookmark = _declare("pdfgen_doc_add_bookmark", C.c_int32, _p, C.c_char_p, C.c_int32)
 doc_link_last = _declare("pdfgen_doc_link_last", C.c_int32, _p, C.c_int32, C.c_char_p)
