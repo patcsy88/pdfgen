@@ -59,8 +59,9 @@ added. A rejected call leaves the old page.
    text instead of leaving the media box.
 5. **A header or footer is not moved by the margins.** A margin under 30 pt puts it inside the text area; the caller
    owns that. Moving it would change the documented baselines.
-6. **An HTML rule is scaled with the text width** (its SVG is 495 x 1 and is scaled to the text width), so on a
-   page with a different text width it is proportionally thicker or thinner than 1 pt.
+6. **An HTML rule is built for the text width** (its SVG is `text_w` x 1, drawn at scale 1), so it is 1 pt high with
+   a 0.5 pt stroke on every page. An HTML font size larger than the text height / 1.2 fails in `add_html` with a line
+   number, not later in `render`.
 7. **The old constants stay** as the defaults of `PageSetup` (`PAGE_W`, `PAGE_H`, `MARGIN`).
 
 ## Tests
