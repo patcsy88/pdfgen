@@ -757,6 +757,18 @@ class PdfDocument(_Handle):
             _check(_n.doc_add_image_jpeg(h, data, len(data), width_pt))
         return self
 
+    def add_png(self, png: bytes | bytearray | memoryview, width_pt: float) -> PdfDocument:
+        """Adds a PNG, `width_pt` points wide; the height follows its aspect ratio.
+
+        Any colour type and bit depth is accepted. An alpha channel or a `tRNS` chunk becomes a soft mask. A file
+        that is not a PNG the engine can read raises PdfError (code -4) and the document is unchanged. A `width_pt`
+        that is not finite and above 0 raises PdfError (code -3).
+        """
+        data = _buffer(png, "png")
+        with self._use() as h:
+            _check(_n.doc_add_image_png(h, data, len(data), width_pt))
+        return self
+
     def add_svg(self, svg: bytes | bytearray | memoryview | str, width_pt: float) -> PdfDocument:
         """Adds an SVG as vector graphics, `width_pt` points wide; the height follows its aspect ratio.
 

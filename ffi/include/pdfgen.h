@@ -333,6 +333,15 @@ int32_t pdfgen_doc_add_image_raw(PdfgenDoc *doc, uint32_t width, uint32_t height
  * PDFGEN_ERR_CORE. The data is copied. */
 int32_t pdfgen_doc_add_image_jpeg(PdfgenDoc *doc, const uint8_t *data, size_t len, float width_pt);
 
+/* Adds a PNG, width_pt points wide (finite and > 0; the height follows the aspect ratio). Any colour type and
+ * bit depth is accepted, Adam7 interlacing included; the pixels are decoded here to 8-bit gray or RGB and
+ * compressed again. An alpha channel or a tRNS chunk becomes a soft mask, and an image that turns out opaque
+ * has none. Gamma, colour profile and animation chunks are ignored. A file that is not a PNG the engine can
+ * read, or is over 100 million pixels, gives PDFGEN_ERR_CORE with the reason in pdfgen_last_error(), and the
+ * document is unchanged. Errors: NULL doc, or NULL data with len above 0 (PDFGEN_ERR_NULL); width_pt not
+ * finite and > 0 (PDFGEN_ERR_ARG). The data is copied. */
+int32_t pdfgen_doc_add_image_png(PdfgenDoc *doc, const uint8_t *data, size_t len, float width_pt);
+
 /* Adds an SVG as vector graphics, width_pt points wide (finite and > 0; the height follows the SVG's aspect
  * ratio, and a block wider than the text area is scaled down). data is UTF-8 SVG text of len bytes, not
  * NUL-terminated; data may be NULL only if len is 0. It is parsed here and copied: nothing keeps the pointer.

@@ -35,6 +35,7 @@ int32_t pdfgen_doc_add_page_break(PdfgenDoc* doc);
 int32_t pdfgen_doc_add_image_raw(PdfgenDoc* doc, uint32_t width, uint32_t height, uint32_t channels,
 	uint8_t* data, size_t len, float width_pt);
 int32_t pdfgen_doc_add_image_jpeg(PdfgenDoc* doc, uint8_t* data, size_t len, float width_pt);
+int32_t pdfgen_doc_add_image_png(PdfgenDoc* doc, uint8_t* data, size_t len, float width_pt);
 int32_t pdfgen_doc_add_svg(PdfgenDoc* doc, uint8_t* data, size_t len, float width_pt);
 int32_t pdfgen_doc_name_font(PdfgenDoc* doc, char* name, int32_t font);
 int32_t pdfgen_doc_add_html(PdfgenDoc* doc, uint8_t* html, size_t len, int32_t flags);
@@ -737,6 +738,18 @@ func (d *Document) AddJPEG(jpeg []byte, widthPt float32) error {
 	return d.use(func(h *C.PdfgenDoc) error {
 		return call(func() C.int32_t {
 			return C.pdfgen_doc_add_image_jpeg(h, bytesPtr(jpeg), C.size_t(len(jpeg)), C.float(widthPt))
+		})
+	})
+}
+
+// AddPNG adds a PNG, widthPt points wide; the height follows its aspect ratio. Any colour type and bit depth is
+// accepted. An alpha channel or a tRNS chunk becomes a soft mask. data is copied. A file that is not a PNG the
+// engine can read is a *Error with code -4 and the document is unchanged. A widthPt that is not finite and above 0
+// is a *Error with code -3.
+func (d *Document) AddPNG(data []byte, widthPt float32) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_image_png(h, bytesPtr(data), C.size_t(len(data)), C.float(widthPt))
 		})
 	})
 }

@@ -368,6 +368,16 @@ class ImageTests(unittest.TestCase):
         self.assertIn("/ColorSpace /DeviceGray", text)
         self.assertIn("/Width 64 /Height 32", text)
 
+    def test_png_with_alpha_becomes_an_image_with_a_soft_mask(self):
+        # 4x2 RGBA, alpha 40, 100, 160, 220 across each row.
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000002749444154789c63606038a161c37022a582e1c4822d0c27ee3030a4000552800229408194137700d5920eb1363860360000000049454e44ae426082"
+        )
+        path = checked("png.pdf", render(lambda d: d.add_png(png, 64)))
+        text = path.read_bytes().decode("latin-1")
+        self.assertIn("/Width 4 /Height 2", text)
+        self.assertIn("/SMask", text)
+
     def test_accepts_bytearray_and_memoryview_as_well_as_bytes(self):
         checked("image_bytearray.pdf", render(lambda d: d.add_raw_image(4, 4, 1, bytearray(16), 40)))
         checked("image_memoryview.pdf", render(lambda d: d.add_raw_image(4, 4, 1, memoryview(bytes(16)), 40)))
@@ -383,6 +393,9 @@ class ImageTests(unittest.TestCase):
                 doc.add_raw_image(4, 4, 1, bytes(16), 0)
             with self.assertRaises(PdfError):
                 doc.add_jpeg(b"not a jpeg", 40)
+            with self.assertRaises(PdfError) as cm:
+                doc.add_png(b"not a png", 40)
+            self.assertEqual(cm.exception.code, -4)
             with self.assertRaises(ValueError):
                 doc.add_raw_image(-1, 4, 1, bytes(16), 40)
             with self.assertRaises(ValueError):

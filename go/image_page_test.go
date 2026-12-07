@@ -2,6 +2,7 @@ package pdfgen_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,6 +37,18 @@ func TestJPEGIsEmbeddedUnchangedAndQpdfCanDecodeIt(t *testing.T) {
 	}
 }
 
+func TestPNGWithAlphaBecomesAnImageWithASoftMask(t *testing.T) {
+	// 4x2 RGBA, alpha 40, 100, 160, 220 across each row.
+	png, err := hex.DecodeString("89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000002749444154789c63606038a161c37022a582e1c4822d0c27ee3030a4000552800229408194137700d5920eb1363860360000000049454e44ae426082")
+	must(t, err)
+	path := checked(t, "png.pdf", render(t, func(d *pdfgen.Document) { must(t, d.AddPNG(png, 64)) }))
+	raw, err := os.ReadFile(path)
+	must(t, err)
+	for _, want := range []string{"/Width 4 /Height 2", "/SMask"} {
+		contains(t, string(raw), want)
+	}
+}
+
 func TestInvalidImagesCarryTheNativeMessage(t *testing.T) {
 	d, err := pdfgen.NewDocument()
 	must(t, err)
@@ -45,6 +58,7 @@ func TestInvalidImagesCarryTheNativeMessage(t *testing.T) {
 	wantError(t, d.AddRawImage(4, 4, 1, make([]byte, 16), 0), -3, "")
 	wantError(t, d.AddRawImage(4, 4, 1, nil, 40), -4, "")
 	wantError(t, d.AddJPEG([]byte("not a jpeg"), 40), -4, "")
+	wantError(t, d.AddPNG([]byte("not a png"), 40), -4, "bad png")
 }
 
 func TestExplicitPageBreaksStartNewPages(t *testing.T) {

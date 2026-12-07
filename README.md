@@ -1,7 +1,7 @@
 # pdfgen
 
 Small PDF report generator in Rust with a C ABI and wrappers for .NET, Node.js, Python, Java and Go. It lays out
-wrapped text, tables (repeating header row across pages), RGB/gray/JPEG images
+wrapped text, tables (repeating header row across pages), RGB/gray/JPEG/PNG images
 and explicit page breaks, and writes a PDF 2.0 (ISO 32000-2) file.
 
 Licensed `MIT OR Apache-2.0` (see `LICENSE-MIT` and `LICENSE-APACHE`). The vendored
@@ -23,7 +23,7 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 
 ## Key features
 
-- **Layout:** wrapped text, tables whose header row repeats across pages, RGB, gray and JPEG images, SVG vector
+- **Layout:** wrapped text, tables whose header row repeats across pages, RGB, gray, JPEG and PNG images, SVG vector
   graphics, and explicit page breaks, on A4 pages with 50 pt margins unless the page is set. The output is PDF 2.0 and byte-identical for
   identical input.
 - **Fonts:** Helvetica, Helvetica-Bold, Courier and Courier-Bold in WinAnsi (ASCII and Latin-1; any other
@@ -240,7 +240,9 @@ fn main() -> Result<(), pdfgen_core::Error> {
 
 The default page is A4 (595 x 842 pt) with 50 pt margins; see Page size and margins below. `Image::rgb` and `Image::gray`
 take 8-bit pixels; `Image::jpeg` embeds a baseline or progressive gray/RGB JPEG
-unchanged (CMYK is rejected).
+unchanged (CMYK is rejected). `Image::png` takes a PNG of any colour type and bit depth (Adam7 included), decodes it to
+8-bit gray or RGB, and turns an alpha channel or a `tRNS` chunk into a soft mask (an image that turns out opaque has
+none); gamma, colour profile and animation chunks are ignored, and a file over 100 Mpx is `Error::BadPng`.
 
 ### Text and fonts
 
@@ -336,7 +338,7 @@ limits.max_content_bytes = 8 << 20;
 doc.set_limits(limits)?;
 ```
 
-The JPEG pixel cap (100 Mpx) is not configurable.
+The JPEG and PNG pixel cap (100 Mpx) is not configurable.
 
 ### Metadata
 
@@ -1271,6 +1273,7 @@ constants that each wrapper declares for itself.
 | `pdfgen_doc_add_page_break(doc)` | force a new page |
 | `pdfgen_doc_add_image_raw(doc, w, h, channels, data, len, width_pt)` | 8-bit RGB (`3`) or gray (`1`) |
 | `pdfgen_doc_add_image_jpeg(doc, data, len, width_pt)` | embed a JPEG |
+| `pdfgen_doc_add_image_png(doc, data, len, width_pt)` | decode a PNG (alpha becomes a soft mask) |
 | `pdfgen_doc_add_svg(doc, data, len, width_pt)` | add an SVG (UTF-8 text) as vector graphics; parsed at the call |
 | `pdfgen_table_new(widths, ncols, font_size)` / `pdfgen_table_free(t)` | table builder; NULL on error |
 | `pdfgen_table_set_header(t, cells, n)` / `pdfgen_table_add_row(t, cells, n)` | fill the table |

@@ -105,6 +105,7 @@ doc_add_image_raw = _declare(
     "pdfgen_doc_add_image_raw", C.c_int, _p, C.c_uint32, C.c_uint32, C.c_uint32, _p, C.c_size_t, C.c_float
 )
 doc_add_image_jpeg = _declare("pdfgen_doc_add_image_jpeg", C.c_int, _p, _p, C.c_size_t, C.c_float)
+doc_add_image_png = _declare("pdfgen_doc_add_image_png", C.c_int, _p, _p, C.c_size_t, C.c_float)
 doc_add_svg = _declare("pdfgen_doc_add_svg", C.c_int, _p, _p, C.c_size_t, C.c_float)
 doc_name_font = _declare("pdfgen_doc_name_font", C.c_int32, _p, C.c_char_p, C.c_int32)
 doc_add_html = _declare("pdfgen_doc_add_html", C.c_int32, _p, _p, C.c_size_t, C.c_int32)

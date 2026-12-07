@@ -364,6 +364,18 @@ describe('images', () => {
     assert.match(text, /\/Width 64 \/Height 32/);
   });
 
+  it('embeds a PNG with alpha as an image plus a soft mask, and qpdf can decode it', () => {
+    // 4x2 RGBA, alpha 40, 100, 160, 220 across each row.
+    const png = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000002749444154789c63606038a161c37022a582e1c4822d0c27ee3030a4000552800229408194137700d5920eb1363860360000000049454e44ae426082',
+      'hex',
+    );
+    const path = checked('png.pdf', render((d) => d.addPng(png, 64)));
+    const text = readFileSync(path).toString('latin1');
+    assert.match(text, /\/Width 4 \/Height 2/);
+    assert.match(text, /\/SMask/);
+  });
+
   it('accepts a Uint8Array as well as a Buffer', () => {
     checked('image_u8.pdf', render((d) => d.addRawImage(4, 4, 1, new Uint8Array(16), 40)));
   });
@@ -384,6 +396,8 @@ describe('images', () => {
       assert.throws(() => doc.addRawImage(4, 4, 3, new Uint8Array(5), 40), (e) => e instanceof PdfError && e.code === -4);
       assert.throws(() => doc.addRawImage(4, 4, 1, new Uint8Array(16), 0), PdfError);
       assert.throws(() => doc.addJpeg(Buffer.from('not a jpeg'), 40), PdfError);
+      assert.throws(() => doc.addPng(Buffer.from('not a png'), 40), (e) => e instanceof PdfError && e.code === -4);
+      assert.throws(() => doc.addPng('png', 40), TypeError);
       assert.throws(() => doc.addRawImage(-1, 4, 1, new Uint8Array(16), 40), RangeError);
       assert.throws(() => doc.addRawImage(4, 4, 1, 'pixels', 40), TypeError);
     } finally {

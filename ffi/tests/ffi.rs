@@ -88,6 +88,10 @@ fn errors_are_codes_with_messages_not_panics() {
         assert_eq!(pdfgen_doc_add_image_raw(doc, 2, 2, 4, px.as_ptr(), px.len(), 50.0), PDFGEN_ERR_ARG);
         assert_eq!(pdfgen_doc_add_image_jpeg(doc, b"nope".as_ptr(), 4, 50.0), PDFGEN_ERR_CORE);
         assert_eq!(pdfgen_doc_add_image_jpeg(doc, ptr::null(), 4, 50.0), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_image_png(doc, b"nope".as_ptr(), 4, 50.0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("bad png"), "{}", last_error());
+        assert_eq!(pdfgen_doc_add_image_png(doc, ptr::null(), 4, 50.0), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_image_png(doc, b"nope".as_ptr(), 4, f32::NAN), PDFGEN_ERR_ARG);
 
         // Table row wider than the table: accepted when building, rejected at render.
         let w = [50.0f32];
@@ -186,6 +190,26 @@ fn jpeg_through_the_c_abi() {
         let bytes = render(doc);
         pdfgen_doc_free(doc);
         qpdf_check("ffi_jpeg.pdf", &bytes);
+    }
+}
+
+/// 4x2 RGBA PNG, alpha 40, 100, 160, 220 across each row.
+const PNG_HEX: &str = "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000002749444154789c63606038a161c37022a582e1c4822d0c27ee3030a4000552800229408194137700d5920eb1363860360000000049454e44ae426082";
+
+fn rgba_png() -> Vec<u8> {
+    (0..PNG_HEX.len()).step_by(2).map(|i| u8::from_str_radix(&PNG_HEX[i..i + 2], 16).unwrap()).collect()
+}
+
+#[test]
+fn png_with_alpha_through_the_c_abi() {
+    let v = rgba_png();
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_image_png(doc, v.as_ptr(), v.len(), 64.0), PDFGEN_OK, "{}", last_error());
+        let bytes = render(doc);
+        pdfgen_doc_free(doc);
+        qpdf_check("ffi_png.pdf", &bytes);
+        assert!(bytes.windows(6).any(|w| w == b"/SMask"), "alpha must become a soft mask");
     }
 }
 

@@ -69,6 +69,9 @@ export const n = {
   pdfgen_doc_add_image_jpeg: lib.func(
     'int pdfgen_doc_add_image_jpeg(void *doc, const uint8_t *data, size_t len, float width_pt)',
   ),
+  pdfgen_doc_add_image_png: lib.func(
+    'int pdfgen_doc_add_image_png(void *doc, const uint8_t *data, size_t len, float width_pt)',
+  ),
   pdfgen_doc_add_svg: lib.func('int pdfgen_doc_add_svg(void *doc, const uint8_t *data, size_t len, float width_pt)'),
   pdfgen_doc_name_font: lib.func('int pdfgen_doc_name_font(void *doc, const char *name, int font)'),
   pdfgen_doc_add_html: lib.func('int pdfgen_doc_add_html(void *doc, const uint8_t *html, size_t len, int flags)'),

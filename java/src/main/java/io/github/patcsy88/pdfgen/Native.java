@@ -69,6 +69,7 @@ final class Native {
     private final MethodHandle docAddPageBreak;
     private final MethodHandle docAddImageRaw;
     private final MethodHandle docAddImageJpeg;
+    private final MethodHandle docAddImagePng;
     private final MethodHandle docAddSvg;
     private final MethodHandle docNameFont;
     private final MethodHandle docAddHtml;
@@ -130,6 +131,8 @@ final class Native {
         docAddImageRaw = handle("pdfgen_doc_add_image_raw", FunctionDescriptor.of(
                 JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_LONG, JAVA_FLOAT));
         docAddImageJpeg = handle("pdfgen_doc_add_image_jpeg",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, JAVA_FLOAT));
+        docAddImagePng = handle("pdfgen_doc_add_image_png",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, JAVA_FLOAT));
         docAddSvg = handle("pdfgen_doc_add_svg",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, JAVA_FLOAT));
@@ -335,6 +338,14 @@ final class Native {
     int docAddImageJpeg(MemorySegment doc, MemorySegment data, long len, float widthPt) {
         try {
             return (int) docAddImageJpeg.invokeExact(doc, data, len, widthPt);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddImagePng(MemorySegment doc, MemorySegment data, long len, float widthPt) {
+        try {
+            return (int) docAddImagePng.invokeExact(doc, data, len, widthPt);
         } catch (Throwable t) {
             throw rethrow(t);
         }

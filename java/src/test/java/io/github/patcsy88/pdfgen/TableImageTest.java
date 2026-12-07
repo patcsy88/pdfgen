@@ -120,6 +120,17 @@ public class TableImageTest {
     }
 
     @Test
+    public void pngWithAlphaBecomesAnImageWithASoftMask() throws Exception {
+        // 4x2 RGBA, alpha 40, 100, 160, 220 across each row.
+        byte[] png = java.util.HexFormat.of().parseHex(
+                "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000002749444154789c63606038a161c37022a582e1c4822d0c27ee3030a4000552800229408194137700d5920eb1363860360000000049454e44ae426082");
+        Path path = checked("png.pdf", render(d -> d.addPng(png, 64)));
+        String text = new String(Files.readAllBytes(path), StandardCharsets.ISO_8859_1);
+        assertTrue(text.contains("/Width 4 /Height 2"));
+        assertTrue(text.contains("/SMask"));
+    }
+
+    @Test
     public void rejectsInvalidImagesWithTheNativeMessage() {
         try (PdfDocument doc = new PdfDocument()) {
             PdfException bad = expectThrows(PdfException.class, () -> doc.addRawImage(4, 4, 2, new byte[32], 40));
@@ -128,6 +139,10 @@ public class TableImageTest {
             assertEquals(size.code(), -4);
             expectThrows(PdfException.class, () -> doc.addRawImage(4, 4, 1, new byte[16], 0));
             expectThrows(PdfException.class, () -> doc.addJpeg("not a jpeg".getBytes(StandardCharsets.UTF_8), 40));
+            PdfException notPng = expectThrows(PdfException.class,
+                    () -> doc.addPng("not a png".getBytes(StandardCharsets.UTF_8), 40));
+            assertEquals(notPng.code(), -4);
+            expectThrows(NullPointerException.class, () -> doc.addPng(null, 40));
             expectThrows(IllegalArgumentException.class, () -> doc.addRawImage(-1, 4, 1, new byte[16], 40));
             expectThrows(NullPointerException.class, () -> doc.addRawImage(4, 4, 1, null, 40));
         }

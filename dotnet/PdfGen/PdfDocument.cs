@@ -873,6 +873,23 @@ public sealed class PdfDocument : IDisposable
     }
 
     /// <summary>
+    /// Adds a PNG, <paramref name="widthPt"/> points wide; the height follows its aspect ratio. Any colour type and
+    /// bit depth is accepted. An alpha channel or a <c>tRNS</c> chunk becomes a soft mask. A file that is not a PNG
+    /// the engine can read throws <see cref="PdfException"/> (code -4) and the document is unchanged; a
+    /// <paramref name="widthPt"/> that is not finite and above 0 throws <see cref="PdfException"/> with code -3.
+    /// </summary>
+    public PdfDocument AddPng(byte[] png, float widthPt)
+    {
+        ArgumentNullException.ThrowIfNull(png);
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_add_image_png(Handle, png, (UIntPtr)png.Length, widthPt));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
     /// Adds an SVG as vector graphics, <paramref name="widthPt"/> points wide; the height follows its aspect ratio.
     /// <paramref name="svg"/> is UTF-8 SVG text. It is parsed now: a document outside the supported subset (see the
     /// README), malformed XML or one over the limits throws <see cref="PdfException"/> (code -4) whose message has

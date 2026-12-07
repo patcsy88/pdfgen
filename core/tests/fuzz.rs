@@ -290,6 +290,7 @@ fn random_documents_render_to_valid_pdfs_or_documented_errors() {
                     Error::BadDimension(_) => "BadDimension",
                     Error::BadImageData(_) => "BadImageData",
                     Error::BadJpeg(_) => "BadJpeg",
+                    Error::BadPng(_) => "BadPng",
                     Error::TooLarge(_) => "TooLarge",
                     Error::BadFont(_) => "BadFont",
                     Error::BadAnnotation(_) => "BadAnnotation",

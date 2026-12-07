@@ -67,6 +67,9 @@ internal static partial class Native
     internal static extern int pdfgen_doc_add_image_jpeg(IntPtr doc, byte[] data, UIntPtr len, float widthPt);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_image_png(IntPtr doc, byte[] data, UIntPtr len, float widthPt);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int pdfgen_doc_add_svg(IntPtr doc, byte[] data, UIntPtr len, float widthPt);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_name_font(IntPtr doc, IntPtr utf8Name, int font);

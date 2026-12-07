@@ -13,6 +13,7 @@ mod fontdata;
 mod forms;
 mod html;
 mod icc;
+mod png;
 mod svg;
 mod tagged;
 mod truetype;
@@ -235,6 +236,8 @@ pub enum Error {
     BadImageData(String),
     /// JPEG stream could not be parsed or uses an unsupported colour model.
     BadJpeg(String),
+    /// PNG stream could not be parsed or uses an unsupported feature.
+    BadPng(String),
     /// Table has no columns, or a row has more cells than columns.
     BadTable(String),
     /// A table row is taller than a full page, or taller than a page together with the table header.
@@ -322,6 +325,7 @@ impl fmt::Display for Error {
         match self {
             Error::BadImageData(m) => write!(f, "bad image data: {m}"),
             Error::BadJpeg(m) => write!(f, "bad jpeg: {m}"),
+            Error::BadPng(m) => write!(f, "bad png: {m}"),
             Error::BadTable(m) => write!(f, "bad table: {m}"),
             Error::RowTooTall => write!(f, "table row taller than a page (together with the header)"),
             Error::BadDimension(m) => write!(f, "bad dimension: {m}"),
@@ -731,6 +735,8 @@ pub struct Image {
     width: u32,
     height: u32,
     data: ImageData,
+    /// One byte per pixel, drawn as a soft mask. `None` when the image is opaque.
+    alpha: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -744,13 +750,13 @@ impl Image {
     /// 8-bit RGB, row-major, `width * height * 3` bytes.
     pub fn rgb(width: u32, height: u32, data: Vec<u8>) -> Result<Image, Error> {
         check_len(width, height, 3, data.len())?;
-        Ok(Image { width, height, data: ImageData::Rgb(data) })
+        Ok(Image { width, height, data: ImageData::Rgb(data), alpha: None })
     }
 
     /// 8-bit grayscale, row-major, `width * height` bytes.
     pub fn gray(width: u32, height: u32, data: Vec<u8>) -> Result<Image, Error> {
         check_len(width, height, 1, data.len())?;
-        Ok(Image { width, height, data: ImageData::Gray(data) })
+        Ok(Image { width, height, data: ImageData::Gray(data), alpha: None })
     }
 
     /// 8-bit baseline/progressive JPEG, embedded unchanged. Gray and RGB only.
@@ -759,7 +765,16 @@ impl Image {
         if components != 1 && components != 3 {
             return Err(Error::BadJpeg(format!("{components} components unsupported")));
         }
-        Ok(Image { width, height, data: ImageData::Jpeg { bytes, components } })
+        Ok(Image { width, height, data: ImageData::Jpeg { bytes, components }, alpha: None })
+    }
+
+    /// A PNG of any colour type and bit depth, Adam7 interlacing included, decoded to 8-bit gray or RGB. An alpha
+    /// channel or a `tRNS` chunk becomes a soft mask; an image that turns out opaque has none. Gamma, colour profile
+    /// and animation chunks are ignored.
+    pub fn png(bytes: &[u8]) -> Result<Image, Error> {
+        let d = png::decode(bytes)?;
+        let data = if d.gray { ImageData::Gray(d.pixels) } else { ImageData::Rgb(d.pixels) };
+        Ok(Image { width: d.width, height: d.height, data, alpha: d.alpha })
     }
 
     pub fn width(&self) -> u32 {
@@ -2706,10 +2721,11 @@ impl<'a> Layout<'a> {
         self.note_here(self.last(), self.y);
         // Every block owns its own `Image`, so a pointer-identity lookup never hits: one XObject per block.
         self.images.push(img);
-        self.image_bytes += match &img.data {
-            ImageData::Rgb(d) | ImageData::Gray(d) => d.len(),
-            ImageData::Jpeg { bytes, .. } => bytes.len(),
-        };
+        self.image_bytes += img.alpha.as_ref().map_or(0, Vec::len)
+            + match &img.data {
+                ImageData::Rgb(d) | ImageData::Gray(d) => d.len(),
+                ImageData::Jpeg { bytes, .. } => bytes.len(),
+            };
         let idx = self.images.len() - 1;
         let y = self.y - h;
         self.cur().images.push(idx);
@@ -2902,7 +2918,17 @@ impl<'a> Layout<'a> {
         // used (Type0, CIDFont, descriptor, FontFile2, ToUnicode), then (content, page) pairs.
         let nobuiltin = self.pdfa || self.ua;
         let first_image = if nobuiltin { 3usize } else { 11 };
-        let first_font = first_image + self.images.len();
+        // An image with an alpha plane takes a second object, its soft mask, right after it.
+        let image_ids: Vec<usize> = self
+            .images
+            .iter()
+            .scan(first_image, |next, img| {
+                let id = *next;
+                *next += 1 + img.alpha.is_some() as usize;
+                Some(id)
+            })
+            .collect();
+        let first_font = first_image + self.images.iter().map(|i| 1 + i.alpha.is_some() as usize).sum::<usize>();
         let first_page = first_font + 5 * self.fonts.iter().filter(|f| f.referenced).count();
         let mut w = Writer::new();
 
@@ -2994,7 +3020,7 @@ impl<'a> Layout<'a> {
         for &f in builtin {
             write_builtin_font(&mut w, f, 3 + f.index(), 7 + f.index());
         }
-        for (i, img) in self.images.iter().enumerate() {
+        for (img, &id) in self.images.iter().zip(&image_ids) {
             let (cs, filter, data) = match &img.data {
                 ImageData::Rgb(d) => ("DeviceRGB", "FlateDecode", deflate(d)),
                 ImageData::Gray(d) => ("DeviceGray", "FlateDecode", deflate(d)),
@@ -3004,11 +3030,20 @@ impl<'a> Layout<'a> {
                     bytes.clone(),
                 ),
             };
+            let smask = if img.alpha.is_some() { format!(" /SMask {} 0 R", id + 1) } else { String::new() };
             let dict = format!(
-                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{} /BitsPerComponent 8 /Filter /{} /Length {} >>",
-                img.width, img.height, cs, filter, data.len()
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{} /BitsPerComponent 8 /Filter /{} /Length {}{} >>",
+                img.width, img.height, cs, filter, data.len(), smask
             );
-            w.stream(first_image + i, dict, data);
+            w.stream(id, dict, data);
+            if let Some(a) = &img.alpha {
+                let data = deflate(a);
+                let dict = format!(
+                    "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+                    img.width, img.height, data.len()
+                );
+                w.stream(id + 1, dict, data);
+            }
         }
         let mut fonts: String = builtin.iter().map(|f| format!("/F{} {} 0 R ", f.index() + 1, 3 + f.index())).collect();
         // Subsets are charged against the cap too: hinting tables and glyph data are copied from the file, and a
@@ -3056,7 +3091,7 @@ impl<'a> Layout<'a> {
             let cid = first_page + 2 * i;
             let data = deflate(&p.content);
             w.stream(cid, format!("<< /Filter /FlateDecode /Length {} >>", data.len()), data);
-            let xo: String = p.images.iter().map(|&k| format!("/Im{} {} 0 R ", k + 1, first_image + k)).collect();
+            let xo: String = p.images.iter().map(|&k| format!("/Im{} {} 0 R ", k + 1, image_ids[k])).collect();
             let gsres = if p.gs.is_empty() {
                 String::new()
             } else {

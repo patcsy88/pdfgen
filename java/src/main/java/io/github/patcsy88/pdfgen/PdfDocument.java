@@ -699,6 +699,27 @@ public final class PdfDocument extends NativeHandle {
     }
 
     /**
+     * Adds a PNG, {@code widthPt} points wide; the height follows its aspect ratio. Any colour type and bit depth is
+     * accepted. An alpha channel or a {@code tRNS} chunk becomes a soft mask. The bytes are copied.
+     *
+     * @throws NullPointerException if {@code png} is null
+     * @throws PdfException with code -3 if {@code widthPt} is not finite and above 0, with code -4 for a file that
+     *     is not a PNG the engine can read
+     */
+    public PdfDocument addPng(byte[] png, float widthPt) {
+        if (png == null) {
+            throw new NullPointerException("png must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment data = arena.allocateFrom(ValueLayout.JAVA_BYTE, png);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddImagePng(h.handle, data, png.length, widthPt));
+            }
+        }
+        return this;
+    }
+
+    /**
      * Adds an SVG as vector graphics, {@code widthPt} points wide; the height follows its aspect ratio. {@code svg}
      * is UTF-8 SVG text and is copied. It is parsed now: a document outside the supported subset (see the README),
      * malformed XML or one over the limits throws {@link PdfException} with code -4 whose message has the line and

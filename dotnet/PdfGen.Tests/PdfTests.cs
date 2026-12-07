@@ -77,6 +77,21 @@ public class PdfTests
         Assert.True(PageCount(path) >= 3);
     }
 
+    // 4x2 RGBA, alpha 40, 100, 160, 220 across each row.
+    private static readonly byte[] RgbaPng = Convert.FromHexString(
+        "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000002749444154789c63606038a161c37022a582e1c4822d0c27ee3030a4000552800229408194137700d5920eb1363860360000000049454e44ae426082");
+
+    [Fact]
+    public void PngWithAlphaBecomesAnImageWithASoftMask()
+    {
+        using var doc = new PdfDocument();
+        doc.AddPng(RgbaPng, 64f);
+        var path = CheckValid("dotnet_png.pdf", doc.Render());
+        var text = Encoding.Latin1.GetString(File.ReadAllBytes(path));
+        Assert.Contains("/Width 4 /Height 2", text);
+        Assert.Contains("/SMask", text);
+    }
+
     [Fact]
     public void SaveWritesTheSameBytesAsRender()
     {
@@ -112,6 +127,9 @@ public class PdfTests
         Assert.Equal(-3, ex.Code);
 
         ex = Assert.Throws<PdfException>(() => doc.AddJpeg(new byte[] { 1, 2, 3, 4 }, 50f));
+        Assert.Equal(-4, ex.Code);
+
+        ex = Assert.Throws<PdfException>(() => doc.AddPng(new byte[] { 1, 2, 3, 4 }, 50f));
         Assert.Equal(-4, ex.Code);
 
         // Too many cells for the table is detected at render time.

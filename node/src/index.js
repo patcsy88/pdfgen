@@ -713,6 +713,18 @@ export class PdfDocument {
   }
 
   /**
+   * Adds a PNG, `widthPt` points wide; the height follows its aspect ratio. Any colour type and bit depth is
+   * accepted. An alpha channel or a `tRNS` chunk becomes a soft mask. A file that is not a PNG the engine can read
+   * throws a `PdfError` (code -4) and the document is unchanged; a `widthPt` that is not finite and above 0 throws
+   * a `PdfError` with code -3.
+   */
+  addPng(png, widthPt) {
+    if (!(png instanceof Uint8Array)) throw new TypeError('png must be a Buffer or Uint8Array');
+    check(n.pdfgen_doc_add_image_png(this.#h, png, typedArrayLength.call(png), widthPt));
+    return this;
+  }
+
+  /**
    * Adds an SVG as vector graphics, `widthPt` points wide; the height follows its aspect ratio. `svg` is UTF-8 SVG
    * text: a string (encoded here; one with a lone surrogate throws a `TypeError`), a `Buffer` or a `Uint8Array`.
    * The text is parsed now: a document outside the supported subset (see the README), malformed XML or one over
