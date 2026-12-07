@@ -242,7 +242,8 @@ The default page is A4 (595 x 842 pt) with 50 pt margins; see Page size and marg
 take 8-bit pixels; `Image::jpeg` embeds a baseline or progressive gray/RGB JPEG
 unchanged (CMYK is rejected). `Image::png` takes a PNG of any colour type and bit depth (Adam7 included), decodes it to
 8-bit gray or RGB, and turns an alpha channel or a `tRNS` chunk into a soft mask (an image that turns out opaque has
-none); gamma, colour profile and animation chunks are ignored, and a file over 100 Mpx is `Error::BadPng`.
+none); gamma, colour profile and animation chunks are ignored. A file over 100 Mpx, or one whose inflated scanline data
+would pass 256 MiB, is `Error::BadPng`.
 
 ### Text and fonts
 
@@ -338,7 +339,7 @@ limits.max_content_bytes = 8 << 20;
 doc.set_limits(limits)?;
 ```
 
-The JPEG and PNG pixel cap (100 Mpx) is not configurable.
+The JPEG and PNG pixel cap (100 Mpx) and the PNG inflated-data cap (256 MiB) are not configurable.
 
 ### Metadata
 
