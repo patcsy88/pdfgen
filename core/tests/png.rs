@@ -1,6 +1,8 @@
 //! `Image::png`: decoded pixels and soft masks as they land in the PDF, and what the decoder refuses.
 //! PNGs are built here with a small encoder (stored zlib via `miniz_oxide`, all five filters, Adam7).
 
+mod common;
+
 use lopdf::{Dictionary, Object};
 use pdfgen_core::{Document, Error, Image};
 use std::path::PathBuf;
@@ -586,4 +588,52 @@ fn rgba_16_bit_and_gray_alpha_8_bit() {
     p.rows = vec![vec![10, 200, 20, 0]];
     let (_, _, cs, data, mask) = only(vec![Image::png(&p.encode(&[])).unwrap()]);
     assert_eq!((cs.as_str(), data, mask.unwrap()), ("DeviceGray", vec![10, 20], vec![200, 0]));
+}
+
+/// Replaces `from` with `to` (the same length, so the xref stays valid) in the first place it occurs.
+fn patch(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let at = bytes.windows(from.len()).position(|w| w == from.as_bytes()).unwrap_or_else(|| panic!("{from} not in the file"));
+    let mut out = bytes.to_vec();
+    out[at..at + from.len()].copy_from_slice(to.as_bytes());
+    out
+}
+
+#[test]
+fn a_soft_mask_is_walked_against_its_arlington_model() {
+    let mut p = Png::new(2, 2, 8, 6);
+    p.rows = rows8(2, 2, 4, |x, y, c| if c == 3 { (x * 100 + y * 50) as u8 } else { pix(x, y, c) });
+    let pdf = render(vec![Image::png(&p.encode(&[])).unwrap()]);
+    assert!(pdf.windows(6).any(|w| w == b"/SMask"), "the PNG has a soft mask");
+    assert_eq!(common::arlington_errors(&pdf), Vec::<String>::new());
+
+    // The mask is an image of its own with a model (`XObjectImageSoftMask`): a wrong value in it is reported.
+    for (from, to, expect) in [
+        ("/ColorSpace /DeviceGray", "/ColorSpace /DeviceGrax", "ColorSpace"),
+        ("/ColorSpace /DeviceGray /BitsPerComponent 8", "/ColorSpace /DeviceGray /BitsPerComponent 7", "BitsPerComponent"),
+    ] {
+        let errs = common::arlington_errors(&patch(&pdf, from, to));
+        assert!(errs.iter().any(|e| e.contains("/SMask") && e.contains(expect)), "patching `{from}` should be reported in the soft mask ({expect}); got {errs:?}");
+    }
+
+    // `SMaskInData` above 0 says the mask comes from the image's own data, so an `SMask` beside it is a violation;
+    // 0 is allowed, and so is no `SMaskInData` at all (the check above).
+    for (value, ok) in [(0, true), (1, false)] {
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let id = doc
+            .objects
+            .iter()
+            .find(|(_, o)| matches!(o, Object::Stream(s) if s.dict.has(b"SMask")))
+            .map(|(id, _)| *id)
+            .expect("an image with an SMask");
+        let Some(Object::Stream(s)) = doc.objects.get_mut(&id) else { unreachable!() };
+        s.dict.set("SMaskInData", Object::Integer(value));
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        let errs = common::arlington_errors(&out);
+        assert_eq!(errs.is_empty(), ok, "SMaskInData {value} beside an SMask: {errs:?}");
+        if !ok {
+            assert!(errs.iter().any(|e| e.contains("SMask")), "{errs:?}");
+        }
+    }
 }

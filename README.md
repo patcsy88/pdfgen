@@ -1405,10 +1405,8 @@ Limits, so "passes" isn't read as "certified":
 
 - **Model subset:** only the Arlington models reachable from objects this
   writer emits are vendored. A new object kind fails the check until its model is
-  added (`ExtGState` was, for SVG opacity; the annotation, widget, field and appearance models, for annotations and forms).
-- **Soft masks:** the `XObjectImageSoftMask` model is not vendored, so the soft mask of a PNG with transparency is not
-  checked against Arlington. Those files are checked by `qpdf --check` (`core/tests/png.rs` and the randomised PNG test)
-  and, in PDF/A-4 mode, by veraPDF (`corpus_png_images_with_soft_masks`).
+  added (`ExtGState` was, for SVG opacity; the annotation, widget, field and appearance models, for annotations and forms;
+  `XObjectImageSoftMask`, for the soft mask of a PNG with transparency).
 - **Arlington's own scope:** Arlington doesn't cover every prose rule in ISO
   32000-2.
 - **Operator table:** written from the standard's operator summary, not checked

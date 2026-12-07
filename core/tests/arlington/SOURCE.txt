@@ -49,3 +49,8 @@ ArrayOfDescendantFonts.tsv and ArrayOfCIDGlyphMetricsW.tsv were added for custom
 descendant and descriptor, the font file, the `ToUnicode` map and the glyph widths); like the others they are the unmodified
 files from the same commit (approved by the owner). The models they link to for keys this crate never writes (CFF and
 Type 1 CID fonts, CMap streams, CID-to-GID maps, character collections, the other font file formats) are not included.
+XObjectImageSoftMask.tsv was added for PNG images with transparency (the `/SMask` of an image); like the others it is the
+unmodified file from the same commit (approved by the owner), fetched from
+https://raw.githubusercontent.com/pdf-association/arlington-pdf-model/cdc485e4238c55bbd6204f6fda31997245d54b71/tsv/latest/XObjectImageSoftMask.tsv
+(sha256 4c326d790a61d13f2b24bf7eae7c813b3bfe3b2a49b453fa9d4abaa318a7713e). The models it links to for keys this crate never
+writes (the file specification, the filter parameters, the gray colour space array) are not included.

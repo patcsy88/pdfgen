@@ -33,15 +33,10 @@ fn external_pdfs_are_conformant() {
     for p in &pdfs {
         let name = p.file_name().unwrap().to_string_lossy();
         let bytes = std::fs::read(p).unwrap();
-        // The vendored Arlington subset has no model for a soft mask (`XObjectImageSoftMask`), and its evaluator cannot
-        // decide the `SMask` row of `XObjectImage`, so a file that has one is not walked against it. The wrapper tests
-        // require `qpdf --check` for every file they write, and the content-stream check still runs. `fuzz.rs` does the
-        // same for the PNGs it renders.
-        let soft = bytes.windows(6).any(|w| w == b"/SMask");
-        let mut errs = if soft { Vec::new() } else { common::arlington_errors(&bytes) };
+        let mut errs = common::arlington_errors(&bytes);
         errs.extend(common::content::content_errors(&bytes));
         if errs.is_empty() {
-            println!("ok {name}{}", if soft { " (soft mask: not walked against Arlington)" } else { "" });
+            println!("ok {name}");
         } else {
             failures.push(format!("{name}: {} violation(s)\n    {}", errs.len(), errs.join("\n    ")));
         }

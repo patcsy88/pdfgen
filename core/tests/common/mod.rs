@@ -492,6 +492,12 @@ impl<'a> Cx<'a> {
             }
             ("fn:IsPresent", 1) => match &args[0] {
                 E::Atom(a) if !a.starts_with('@') => V::B(self.resolve(a).is_some()),
+                // `fn:IsPresent(@Key>0)` says the key is there and the comparison holds. A key that is absent and has no
+                // default (`SMaskInData` of an image) makes the comparison indeterminate, but it is not present.
+                cond @ E::Bin(_, l, _) => match self.ev(cond)? {
+                    V::U if matches!(&**l, E::Atom(a) if a.starts_with('@') && self.resolve(a).is_none()) => V::B(false),
+                    v => v,
+                },
                 cond => self.ev(cond)?,
             },
             ("fn:IsPresent", 2) => match self.resolve(self.key_path(&args[0])?) {

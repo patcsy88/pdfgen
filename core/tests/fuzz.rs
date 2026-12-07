@@ -561,11 +561,11 @@ fn mutated_pngs_never_panic_and_embed_validly() {
             Err(_) => failures.push(format!("{ctx}: render panicked")),
             Ok(Err(e)) => failures.push(format!("{ctx}: render failed {e:?}")),
             Ok(Ok(bytes)) => {
-                // The vendored Arlington subset has no model for a soft mask (`XObjectImageSoftMask`), so a file that
-                // has one is not walked against it; `qpdf --check` takes its place here and veraPDF covers it in pdfa.rs.
+                // A soft mask is walked against its Arlington model like the rest; `qpdf --check` also decodes it, so it
+                // runs on every checked file that has one, and veraPDF covers it in pdfa.rs.
                 let soft = bytes.windows(6).any(|w| w == b"/SMask");
                 if accepted % 10 == 1 {
-                    let mut errs = if soft { Vec::new() } else { common::arlington_errors(&bytes) };
+                    let mut errs = common::arlington_errors(&bytes);
                     errs.extend(common::content::content_errors(&bytes));
                     if soft || accepted % 20 == 1 {
                         if let Err(e) = qpdf_check(&bytes, &format!("png-{seed}-{i}")) {
