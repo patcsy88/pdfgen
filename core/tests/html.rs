@@ -1213,19 +1213,42 @@ fn bad_images_are_refused_with_their_line() {
 
 #[test]
 fn quoted_input_in_an_error_message_cannot_add_a_line() {
-    // Each message starts with `line N:`; a line feed from a character reference, a selector or an XML declaration
-    // must not put a forged `line 9:` of its own in it.
+    // Each message starts with `line N:`. A character reference turns into a real line feed, a C1 control or a line
+    // separator, and none of what the adapters quote may reach the message as it is: a forged `line 9:` must not
+    // become a line of its own, whichever code quotes it.
+    fn clean(m: &str) {
+        assert!(!m.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}'), "{m:?}");
+        assert_eq!(m.lines().count(), 1, "{m:?}");
+    }
     let m = bad("<img src=\"x&#10;line 9: forged\">");
     assert!(m.starts_with("line 1:") && m.contains("x\\nline 9: forged"), "{m:?}");
-    assert_eq!(m.lines().count(), 1, "{m:?}");
+    clean(&m);
+    // A line separator, which Python's `splitlines` and a multi-line JavaScript regex also break on.
+    let m = bad("<img src=\"x&#x2028;line 9: forged\">");
+    assert!(m.starts_with("line 1:") && m.contains("x\\u{2028}line 9: forged"), "{m:?}");
+    clean(&m);
+    // A selector, with the line it is on.
     let m = bad("<style>p { font-size: 12pt }\ndiv\np { color: red }</style>");
     assert!(m.starts_with("line 2:") && m.contains("div\\np"), "{m:?}");
-    assert_eq!(m.lines().count(), 1, "{m:?}");
-    // The SVG parser has its own copy of the quoting: an encoding name with a line feed in it.
+    clean(&m);
+    // A C1 control (U+0085, next line) in an at-rule name, which no quoting helper touches.
+    let m = bad("<style>@a\u{85}b { }</style>");
+    assert!(m.starts_with("line 1:") && m.contains("@a\\u{85}b"), "{m:?}");
+    clean(&m);
+    // SVG: an encoding name in an XML declaration, a value in an inline <svg>, and a value given to `Svg::parse`.
     let svg = b64(b"<?xml version=\"1.0\" encoding=\"a\nline 9: forged\"?><svg viewBox=\"0 0 1 1\"/>");
     let m = bad(&format!("<img src=\"data:image/svg+xml;base64,{svg}\">"));
-    assert!(m.contains("a\\nline 9: forged"), "{m:?}");
-    assert_eq!(m.lines().count(), 1, "{m:?}");
+    assert!(m.starts_with("line 1:") && m.contains("a\\nline 9: forged"), "{m:?}");
+    clean(&m);
+    let m = bad("<svg viewBox=\"0 0 1 1\"><rect width=\"1\" height=\"1\" fill=\"x&#10;line 9: forged\"/></svg>");
+    assert!(m.starts_with("line 1:") && m.contains("x\\nline 9: forged"), "{m:?}");
+    clean(&m);
+    let m = match Svg::parse(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\" width=\"x&#10;line 9: forged\"/>") {
+        Err(Error::BadSvg(m)) => m,
+        other => panic!("expected BadSvg, got {other:?}"),
+    };
+    assert!(m.contains("x\\nline 9: forged"), "{m:?}");
+    clean(&m);
 }
 
 #[test]

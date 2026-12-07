@@ -16,6 +16,7 @@ mod convert;
 mod css;
 mod tokenize;
 
+use crate::snippet::escaped;
 use crate::{Document, Error, FontId, HtmlOptions};
 
 /// Most names [`Document::name_font`] accepts per document.
@@ -59,8 +60,8 @@ pub(crate) fn name_font(doc: &mut Document, name: &str, font: FontId) -> Result<
 }
 
 pub(crate) fn add_html(doc: &mut Document, html: &str, options: &HtmlOptions) -> Result<(), Error> {
-    let tree = tokenize::parse(html).map_err(Error::BadHtml)?;
-    let out = convert::convert(doc, &tree, options).map_err(Error::BadHtml)?;
+    let tree = tokenize::parse(html).map_err(|m| Error::BadHtml(escaped(m)))?;
+    let out = convert::convert(doc, &tree, options).map_err(|m| Error::BadHtml(escaped(m)))?;
     // Everything below cannot fail: the page is valid, and the new entries only need their block indices moved.
     let base = doc.blocks.len();
     let page = out.doc;

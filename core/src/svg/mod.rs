@@ -13,6 +13,7 @@ mod xml;
 pub(crate) use emit::opacity;
 pub(crate) use value::Matrix;
 
+use crate::snippet::escaped;
 use crate::Error;
 use std::sync::Arc;
 
@@ -47,8 +48,8 @@ impl Svg {
         if data.len() > MAX_SVG_BYTES {
             return Err(Error::BadSvg(format!("the svg is {} bytes, more than {MAX_SVG_BYTES}", data.len())));
         }
-        let root = xml::parse(data, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS).map_err(Error::BadSvg)?;
-        let doc = build::build(&root).map_err(Error::BadSvg)?;
+        let root = xml::parse(data, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS).map_err(|m| Error::BadSvg(escaped(m)))?;
+        let doc = build::build(&root).map_err(|m| Error::BadSvg(escaped(m)))?;
         Ok(Svg { doc: Arc::new(doc) })
     }
 
