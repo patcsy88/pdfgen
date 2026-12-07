@@ -98,6 +98,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y qpdf
       - run: cargo build --release -p ffi --locked
       - run: dotnet test dotnet/
+      - run: PDFGEN_CHECK_DIR=dotnet/PdfGen.Tests/bin/Debug/net10.0 cargo test -p pdfgen-core --test external_pdfs --locked
 
   node:
     name: Node.js wrapper (${{ matrix.node }})
