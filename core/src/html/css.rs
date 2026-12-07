@@ -64,6 +64,7 @@
 //! Errors are `line N: ...` where `N` is `first_line` plus the line within the CSS text.
 //! The parsers are iterative, linear, and never panic on any input.
 
+use crate::snippet::short;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -253,14 +254,6 @@ fn trim_css(s: &str) -> &str {
 
 fn newlines(b: &[u8]) -> usize {
     b.iter().filter(|&&c| c == b'\n').count()
-}
-
-/// Truncates a snippet for an error message.
-fn short(s: &str) -> String {
-    match s.char_indices().nth(40) {
-        Some((i, _)) => format!("{}...", &s[..i]),
-        None => s.to_string(),
-    }
 }
 
 /// Replaces every comment by spaces (newlines kept), so offsets and lines are unchanged.

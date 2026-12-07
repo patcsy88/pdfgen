@@ -54,6 +54,7 @@
 //! Every node's `parent` is smaller than its own index, so a depth-first walk needs only a
 //! `Vec` stack of indices.
 
+use crate::snippet::short;
 use std::borrow::Cow;
 
 /// Deepest element nesting accepted (a void element or `<svg>` counts as a level).
@@ -220,14 +221,6 @@ fn is_void(name: &str) -> bool {
 
 fn newlines(b: &[u8]) -> usize {
     b.iter().filter(|&&c| c == b'\n').count()
-}
-
-/// Truncates a name or snippet for an error message.
-fn short(s: &str) -> String {
-    match s.char_indices().nth(40) {
-        Some((i, _)) => format!("{}...", &s[..i]),
-        None => s.to_string(),
-    }
 }
 
 fn trim_ws(mut b: &[u8]) -> &[u8] {

@@ -14,6 +14,7 @@ mod forms;
 mod html;
 mod icc;
 mod png;
+mod snippet;
 mod svg;
 mod tagged;
 mod truetype;

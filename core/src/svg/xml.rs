@@ -8,6 +8,7 @@
 //! The returned tree is at most `max_depth` deep; dropping it recurses to that
 //! depth, so callers should keep `max_depth` small (the SVG limit is 32).
 
+use crate::snippet::short;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -81,14 +82,6 @@ fn is_name_start(c: u8) -> bool {
 
 fn is_name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':') || c >= 0x80
-}
-
-/// Truncates a name for an error message.
-fn short(s: &str) -> String {
-    match s.char_indices().nth(40) {
-        Some((i, _)) => format!("{}...", &s[..i]),
-        None => s.to_string(),
-    }
 }
 
 fn split_qname(n: &str) -> Option<(Option<&str>, &str)> {

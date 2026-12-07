@@ -28,6 +28,7 @@
 use super::css::{self, Display, Sheet, Style};
 use super::tokenize::{self, Kind, Node, Tree, ROOT};
 use crate::{check_anchor_name, check_language, check_meta_text, Block, Document, Error, Field, FieldKind, Font, FontId, FontRef, HtmlOptions, Image, Link, Svg, Table};
+use crate::snippet::short;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -121,15 +122,6 @@ fn is_ws(c: char) -> bool {
 
 fn blank(s: &str) -> bool {
     s.chars().all(is_ws)
-}
-
-fn short(s: &str) -> String {
-    let t: String = s.chars().take(40).collect();
-    if t.len() < s.len() {
-        format!("{t}...")
-    } else {
-        t
-    }
 }
 
 /// The attributes each element takes besides `id`, `class` and `style`.

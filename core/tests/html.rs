@@ -1212,6 +1212,23 @@ fn bad_images_are_refused_with_their_line() {
 }
 
 #[test]
+fn quoted_input_in_an_error_message_cannot_add_a_line() {
+    // Each message starts with `line N:`; a line feed from a character reference, a selector or an XML declaration
+    // must not put a forged `line 9:` of its own in it.
+    let m = bad("<img src=\"x&#10;line 9: forged\">");
+    assert!(m.starts_with("line 1:") && m.contains("x\\nline 9: forged"), "{m:?}");
+    assert_eq!(m.lines().count(), 1, "{m:?}");
+    let m = bad("<style>p { font-size: 12pt }\ndiv\np { color: red }</style>");
+    assert!(m.starts_with("line 2:") && m.contains("div\\np"), "{m:?}");
+    assert_eq!(m.lines().count(), 1, "{m:?}");
+    // The SVG parser has its own copy of the quoting: an encoding name with a line feed in it.
+    let svg = b64(b"<?xml version=\"1.0\" encoding=\"a\nline 9: forged\"?><svg viewBox=\"0 0 1 1\"/>");
+    let m = bad(&format!("<img src=\"data:image/svg+xml;base64,{svg}\">"));
+    assert!(m.contains("a\\nline 9: forged"), "{m:?}");
+    assert_eq!(m.lines().count(), 1, "{m:?}");
+}
+
+#[test]
 fn a_page_of_pngs_is_held_to_the_content_limit_and_leaves_the_document_alone() {
     // 1000 x 700 gray is 700,000 bytes decoded, from a few KB of PNG.
     let png = gray_png(1000, 700);
