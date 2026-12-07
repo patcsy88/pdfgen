@@ -92,6 +92,8 @@ pub struct Limits {
     /// (1 to 256 MiB); more fails `render` with [`Error::TooLarge`]. The embedded subsets of the fonts used are
     /// held to the same cap on their own sum, not added to the first total. The font files a document holds
     /// may not pass it either: `add_font` fails with [`Error::BadFont`].
+    /// `add_html` refuses a PNG that would decode to more than this leaves after the image data the document
+    /// already holds.
     pub max_content_bytes: usize,
     /// Most columns of a table (1 to 256); more fails `render` with [`Error::BadDimension`].
     pub max_columns: usize,
@@ -772,7 +774,13 @@ impl Image {
     /// channel or a `tRNS` chunk becomes a soft mask; an image that turns out opaque has none. Gamma, colour profile
     /// and animation chunks are ignored.
     pub fn png(bytes: &[u8]) -> Result<Image, Error> {
-        let d = png::decode(bytes)?;
+        Image::png_within(bytes, u64::MAX)
+    }
+
+    /// As [`Image::png`], but refuses a PNG whose decoded pixels and soft mask would take more than `budget` bytes,
+    /// before it is inflated.
+    pub(crate) fn png_within(bytes: &[u8], budget: u64) -> Result<Image, Error> {
+        let d = png::decode(bytes, budget)?;
         let data = if d.gray { ImageData::Gray(d.pixels) } else { ImageData::Rgb(d.pixels) };
         Ok(Image { width: d.width, height: d.height, data, alpha: d.alpha })
     }
@@ -783,6 +791,15 @@ impl Image {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Bytes of pixel or JPEG data plus soft mask: what the image counts toward the content limit.
+    pub(crate) fn data_len(&self) -> usize {
+        self.alpha.as_ref().map_or(0, Vec::len)
+            + match &self.data {
+                ImageData::Rgb(d) | ImageData::Gray(d) => d.len(),
+                ImageData::Jpeg { bytes, .. } => bytes.len(),
+            }
     }
 }
 
@@ -1394,9 +1411,9 @@ impl Document {
         self.limits
     }
 
-    /// Sets the limits of this document. Call it before `add_font`: the font limits and the content-bytes
-    /// limit apply when a font is added; pages, columns and content bytes apply at `render`. A clone keeps the
-    /// limits.
+    /// Sets the limits of this document. Call it before `add_font` and `add_html`: the font limits and the
+    /// content-bytes limit apply when a font is added and when `add_html` adds a PNG; pages, columns and content
+    /// bytes apply at `render`. A clone keeps the limits.
     ///
     /// Fails with [`Error::BadLimit`], leaving the old limits, if a field is below its floor or above its
     /// ceiling (see [`Limits`]), or if the fonts the document already holds are more than `max_fonts`, include
@@ -1700,9 +1717,11 @@ impl Document {
 
     /// Parses `html`, a page or a fragment, and appends its blocks to the document, in order. The accepted subset
     /// of HTML and CSS and what each element becomes is in `docs/design/html-css.md`: headings, paragraphs, line
-    /// breaks, lists, rules, tables, `data:` JPEG and SVG images, inline `svg`, links, anchors, form controls and
-    /// page breaks. Everything else is rejected by name and line, and nothing is read from files or the network.
-    /// `title` and `html lang` set the metadata title and language if the document has none.
+    /// breaks, lists, rules, tables, `data:` JPEG, PNG and SVG images, inline `svg`, links, anchors, form controls and
+    /// page breaks. Everything else is rejected by name and line, and nothing is read from files or the network. A PNG
+    /// that would decode to more than `Limits::max_content_bytes` leaves after the image data the document already
+    /// holds is rejected before it is inflated. `title` and `html lang` set the metadata title and language if the
+    /// document has none.
     ///
     /// All-or-nothing: the page is parsed and converted completely before the document is touched, so on error the
     /// document (blocks, links, roles and metadata) is unchanged. Fails with [`Error::BadHtml`]. The blocks are
@@ -2721,11 +2740,7 @@ impl<'a> Layout<'a> {
         self.note_here(self.last(), self.y);
         // Every block owns its own `Image`, so a pointer-identity lookup never hits: one XObject per block.
         self.images.push(img);
-        self.image_bytes += img.alpha.as_ref().map_or(0, Vec::len)
-            + match &img.data {
-                ImageData::Rgb(d) | ImageData::Gray(d) => d.len(),
-                ImageData::Jpeg { bytes, .. } => bytes.len(),
-            };
+        self.image_bytes += img.data_len();
         let idx = self.images.len() - 1;
         let y = self.y - h;
         self.cur().images.push(idx);

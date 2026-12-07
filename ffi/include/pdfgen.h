@@ -368,7 +368,7 @@ int32_t pdfgen_doc_name_font(PdfgenDoc *doc, const char *name, int32_t font);
 /* Parses a page or fragment of HTML and appends its blocks to the document, in order. html is UTF-8 text of len
  * bytes, not NUL-terminated, at most 16 MiB (16777216 bytes); it may be NULL only if len is 0. flags is 0 or
  * PDFGEN_HTML_BOOKMARKS. Only a documented subset of HTML and CSS is accepted (see the README): headings,
- * paragraphs, line breaks, lists, rules, tables, data: JPEG and SVG images, inline svg, links, anchors, form
+ * paragraphs, line breaks, lists, rules, tables, data: JPEG, PNG and SVG images, inline svg, links, anchors, form
  * controls and page breaks; everything else (an element, an attribute, a CSS property or value, an unclosed
  * tag) is rejected by name and line. Nothing is read from files or the network. The title and html lang fill the
  * metadata title and language if the document has none. The text is parsed here and copied: nothing keeps the

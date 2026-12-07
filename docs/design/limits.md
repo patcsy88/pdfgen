@@ -166,7 +166,7 @@ S1 and S2 land together (`AGENTS.md`: public core API changes need every wrapper
 ## Risks
 
 - **Surprise failures.** A caller that sets a low cap gets `TooLarge` or `BadLimit` from calls that worked before. The default is unchanged, so only callers who opt in see it.
-- **Order dependence.** The font limits and the font-files part of the content cap apply at `add_font`, the others at `render`. The note, the header and the wrapper docs must say to set limits first; `set_limits` re-checks existing fonts so the failure is not silent.
+- **Order dependence.** The font limits and the font-files part of the content cap apply at `add_font`, the PNG images of an `add_html` page are held to what the content cap leaves at `add_html`, and the rest at `render`. The note, the header and the wrapper docs must say to set limits first; `set_limits` re-checks existing fonts so the failure is not silent.
 - **A new `Error` variant** breaks exhaustive `match` on `Error`, as `BadFont` did in 0.3.0.
 - **`size_t` width.** On a 32-bit build every ceiling still fits; the wrapper checks reject anything larger.
 

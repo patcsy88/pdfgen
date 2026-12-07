@@ -12,7 +12,7 @@ mod common;
 #[path = "common/verapdf.rs"]
 mod verapdf;
 
-use pdfgen_core::{Block, Document, Error, Field, FieldKind, Font, FontId, HtmlOptions, Image, Link, Metadata, PdfaLevel, PdfuaLevel, Svg, Table};
+use pdfgen_core::{Block, Document, Error, Field, FieldKind, Font, FontId, HtmlOptions, Image, Limits, Link, Metadata, PdfaLevel, PdfuaLevel, Svg, Table};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 const FONT: &[u8] = include_bytes!("../../ffi/tests/fixtures/pdfgen-test.ttf");
@@ -123,6 +123,60 @@ fn jpeg_uri(components: u8) -> String {
 
 fn img(components: u8) -> Image {
     Image::jpeg(tiny_jpeg(components)).unwrap()
+}
+
+/// A PNG of `w` x `h` pixels at `depth` bits and colour type `ctype`; `scanlines` is the data to compress, filter
+/// bytes included.
+fn tiny_png(w: u32, h: u32, depth: u8, ctype: u8, plte: Option<&[u8]>, trns: Option<&[u8]>, scanlines: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+        let mut body = ty.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    }
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = [w.to_be_bytes(), h.to_be_bytes()].concat();
+    ihdr.extend_from_slice(&[depth, ctype, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    if let Some(p) = plte {
+        chunk(&mut out, b"PLTE", p);
+    }
+    if let Some(t) = trns {
+        chunk(&mut out, b"tRNS", t);
+    }
+    chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(scanlines, 6));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// A 2 x 2 RGBA PNG with four different alphas, so it has a soft mask.
+fn rgba_png() -> Vec<u8> {
+    tiny_png(2, 2, 8, 6, None, None, &[0, 255, 0, 0, 255, 0, 0, 255, 128, 0, 0, 0, 255, 64, 9, 9, 9, 0])
+}
+
+/// A 2 x 2 opaque RGB PNG: no soft mask.
+fn rgb_png() -> Vec<u8> {
+    tiny_png(2, 2, 8, 2, None, None, &[0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12])
+}
+
+/// A `w` x `h` gray PNG of zeros: a few KB in a page, `w * h` bytes decoded.
+fn gray_png(w: u32, h: u32) -> Vec<u8> {
+    tiny_png(w, h, 8, 0, None, None, &vec![0u8; (h * (w + 1)) as usize])
+}
+
+fn png_uri(png: &[u8]) -> String {
+    format!("data:image/png;base64,{}", b64(png))
 }
 
 const SVG: &str = r#"<svg viewBox="0 0 10 10"><rect width="5" height="5" fill="red"/></svg>"#;
@@ -384,6 +438,41 @@ fn a_jpeg_data_uri_is_an_image_with_alt_text_or_a_decorative_mark() {
     h.add_image(img(3), 6.0);
     h.alt_last("two words").unwrap();
     same(&format!("<img src=\"{uri}\" alt=\" two\n words \">"), &h);
+}
+
+#[test]
+fn a_png_data_uri_is_an_image_with_a_soft_mask_alt_text_or_a_decorative_mark() {
+    for png in [rgba_png(), rgb_png()] {
+        let uri = png_uri(&png);
+        let mut h = Document::new();
+        h.add_image(Image::png(&png).unwrap(), 150.0);
+        h.alt_last("A tiny picture").unwrap();
+        same(&format!("<img src=\"{uri}\" alt=\"A tiny picture\" width=\"200\">"), &h);
+
+        let mut h = Document::new();
+        h.add_image(Image::png(&png).unwrap(), 150.0);
+        h.artifact_last().unwrap();
+        same(&format!("<img src=\"{uri}\" alt=\"\" width=\"200\">"), &h);
+
+        // The natural width is the pixel width in CSS px (2 px = 1.5 pt); no alt, no role.
+        let mut h = Document::new();
+        h.add_image(Image::png(&png).unwrap(), 1.5);
+        same(&format!("<img src=\"{uri}\">"), &h);
+        // Case of the scheme, type and parameter, and no padding, as for a JPEG.
+        same(&format!("<img src=\"{}\">", uri.replacen("data:image/png;base64", "DATA:Image/PNG;BASE64", 1)), &h);
+        same(&format!("<img src=\"{}\">", uri.trim_end_matches('=')), &h);
+    }
+    // Only the PNG with alpha has a soft mask in the file.
+    let soft = |png: &[u8]| String::from_utf8_lossy(&pdf(&html(&format!("<img src=\"{}\">", png_uri(png))))).contains("/SMask");
+    assert!(soft(&rgba_png()));
+    assert!(!soft(&rgb_png()));
+    // In a paragraph the text around it stays, and a PNG and a JPEG mix.
+    let mut h = Document::new();
+    text(&mut h, "before", Font::Helvetica, 12.0);
+    h.add_image(Image::png(&rgba_png()).unwrap(), 1.5);
+    h.add_image(img(3), 6.0);
+    text(&mut h, "after", Font::Helvetica, 12.0);
+    same(&format!("<p>before <img src=\"{}\"><img src=\"{}\"> after</p>", png_uri(&rgba_png()), jpeg_uri(3)), &h);
 }
 
 #[test]
@@ -1089,10 +1178,18 @@ fn bad_images_are_refused_with_their_line() {
     // Valid base64 that is not a JPEG: the JPEG parser's message and the line.
     let m = bad("<p>x</p>\n<img src=\"data:image/jpeg;base64,AAAA\">");
     assert!(m.starts_with("line 2:") && m.contains("bad jpeg"), "{m}");
-    // PNG, GIF and others are named; JPEG must be base64; unknown parameters and missing parts.
-    let png = format!("<img src=\"data:image/png;base64,{}\">", b64(b"\x89PNG\r\n\x1a\n"));
-    assert_bad(&png, &["line 1:", "image/png", "JPEG", "SVG"]);
-    assert_bad("<img src=\"data:image/gif;base64,R0lGODlh\">", &["image/gif"]);
+    // GIF and others are named; JPEG and PNG must be base64; unknown parameters and missing parts.
+    assert_bad("<img src=\"data:image/gif;base64,R0lGODlh\">", &["line 1:", "image/gif", "JPEG", "PNG", "SVG"]);
+    assert_bad("<img src=\"data:image/png,%89PNG\">", &["must be base64"]);
+    // Valid base64 that is not a PNG: the decoder's message and the line. A header over the pixel limit is refused
+    // from the header, and 12 MiB of one character quickly.
+    let m = bad("<p>x</p>\n<img src=\"data:image/png;base64,AAAA\">");
+    assert!(m.starts_with("line 2:") && m.contains("bad png"), "{m}");
+    let huge = tiny_png(60000, 60000, 8, 6, None, None, &[0, 0, 0, 0, 0]);
+    let m = bad(&format!("<p>x</p>\n<img src=\"{}\">", png_uri(&huge)));
+    assert!(m.starts_with("line 2:") && m.contains("bad png") && m.contains("limit"), "{m}");
+    let m = bad(&format!("<img src=\"data:image/png;base64,{}\">", "A".repeat(12 << 20)));
+    assert!(m.contains("bad png"), "{m}");
     assert_bad("<img src=\"data:image/jpeg,%FF%D8\">", &["must be base64"]);
     assert_bad("<img src=\"data:image/jpeg;foo=1;base64,AAAA\">", &["parameter"]);
     assert_bad("<img src=\"data:;base64,AAAA\">", &["no media type"]);
@@ -1112,6 +1209,70 @@ fn bad_images_are_refused_with_their_line() {
     let svg = b64(b"<svg viewBox=\"0 0 1 1\"><filter/></svg>");
     assert_bad(&format!("<img src=\"data:image/svg+xml;base64,{svg}\">"), &["line 1:", "svg data", "filter"]);
     assert_bad("<img src=\"data:image/svg+xml,%ZZ\">", &["%"]);
+}
+
+#[test]
+fn a_page_of_pngs_is_held_to_the_content_limit_and_leaves_the_document_alone() {
+    // 1000 x 700 gray is 700,000 bytes decoded, from a few KB of PNG.
+    let png = gray_png(1000, 700);
+    assert!(png.len() < 20_000, "the test needs a PNG far smaller than what it decodes to");
+    let page = format!("<img src=\"{}\">", png_uri(&png));
+    let mut limits = Limits::default();
+    limits.max_content_bytes = 1_000_000;
+
+    // One fits and a second does not; the refused page changes nothing.
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    d.add_html(&page, &HtmlOptions::default()).unwrap();
+    let before = pdf(&d);
+    let m = bad_in(&mut d, &page);
+    assert!(m.starts_with("line 1:") && m.contains("bad png") && m.contains("would take 700000 bytes") && m.contains("over the 300000 byte limit"), "{m}");
+    assert!(pdf(&d) == before, "the refused page changed the document");
+
+    // Within one page it is the image that does not fit that is named, with its line.
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    let m = bad_in(&mut d, &format!("<p>x</p>\n{page}\n{page}"));
+    assert!(m.starts_with("line 3:") && m.contains("would take"), "{m}");
+
+    // An image added by hand counts too.
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    d.add_image(Image::gray(1000, 700, vec![0; 700_000]).unwrap(), 100.0);
+    let m = bad_in(&mut d, &page);
+    assert!(m.contains("would take"), "{m}");
+
+    // A PNG is refused from its header, before it is inflated: this one declares 9458 x 9458 pixels (268,361,292
+    // bytes decoded) and carries two bytes of data, so inflating it would fail with another message.
+    let hostile = format!("<img src=\"{}\">", png_uri(&tiny_png(9458, 9458, 1, 3, Some(&[0, 0, 0, 255, 255, 255]), None, &[0, 0])));
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    let m = bad_in(&mut d, &hostile);
+    assert!(m.contains("would take 268361292 bytes"), "{m}");
+    let m = bad(&hostile);
+    assert!(m.contains("image data is"), "under the default limit it gets as far as its data: {m}");
+
+    // A JPEG is never refused here, but its bytes count against a PNG after it. The limit is exact for the JPEG and
+    // the PNG together (a PNG of exactly what is left is accepted) and then one byte short.
+    let jpeg = format!("<img src=\"{}\">", jpeg_uri(3));
+    limits.max_content_bytes = 700_000 + tiny_jpeg(3).len();
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    d.add_html(&format!("{jpeg}{page}"), &HtmlOptions::default()).unwrap();
+    limits.max_content_bytes -= 1;
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    let m = bad_in(&mut d, &format!("{jpeg}{page}"));
+    assert!(m.contains("would take 700000 bytes"), "{m}");
+    d.add_html(&page, &HtmlOptions::default()).unwrap();
+
+    // With nothing left a JPEG is still accepted, and at the default limit the same PNG is fine.
+    limits.max_content_bytes = 1_000_000;
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    d.add_image(Image::gray(1000, 1000, vec![0; 1_000_000]).unwrap(), 100.0);
+    d.add_html(&jpeg, &HtmlOptions::default()).unwrap();
+    html(&page);
 }
 
 #[test]
@@ -1571,6 +1732,9 @@ fn snippets() -> Vec<String> {
     v.push(format!("<img src=\"{jpeg}\" alt=\"pic\" width=\"40\">"));
     v.push(format!("<a href=\"https://example.com\"><img src=\"{jpeg}\" alt=\"linked\"></a>"));
     v.push(format!("<img src=\"{jpeg}\">"));
+    let png = png_uri(&rgb_png());
+    v.push(format!("<img src=\"{png}\" alt=\"pic\" width=\"40\">"));
+    v.push(format!("<p>text <img src=\"{png}\"></p>"));
     v
 }
 

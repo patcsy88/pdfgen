@@ -124,7 +124,9 @@ fn sample(row: &[u8], idx: usize, depth: usize) -> u16 {
     }
 }
 
-pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
+/// `budget` is the most bytes of decoded pixels and soft mask the caller will take. It is checked with the fixed cap
+/// before the image data is inflated.
+pub(crate) fn decode(b: &[u8], budget: u64) -> Result<Decoded, Error> {
     if b.len() < 8 || b[..8] != SIGNATURE {
         return bad("missing PNG signature");
     }
@@ -249,8 +251,9 @@ pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
         return bad(format!("{expected} bytes of image data exceed the {MAX_RAW_BYTES} byte limit"));
     }
     let decoded = w as u64 * h as u64 * (oc + has_alpha as usize) as u64;
-    if decoded > MAX_DECODED_BYTES {
-        return bad(format!("the decoded image would take {decoded} bytes, over the {MAX_DECODED_BYTES} byte limit"));
+    let cap = MAX_DECODED_BYTES.min(budget);
+    if decoded > cap {
+        return bad(format!("the decoded image would take {decoded} bytes, over the {cap} byte limit"));
     }
     let mut raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, expected as usize)
         .map_err(|e| Error::BadPng(format!("bad IDAT stream: {:?}", e.status)))?;

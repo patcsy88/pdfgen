@@ -77,6 +77,7 @@ pub(crate) fn convert(target: &Document, tree: &Tree, options: &HtmlOptions) -> 
         .rev()
         .find_map(|b| if let Block::Bookmark { level, .. } = b { Some(*level) } else { None })
         .unwrap_or(0);
+    let held: usize = target.blocks.iter().map(|b| if let Block::Image { image, .. } = b { image.data_len() } else { 0 }).sum();
     let mut c = Conv {
         tree,
         names: &target.font_names,
@@ -97,6 +98,7 @@ pub(crate) fn convert(target: &Document, tree: &Tree, options: &HtmlOptions) -> 
         hr: None,
         text_w: target.page.text_w(),
         max_size: target.page.max_text_size(),
+        image_left: target.limits.max_content_bytes.saturating_sub(held),
     };
     c.prepass()?;
     c.flow(ROOT, &Style::default(), &Flow::flow(1))?;
@@ -506,17 +508,18 @@ fn percent_decode(s: &str) -> Result<Vec<u8>, String> {
 
 enum Pic {
     Jpeg(Vec<u8>),
+    Png(Vec<u8>),
     Svg(Vec<u8>),
 }
 
-/// The bytes of an `<img src>`: only `data:image/jpeg;base64,...` and `data:image/svg+xml`.
+/// The bytes of an `<img src>`: `data:image/jpeg;base64,...`, `data:image/png;base64,...` or `data:image/svg+xml`.
 fn decode_src(src: &str, line: u32) -> R<Pic> {
     let src = src.trim_matches(is_ws);
     let Some(rest) = strip_prefix_ci(src, "data:") else {
         return err(
             line,
             format!(
-                "<img src=\"{}\"> is not a data: URI; pdfgen reads only images embedded in the page and never opens files or the network (use data:image/jpeg;base64,...)",
+                "<img src=\"{}\"> is not a data: URI; pdfgen reads only images embedded in the page and never opens files or the network (use data:image/jpeg;base64,..., data:image/png;base64,... or data:image/svg+xml)",
                 short(src)
             ),
         );
@@ -537,17 +540,17 @@ fn decode_src(src: &str, line: u32) -> R<Pic> {
     }
     let bad = |e: String| err(line, format!("<img src> data: URI: {e}"));
     match mime.as_str() {
-        "image/jpeg" => {
+        "image/jpeg" | "image/png" => {
             if !b64 {
-                return err(line, "<img src> data:image/jpeg must be base64 (data:image/jpeg;base64,...)");
+                return err(line, format!("<img src> data:{mime} must be base64 (data:{mime};base64,...)"));
             }
-            base64(data).map(Pic::Jpeg).or_else(bad)
+            base64(data).map(|b| if mime == "image/png" { Pic::Png(b) } else { Pic::Jpeg(b) }).or_else(bad)
         }
         "image/svg+xml" => if b64 { base64(data) } else { percent_decode(data) }.map(Pic::Svg).or_else(bad),
-        "" => err(line, "<img src> data: URI has no media type; use image/jpeg or image/svg+xml"),
+        "" => err(line, "<img src> data: URI has no media type; use image/jpeg, image/png or image/svg+xml"),
         other => err(
             line,
-            format!("<img src> media type `{}` is not supported: an <img> needs a JPEG (data:image/jpeg;base64,...) or an SVG (data:image/svg+xml); PNG and GIF are not embedded", short(other)),
+            format!("<img src> media type `{}` is not supported: an <img> needs a JPEG (data:image/jpeg;base64,...), a PNG (data:image/png;base64,...) or an SVG (data:image/svg+xml); GIF and other formats are not embedded", short(other)),
         ),
     }
 }
@@ -651,6 +654,9 @@ struct Conv<'a> {
     text_w: f32,
     /// The largest text size the page can lay out.
     max_size: f32,
+    /// Bytes of image data the document can still hold: `max_content_bytes` less the images it has and the
+    /// ones this page has added. A PNG that would decode to more is refused.
+    image_left: usize,
 }
 
 impl<'a> Conv<'a> {
@@ -1474,15 +1480,18 @@ impl<'a> Conv<'a> {
     fn img(&mut self, idx: usize, st: &Style) -> R<()> {
         let n = &self.tree.nodes[idx];
         let Some(src) = n.attr("src") else {
-            return err(n.line, "<img> has no src; give a data:image/jpeg;base64,... URI");
+            return err(n.line, "<img> has no src; give a data:image/jpeg;base64,..., data:image/png;base64,... or data:image/svg+xml URI");
         };
         match decode_src(src, n.line)? {
             Pic::Jpeg(bytes) => {
                 let img = Image::jpeg(bytes).map_err(|e| core(n.line, "<img>", e))?;
-                let nat = (img.width() as f32 * PX, img.height() as f32 * PX);
-                let width = Self::sized(n, st, true, nat, self.text_w)?;
-                self.anchors();
-                self.doc.add_image(img, width);
+                self.raster(n, st, img)?;
+            }
+            Pic::Png(bytes) => {
+                // Refused from its header when it would decode to more than the document can still hold.
+                let img = Image::png_within(&bytes, self.image_left as u64).map_err(|e| core(n.line, "<img>", e))?;
+                drop(bytes);
+                self.raster(n, st, img)?;
             }
             Pic::Svg(bytes) => {
                 let svg = Svg::parse(&bytes).map_err(|e| core(n.line, "<img> svg data", e))?;
@@ -1503,6 +1512,19 @@ impl<'a> Conv<'a> {
                 self.doc.alt_last(a).map_err(|e| core(n.line, "<img alt>", e))?;
             }
         }
+        Ok(())
+    }
+
+    /// Adds a decoded JPEG or PNG at the size the element asks for, and takes its bytes out of what the document can
+    /// still hold. Image data counts toward `max_content_bytes` when the document renders, and a PNG decodes to many
+    /// times its size in the page, so a page of them could otherwise make the library hold gigabytes before then:
+    /// `Image::png_within` refuses one that would pass what is left.
+    fn raster(&mut self, n: &Node, st: &Style, img: Image) -> R<()> {
+        self.image_left = self.image_left.saturating_sub(img.data_len());
+        let nat = (img.width() as f32 * PX, img.height() as f32 * PX);
+        let width = Self::sized(n, st, true, nat, self.text_w)?;
+        self.anchors();
+        self.doc.add_image(img, width);
         Ok(())
     }
 

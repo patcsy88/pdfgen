@@ -32,7 +32,7 @@ Facts about the code that bound the design:
 - Scripts, `iframe`, `object`, `embed`, `video`, `audio`, `canvas`, external stylesheets (`link rel=stylesheet`), `@import`, `url()` of any kind other than a `data:` image in `img src`, `meta` (except `charset`), `base`, forms with `action`, `form` itself.
 - Table `colspan`/`rowspan`, nested tables, captions, `thead`/`tfoot` ordering tricks (`thead` rows are the header; `tbody` and bare `tr` are the body).
 - Right-to-left text, shaping, hyphenation, float/column flow.
-- Images other than `data:image/jpeg;base64,...` (the only compressed image pdfgen embeds) and inline `<svg>`; `data:image/svg+xml` is accepted (its text is passed to the SVG parser). PNG and GIF are rejected by name (`img` needs JPEG or SVG).
+- Images other than `data:image/jpeg;base64,...` and `data:image/png;base64,...` (the compressed formats pdfgen embeds) and inline `<svg>`; `data:image/svg+xml` is accepted (its text is passed to the SVG parser). GIF and other types are rejected by name (`img` needs JPEG, PNG or SVG).
 - HTML5 error recovery. See section 1.
 
 ## Design
@@ -57,7 +57,7 @@ A strict tokenizer, not the HTML5 parsing algorithm:
 | `ul`, `ol` | one text block per `li`, prefixed `- ` or `1. ` (a font that lacks `•` would print `?`; the prefix is ASCII); nested lists indent by four spaces per level; the list is one structure when PDF/UA gets a list type later |
 | `hr` | an `<svg>` line of the text width, drawn by the SVG layer (a 0.5 pt rule) |
 | `table`, `thead`, `tbody`, `tr`, `th`, `td` | one `Table` (a `FontTable` when a font is selected): column widths from `width` attributes or CSS, else equal division of the text width; header from `thead` or a first row of `th`; cell text only (a cell with markup other than `br` is an error) |
-| `img` | `Image::jpeg` of the decoded `data:` URI, width from `width`/CSS (else the natural width capped at the text width), `alt` becomes alt text (`alt_last`), `alt=""` makes it decorative (`artifact_last`) |
+| `img` | `Image::jpeg` or `Image::png` of the decoded `data:` URI, width from `width`/CSS (else the natural width capped at the text width), `alt` becomes alt text (`alt_last`), `alt=""` makes it decorative (`artifact_last`) |
 | `svg` | `Svg::parse` of the fragment, width from `width`/CSS |
 | `a href` | on a block whose whole content is the link: `link_last` (`http`, `https`, `mailto`, or `#id` to an anchor); an `a` inside running text is rejected with the same message as bold |
 | any element with `id` | `add_anchor(id)` before its first block (ids are `A-Z a-z 0-9 . _ -`, unique) |
@@ -113,7 +113,7 @@ int32_t pdfgen_doc_add_html(PdfgenDoc *doc, const uint8_t *html, size_t len, int
 - **CSS:** specificity and order; `style` beats rules; inheritance; each accepted property; each rejected property and value by name (`color`, `margin`, `%`, `em`, `float`); a selector with a combinator rejected.
 - **Fonts:** `font-family` fallbacks, `name_font` regular and bold pairs, unknown family, a duplicate name.
 - **Inline formatting:** a fully bold paragraph accepted; bold in the middle, a link in running text and a nested `span` rejected with the message that says to split the paragraph.
-- **Images and SVG:** a valid `data:` JPEG, a bad base64, a `data:image/png`, an `http:` `src`, a `file:` `src` (rejected, no read happens: tested by a path to a file the test makes, which must not be opened); inline SVG sized by CSS; an SVG error reports the HTML line.
+- **Images and SVG:** a valid `data:` JPEG and PNG (with and without alpha), a bad base64, a bad PNG, a `data:image/gif`, an `http:` `src`, a `file:` `src` (rejected, no read happens: tested by a path to a file the test makes, which must not be opened); a PNG whose decoded size passes the content limit; inline SVG sized by CSS; an SVG error reports the HTML line.
 - **Composition:** ids and in-page links resolve; headings with `bookmarks`; PDF/UA mode accepts a page with headings, alt text and a table and rejects an `img` without `alt`; a form page; a page with a PDF/A font set validates with veraPDF.
 - **Atomicity:** an error in the last element leaves the document and its side lists unchanged.
 - **Wrappers and ABI:** the HTML of the README's example in each wrapper renders and its text and links read back; errors carry the line.
@@ -143,7 +143,8 @@ Minor release: 0.12.0.
 2. **Strict, name-and-line rejection** for unsupported markup and CSS.
 3. **Well-formed subset tokenizer, no HTML5 error recovery.**
 4. **Whole-block inline formatting only.**
-5. **Images only as `data:` JPEG (or SVG); no network or file access.**
+5. **Images only as `data:` JPEG, PNG (or SVG); no network or file access.**
 6. **Fonts by name through `name_font`**, with built-in aliases.
 7. **`add_html` is atomic** and appends; `bookmarks` is an option; metadata comes from the page only when the document has none.
 8. **0.12.0, alone.**
+9. **PNG in `img`, refused against the content limit before it is inflated.** A PNG decodes to many times its size in the page, so `add_html` refuses an `img` whose PNG would decode (pixels and mask) to more than `max_content_bytes` less the image data the document already holds, from its header, before inflating (such a document cannot render). Rejected: no check until `render`, which lets a 16 MiB page make the library hold gigabytes first; a check after the decode, which still allocates the image to refuse it; a fixed per-page cap, which ignores what the document already holds. A JPEG is held as it comes, so it is never refused here, but its bytes count against what a PNG after it can use.

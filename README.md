@@ -313,13 +313,14 @@ the file under the 10^10 bytes the xref table can address and bound the work `re
 | Limit | Default and ceiling | Lowest value | Checked |
 |---|---|---|---|
 | Pages | 10000 | 1 | `render` |
-| Content bytes: uncompressed page content, image data and the font files used, counted together | 256 MiB | 1 | `render`, and `add_font` for the font files held |
+| Content bytes: uncompressed page content, image data and the font files used, counted together | 256 MiB | 1 | `render`, `add_font` for the font files held, and `add_html` for the PNG images it adds |
 | Table columns | 256 | 1 | `render` |
 | Fonts | 64 | 0 | `add_font` |
 | Font file size | 16 MiB | 1 | `add_font` |
 
-Set limits before `add_font`. Exceeding a limit makes `render` or `add_font` fail (`Error::TooLarge` for pages and
-content bytes, `Error::BadDimension` for columns, `Error::BadFont` for the font limits; C error code `-4`). A
+Set limits before `add_font` and `add_html`. Exceeding a limit makes `render`, `add_font` or `add_html` fail (`Error::TooLarge`
+for pages and content bytes, `Error::BadDimension` for columns, `Error::BadFont` for the font limits, `Error::BadHtml` for a
+PNG in an `add_html` page that would pass the content bytes left; C error code `-4`). A
 value outside the range, an unknown limit, or a lowered font limit that the fonts already added do not fit is
 rejected and the old value stays (`Error::BadLimit`; C error code `-3`).
 
@@ -341,8 +342,8 @@ doc.set_limits(limits)?;
 ```
 
 The JPEG and PNG pixel cap (100 Mpx) and the two PNG size caps (256 MiB each, for the inflated scanline data and for
-the decoded pixels with their soft mask) are not configurable. A lowered `max_content_bytes` is checked when `render`
-runs, not when an image is added.
+the decoded pixels with their soft mask) are not configurable. A lowered `max_content_bytes` is checked when `render` runs
+and by `add_html` for the PNGs of a page, but not when an image is added with `add_image` or a wrapper's add-image call.
 
 ### Metadata
 
@@ -883,8 +884,13 @@ property outside this table is rejected by name, so `color: red` fails instead o
   must keep it within 5 %, or the page is refused.
 
 **Images, and no network or file access.** An `img` takes `src="data:image/jpeg;base64,..."` (the JPEGs `Image::jpeg`
-accepts) or `data:image/svg+xml` (base64 or percent-encoded). Any other media type, PNG and GIF included, and any
-`src` that is not a `data:` URI (`http:`, `https:`, `file:`, a relative path) is refused by name without being opened.
+accepts), `data:image/png;base64,...` (the PNGs `Image::png` accepts; one with transparency gets a soft mask) or
+`data:image/svg+xml` (base64 or percent-encoded). Any other media type, GIF included, and any `src` that is not a
+`data:` URI (`http:`, `https:`, `file:`, a relative path) is refused by name without being opened. A PNG is much larger
+decoded than in the page, so one that would decode (pixels and mask) to more than the `max_content_bytes` the document
+has left after the images it already holds is refused from its header, with its line, before it is inflated (the
+document could never render), and `add_html` changes nothing. A JPEG is held as it comes and is never refused here, but
+its bytes count against a PNG after it.
 Nothing in the input can make the library read a file or open a socket: `<link rel="stylesheet">`, `@import`,
 `<iframe>`, `<object>`, `<script>` and `on*` attributes are rejected, no CSS property takes a URL, and nothing runs.
 The tests check it with a named pipe that must not be opened and a listener that must not be connected to.
@@ -983,8 +989,9 @@ messages for common mistakes, after `bad html: `:
 | `<p style="font-size: 1.2em">x</p>` | `` line 1: unit `em` of font-size is not supported (use px, pt, pc, mm, cm or in) `` |
 | `div p { font-size: 9pt }` on line 3 of a `<style>` | `` line 3: selector `div p` is not supported: combinators (descendant, `>`, `+`, `~`) are not allowed `` |
 | `@import url(x.css);` on line 2 of a `<style>` | `` line 2: at-rule `@import` is not supported `` |
-| `<img src="https://example.com/logo.png">` | `line 1: <img src="https://example.com/logo.png"> is not a data: URI; pdfgen reads only images embedded in the page and never opens files or the network (use data:image/jpeg;base64,...)` |
-| `<img src="data:image/png;base64,...">` | `` line 1: <img src> media type `image/png` is not supported: an <img> needs a JPEG (data:image/jpeg;base64,...) or an SVG (data:image/svg+xml); PNG and GIF are not embedded `` |
+| `<img src="https://example.com/logo.png">` | `line 1: <img src="https://example.com/logo.png"> is not a data: URI; pdfgen reads only images embedded in the page and never opens files or the network (use data:image/jpeg;base64,..., data:image/png;base64,... or data:image/svg+xml)` |
+| `<img src="data:image/gif;base64,...">` | `` line 1: <img src> media type `image/gif` is not supported: an <img> needs a JPEG (data:image/jpeg;base64,...), a PNG (data:image/png;base64,...) or an SVG (data:image/svg+xml); GIF and other formats are not embedded `` |
+| a PNG on line 2 that would decode to more than the content limit leaves | `line 2: <img>: bad png: the decoded image would take 700000 bytes, over the 300000 byte limit` |
 | `<form>` on line 3 | `line 3: <form> is not supported: forms are not supported (pdfgen writes no submit action); put the controls directly in the page` |
 | `<script>1</script>` | `line 1: <script> is not supported` |
 | `<p class=note>x</p>` | `` line 1: attribute `class` of <p> must have a quoted value `` |
