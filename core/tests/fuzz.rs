@@ -2,12 +2,12 @@
 //!
 //! Not coverage-guided: a splitmix64 generator builds random documents (text with awkward characters,
 //! tables with zero/oversized/extra cells, raw and JPEG images, page breaks, and floats such as NaN,
-//! infinity, zero and negatives) and mutated JPEG headers. For every input `render` must not panic, must
+//! infinity, zero and negatives), mutated JPEG headers and mutated PNG files. For every input `render` must not panic, must
 //! return either `Ok` or one of the documented errors, and every `Ok` file must pass the Arlington and
 //! content-stream checkers in `tests/common`. Every `QPDF_EVERY`-th file also goes through `qpdf --check`.
 //!
 //! A failure prints the seed and iteration. Reproduce with `PDFGEN_FUZZ_SEED=<seed> PDFGEN_FUZZ_ITERS=<n>`.
-//! Defaults: seed 1, 300 documents, 3000 JPEG mutations (each accepted one is rendered, every 10th is fully
+//! Defaults: seed 1, 300 documents, 3000 JPEG mutations and 1500 PNG files (each accepted one is rendered, every 10th is fully
 //! checked). Raise `PDFGEN_FUZZ_ITERS` for a longer run.
 
 mod common;
@@ -386,6 +386,202 @@ fn mutated_jpeg_headers_never_panic_and_embed_validly() {
     eprintln!("fuzz jpeg: seed={seed} iters={iters} accepted={accepted} failed={}", failures.len());
     assert!(failures.is_empty(), "{} of {iters} inputs failed:\n{}", failures.len(), failures.join("\n"));
     assert!(accepted > 0, "no mutated header was accepted; the mutations are too destructive to test embedding");
+}
+
+// ---- PNG --------------------------------------------------------------------------------------------------
+
+const ADAM7: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+type Chunks = Vec<([u8; 4], Vec<u8>)>;
+
+/// A PNG as chunks. Random header fields (mostly a valid colour type and depth), a palette and a `tRNS` chunk of
+/// plausible and wrong sizes, and scanlines of exactly the length the header implies, so most files get past the
+/// size checks into the filters, the sample unpacking and the palette lookup.
+fn png_chunks(r: &mut Rng) -> Chunks {
+    let ctype = if r.chance(5) { *r.pick(&[1u8, 5, 7]) } else { *r.pick(&[0u8, 2, 3, 4, 6]) };
+    let valid: &[u8] = match ctype {
+        0 => &[1, 2, 4, 8, 16],
+        2 | 4 | 6 => &[8, 16],
+        3 => &[1, 2, 4, 8],
+        _ => &[8],
+    };
+    let depth = if r.chance(90) { *r.pick(valid) } else { *r.pick(&[0u8, 1, 3, 8, 16, 32]) };
+    let interlace = *r.pick(&[0u8, 0, 1, 1, 1, 2]);
+    let (w, h) = (1 + r.below(20) as usize, 1 + r.below(20) as usize);
+    let bits_pp = depth as usize * match ctype { 0 | 3 => 1, 2 => 3, 4 => 2, _ => 4 };
+    let passes: &[(usize, usize, usize, usize)] = if interlace == 1 { &ADAM7 } else { &[(0, 0, 1, 1)] };
+    let mut raw = Vec::new();
+    for &(xs, ys, dx, dy) in passes {
+        if xs >= w || ys >= h {
+            continue;
+        }
+        let (pw, ph) = ((w - xs).div_ceil(dx), (h - ys).div_ceil(dy));
+        for _ in 0..ph {
+            raw.push(if r.chance(97) { r.below(5) as u8 } else { r.below(256) as u8 });
+            raw.extend((0..(pw * bits_pp).div_ceil(8)).map(|_| r.below(256) as u8));
+        }
+    }
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[depth, ctype, 0, 0, interlace]);
+    if r.chance(2) {
+        ihdr.pop();
+    }
+    let mut chunks: Chunks = vec![(*b"IHDR", ihdr)];
+    if ctype == 3 || r.chance(5) {
+        let n = if r.chance(70) { 1usize << depth.min(8) } else { 1 + r.below(300) as usize };
+        chunks.push((*b"PLTE", (0..3 * n).map(|_| r.below(256) as u8).collect()));
+    }
+    if r.chance(40) {
+        let len = match ctype {
+            0 => 2,
+            2 => 6,
+            _ => r.below(20) as usize,
+        };
+        let len = if r.chance(10) { r.below(8) as usize } else { len };
+        let data = (0..len).map(|_| if r.chance(50) { r.below(2) as u8 } else { r.below(256) as u8 }).collect();
+        chunks.push((*b"tRNS", data));
+    }
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
+    let cut = r.below(z.len() as u64) as usize; // z is never empty
+    if r.chance(30) && cut > 0 {
+        chunks.push((*b"IDAT", z[..cut].to_vec()));
+        chunks.push((*b"IDAT", z[cut..].to_vec()));
+    } else {
+        chunks.push((*b"IDAT", z));
+    }
+    if r.chance(10) {
+        let at = 1 + r.below(chunks.len() as u64) as usize;
+        chunks.insert(at, (*r.pick(&[*b"gAMA", *b"tEXt", *b"acTL", *b"zzzz", *b"XTRA"]), vec![1, 2, 3]));
+    }
+    chunks.push((*b"IEND", vec![]));
+    chunks
+}
+
+/// A PNG file: the chunk list from `png_chunks`, usually mutated (bytes changed, a chunk dropped, repeated, swapped or
+/// retyped), written with correct CRCs so the damage reaches the decoder instead of the CRC check, and now and then
+/// with a wrong CRC, a cut end or trailing junk.
+fn png_bytes(r: &mut Rng) -> Vec<u8> {
+    let mut c = png_chunks(r);
+    match r.below(7) {
+        0 | 1 => {}
+        2 => {
+            for _ in 0..1 + r.below(3) {
+                let k = r.below(c.len() as u64) as usize;
+                if !c[k].1.is_empty() {
+                    let at = r.below(c[k].1.len() as u64) as usize;
+                    c[k].1[at] = r.below(256) as u8;
+                }
+            }
+        }
+        3 => {
+            let k = r.below(c.len() as u64) as usize;
+            c.remove(k);
+        }
+        4 => {
+            let k = r.below(c.len() as u64) as usize;
+            let again = c[k].clone();
+            c.insert(k, again);
+        }
+        5 => {
+            let (a, b) = (r.below(c.len() as u64) as usize, r.below(c.len() as u64) as usize);
+            c.swap(a, b);
+        }
+        _ => {
+            let k = r.below(c.len() as u64) as usize;
+            for b in &mut c[k].0 {
+                *b = r.below(256) as u8;
+            }
+        }
+    }
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    for (ty, data) in &c {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = ty.to_vec();
+        body.extend_from_slice(data);
+        let mut crc = crc32(&body);
+        if r.chance(2) {
+            crc ^= 1 << r.below(32);
+        }
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    if r.chance(5) {
+        out.truncate(r.below(out.len() as u64 + 1) as usize);
+    } else if r.chance(3) {
+        out.extend((0..r.below(16)).map(|_| r.below(256) as u8));
+    }
+    out
+}
+
+#[test]
+fn mutated_pngs_never_panic_and_embed_validly() {
+    let seed = env_u64("PDFGEN_FUZZ_SEED", 1);
+    let iters = env_u64("PDFGEN_FUZZ_ITERS", 300) * 5;
+    let mut accepted = 0u64;
+    let mut failures: Vec<String> = Vec::new();
+    for i in 0..iters {
+        let mut r = Rng(seed ^ 0x5EED_0000_0000_0000u64.wrapping_add(i.wrapping_mul(0x9E37_79B9)));
+        let b = png_bytes(&mut r);
+        let ctx = format!("seed={seed} iter={i} bytes={:02x?}", &b[..b.len().min(160)]);
+        let built = match catch_unwind(AssertUnwindSafe(|| Image::png(&b))) {
+            Err(_) => {
+                failures.push(format!("{ctx}: Image::png panicked"));
+                continue;
+            }
+            Ok(Err(Error::BadPng(m))) => {
+                if m.chars().any(char::is_control) {
+                    failures.push(format!("{ctx}: the error message holds a control character: {m:?}"));
+                }
+                continue;
+            }
+            Ok(Err(e)) => {
+                failures.push(format!("{ctx}: undocumented error {e:?}"));
+                continue;
+            }
+            Ok(Ok(img)) => img,
+        };
+        accepted += 1;
+        let mut d = Document::new();
+        d.add_image(built, 1.0 + r.below(500) as f32);
+        match catch_unwind(AssertUnwindSafe(|| d.render())) {
+            Err(_) => failures.push(format!("{ctx}: render panicked")),
+            Ok(Err(e)) => failures.push(format!("{ctx}: render failed {e:?}")),
+            Ok(Ok(bytes)) => {
+                // The vendored Arlington subset has no model for a soft mask (`XObjectImageSoftMask`), so a file that
+                // has one is not walked against it; `qpdf --check` takes its place here and veraPDF covers it in pdfa.rs.
+                let soft = bytes.windows(6).any(|w| w == b"/SMask");
+                if accepted % 10 == 1 {
+                    let mut errs = if soft { Vec::new() } else { common::arlington_errors(&bytes) };
+                    errs.extend(common::content::content_errors(&bytes));
+                    if soft || accepted % 20 == 1 {
+                        if let Err(e) = qpdf_check(&bytes, &format!("png-{seed}-{i}")) {
+                            errs.push(format!("qpdf --check failed: {}", e.trim()));
+                        }
+                    }
+                    if !errs.is_empty() {
+                        failures.push(format!("{ctx}: {} violation(s), first: {}", errs.len(), errs[0]));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("fuzz png: seed={seed} iters={iters} accepted={accepted} failed={}", failures.len());
+    assert!(failures.is_empty(), "{} of {iters} inputs failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(accepted > iters / 20, "only {accepted} of {iters} files were accepted; the generator is too destructive");
 }
 
 // ---- SVG --------------------------------------------------------------------------------------------------

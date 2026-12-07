@@ -95,6 +95,41 @@ fn tiny_jpeg(components: u8) -> Vec<u8> {
     j
 }
 
+/// A PNG of `w` x `h` pixels at `depth` bits and colour type `ctype`. `scanlines` is the data to compress, filter
+/// byte included.
+fn tiny_png(w: u32, h: u32, depth: u8, ctype: u8, plte: Option<&[u8]>, trns: Option<&[u8]>, scanlines: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+        let mut body = ty.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    }
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = [w.to_be_bytes(), h.to_be_bytes()].concat();
+    ihdr.extend_from_slice(&[depth, ctype, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    if let Some(p) = plte {
+        chunk(&mut out, b"PLTE", p);
+    }
+    if let Some(t) = trns {
+        chunk(&mut out, b"tRNS", t);
+    }
+    chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(scanlines, 6));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
 fn full_metadata() -> Metadata {
     let mut m = Metadata::default();
     m.title = Some("Quarterly \u{e9}report & <results>".into());
@@ -383,6 +418,21 @@ fn corpus_images_rgb_gray_and_jpeg() {
     d.add_image(Image::jpeg(tiny_jpeg(3)).unwrap(), 60.0);
     d.add_image(Image::jpeg(tiny_jpeg(1)).unwrap(), 60.0);
     validated("images", &d);
+}
+
+#[test]
+fn corpus_png_images_with_soft_masks() {
+    // The soft mask is a second image XObject per PNG with transparency; PDF/A-4 allows transparency, and veraPDF
+    // must agree for both kinds of mask source: an alpha channel and a palette `tRNS` chunk.
+    let mut d = Document::new();
+    d.set_pdfa(Some(PdfaLevel::A4));
+    let rgba = [0, 255, 0, 0, 255, 0, 0, 255, 128, 0, 0, 0, 255, 64, 9, 9, 9, 0];
+    d.add_image(Image::png(&tiny_png(2, 2, 8, 6, None, None, &rgba)).unwrap(), 60.0);
+    let rows = [0, 0b0101_0000, 0, 0b1010_0000];
+    d.add_image(Image::png(&tiny_png(4, 2, 1, 3, Some(&[255, 0, 0, 0, 0, 255]), Some(&[128]), &rows)).unwrap(), 60.0);
+    d.add_image(Image::png(&tiny_png(2, 2, 8, 2, None, None, &[0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12])).unwrap(), 60.0);
+    let b = validated("png_soft_masks", &d);
+    assert!(has(&b, "/SMask"), "a PNG with alpha writes a soft mask");
 }
 
 #[test]

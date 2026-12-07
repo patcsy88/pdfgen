@@ -337,9 +337,10 @@ int32_t pdfgen_doc_add_image_jpeg(PdfgenDoc *doc, const uint8_t *data, size_t le
  * bit depth is accepted, Adam7 interlacing included; the pixels are decoded here to 8-bit gray or RGB and
  * compressed again. An alpha channel or a tRNS chunk becomes a soft mask, and an image that turns out opaque
  * has none. Gamma, colour profile and animation chunks are ignored. A file that is not a PNG the engine can
- * read, or is over 100 million pixels, gives PDFGEN_ERR_CORE with the reason in pdfgen_last_error(), and the
- * document is unchanged. Errors: NULL doc, or NULL data with len above 0 (PDFGEN_ERR_NULL); width_pt not
- * finite and > 0 (PDFGEN_ERR_ARG). The data is copied. */
+ * read (an unknown critical chunk included), is over 100 million pixels, or would decode to more than 256 MiB
+ * (its scanline data, or its pixels and mask together), gives PDFGEN_ERR_CORE with the reason in
+ * pdfgen_last_error(), and the document is unchanged. Errors: NULL doc, or NULL data with len above 0
+ * (PDFGEN_ERR_NULL); width_pt not finite and > 0 (PDFGEN_ERR_ARG). The data is copied. */
 int32_t pdfgen_doc_add_image_png(PdfgenDoc *doc, const uint8_t *data, size_t len, float width_pt);
 
 /* Adds an SVG as vector graphics, width_pt points wide (finite and > 0; the height follows the SVG's aspect

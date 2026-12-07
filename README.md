@@ -242,8 +242,9 @@ The default page is A4 (595 x 842 pt) with 50 pt margins; see Page size and marg
 take 8-bit pixels; `Image::jpeg` embeds a baseline or progressive gray/RGB JPEG
 unchanged (CMYK is rejected). `Image::png` takes a PNG of any colour type and bit depth (Adam7 included), decodes it to
 8-bit gray or RGB, and turns an alpha channel or a `tRNS` chunk into a soft mask (an image that turns out opaque has
-none); gamma, colour profile and animation chunks are ignored. A file over 100 Mpx, or one whose inflated scanline data
-would pass 256 MiB, is `Error::BadPng`.
+none); gamma, colour profile and animation chunks are ignored and an unknown critical chunk is an error. A file over
+100 Mpx, or one whose inflated scanline data, or whose decoded pixels and soft mask, would pass 256 MiB, is
+`Error::BadPng`.
 
 ### Text and fonts
 
@@ -339,7 +340,9 @@ limits.max_content_bytes = 8 << 20;
 doc.set_limits(limits)?;
 ```
 
-The JPEG and PNG pixel cap (100 Mpx) and the PNG inflated-data cap (256 MiB) are not configurable.
+The JPEG and PNG pixel cap (100 Mpx) and the two PNG size caps (256 MiB each, for the inflated scanline data and for
+the decoded pixels with their soft mask) are not configurable. A lowered `max_content_bytes` is checked when `render`
+runs, not when an image is added.
 
 ### Metadata
 
@@ -1356,8 +1359,10 @@ radio buttons pass `ua2` (text fields and drop-downs are refused in PDF/UA mode,
 coverage-guided fuzzer: it builds random documents (text with parentheses,
 backslashes, control characters and non-Latin-1 characters; tables with zero
 columns, too many cells and very narrow columns; raw and JPEG images; page breaks;
-and NaN, infinite, zero, negative and huge sizes and widths) and 10 times as many
-mutated JPEG headers. For every input `render` must not panic, must return `Ok` or
+and NaN, infinite, zero, negative and huge sizes and widths), 10 times as many
+mutated JPEG headers, and 5 times as many mutated PNG files (a random header, palette and `tRNS` chunk with
+scanlines of the right length, then bytes changed or chunks dropped, repeated, swapped or retyped, with valid CRCs).
+For every input `render` must not panic, must return `Ok` or
 one of the documented errors, and every file it returns must pass layers 2 and 3
 above. One document in 20 also goes through `qpdf --check`, except documents that
 hold a header-only JPEG, which qpdf cannot decode.
@@ -1370,7 +1375,7 @@ a line number, and every file that renders must pass layers 2 and 3, one in 20 a
 a 1 MB attribute, entity expansion and huge or `NaN` numbers must each fail within a time budget and under a
 memory ceiling the test sets.
 
-The defaults (seed 1, 300 documents, 3000 JPEG mutations) take about 12 s in a debug
+The defaults (seed 1, 300 documents, 3000 JPEG mutations, 1500 PNG files) take about 12 s in a debug
 build. A failure prints the seed and iteration. For a longer run:
 
 ```bash
@@ -1394,6 +1399,9 @@ Limits, so "passes" isn't read as "certified":
 - **Model subset:** only the Arlington models reachable from objects this
   writer emits are vendored. A new object kind fails the check until its model is
   added (`ExtGState` was, for SVG opacity; the annotation, widget, field and appearance models, for annotations and forms).
+- **Soft masks:** the `XObjectImageSoftMask` model is not vendored, so the soft mask of a PNG with transparency is not
+  checked against Arlington. Those files are checked by `qpdf --check` (`core/tests/png.rs` and the randomised PNG test)
+  and, in PDF/A-4 mode, by veraPDF (`corpus_png_images_with_soft_masks`).
 - **Arlington's own scope:** Arlington doesn't cover every prose rule in ISO
   32000-2.
 - **Operator table:** written from the standard's operator summary, not checked

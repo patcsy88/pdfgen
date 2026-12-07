@@ -1,6 +1,7 @@
 //! PNG decoder for [`crate::Image::png`]: colour types 0, 2, 3, 4 and 6, bit depths 1 to 16, Adam7 interlacing,
 //! `PLTE` and `tRNS`. Output is 8-bit gray or RGB plus an optional 8-bit alpha plane. Colour management chunks
-//! (`gAMA`, `cHRM`, `sRGB`, `iCCP`) and animation chunks are ignored: an APNG decodes as its default image.
+//! (`gAMA`, `cHRM`, `sRGB`, `iCCP`) and animation chunks are ignored: an APNG decodes as its default image. Any
+//! other chunk whose type starts with an upper-case letter is critical, and an unknown one is an error.
 
 use crate::Error;
 
@@ -11,6 +12,10 @@ const MAX_PIXELS: u64 = 100_000_000;
 
 /// Largest inflated scanline data, the default content ceiling.
 const MAX_RAW_BYTES: u64 = 256 << 20;
+
+/// Largest decoded image, pixels and soft mask together: the default content ceiling again. The image counts toward
+/// `max_content_bytes` once it is laid out, so a larger one can never render.
+const MAX_DECODED_BYTES: u64 = 256 << 20;
 
 const CRC_TABLE: [u32; 256] = {
     let mut t = [0u32; 256];
@@ -34,6 +39,16 @@ fn crc32(data: &[u8]) -> u32 {
 
 fn bad<T>(m: impl Into<String>) -> Result<T, Error> {
     Err(Error::BadPng(m.into()))
+}
+
+/// A chunk type for an error message: the four letters, or hex when a byte is not an ASCII letter, so a file cannot
+/// put control characters into the message.
+fn type_name(ty: &[u8]) -> String {
+    if ty.iter().all(u8::is_ascii_alphabetic) {
+        String::from_utf8_lossy(ty).into_owned()
+    } else {
+        ty.iter().fold(String::from("0x"), |s, b| s + &format!("{b:02x}"))
+    }
 }
 
 pub(crate) struct Decoded {
@@ -63,7 +78,10 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn unfilter(ft: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Result<(), Error> {
+/// Reverses filter `ft` in place on `cur`. `prev` is the row above, already unfiltered, or `None` for the first row
+/// of a pass, which counts as all zeros.
+fn unfilter(ft: u8, cur: &mut [u8], prev: Option<&[u8]>, bpp: usize) -> Result<(), Error> {
+    let up = |i: usize| prev.map_or(0, |p| p[i]);
     match ft {
         0 => {}
         1 => {
@@ -73,19 +91,19 @@ fn unfilter(ft: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Result<(), Error
         }
         2 => {
             for i in 0..cur.len() {
-                cur[i] = cur[i].wrapping_add(prev[i]);
+                cur[i] = cur[i].wrapping_add(up(i));
             }
         }
         3 => {
             for i in 0..cur.len() {
                 let a = if i >= bpp { cur[i - bpp] as u16 } else { 0 };
-                cur[i] = cur[i].wrapping_add(((a + prev[i] as u16) / 2) as u8);
+                cur[i] = cur[i].wrapping_add(((a + up(i) as u16) / 2) as u8);
             }
         }
         4 => {
             for i in 0..cur.len() {
-                let (a, c) = if i >= bpp { (cur[i - bpp], prev[i - bpp]) } else { (0, 0) };
-                cur[i] = cur[i].wrapping_add(paeth(a, prev[i], c));
+                let (a, c) = if i >= bpp { (cur[i - bpp], up(i - bpp)) } else { (0, 0) };
+                cur[i] = cur[i].wrapping_add(paeth(a, up(i), c));
             }
         }
         n => return bad(format!("unknown filter type {n}")),
@@ -128,7 +146,7 @@ pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
         let data = &b[pos + 8..pos + 8 + len];
         let c = &b[pos + 8 + len..pos + 12 + len];
         if crc32(&b[pos + 4..pos + 8 + len]) != u32::from_be_bytes([c[0], c[1], c[2], c[3]]) {
-            return bad(format!("CRC mismatch in {} chunk", String::from_utf8_lossy(ty)));
+            return bad(format!("CRC mismatch in {} chunk", type_name(ty)));
         }
         pos += 12 + len;
         if ihdr.is_none() && ty != b"IHDR" {
@@ -148,6 +166,7 @@ pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
                 ended = true;
                 break;
             }
+            _ if ty[0] & 0x20 == 0 => return bad(format!("unknown critical chunk {}", type_name(ty))),
             _ => {}
         }
     }
@@ -191,12 +210,16 @@ pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
         (3, _) => return bad("palette image without a valid PLTE chunk"),
         _ => &[],
     };
+    // A colour key keeps only the low `depth` bits of each value; a decoder must mask the rest (PNG 3rd ed. 11.3.2.1).
+    let mask: u16 = if depth == 16 { 0xFFFF } else { (1 << depth) - 1 };
     let key: Option<[u16; 3]> = match (ctype, trns) {
         (4 | 6, Some(_)) => return bad("tRNS chunk with a colour type that has an alpha channel"),
-        (0, Some(t)) if t.len() == 2 => Some([u16::from_be_bytes([t[0], t[1]]), 0, 0]),
-        (2, Some(t)) if t.len() == 6 => {
-            Some([u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]]), u16::from_be_bytes([t[4], t[5]])])
-        }
+        (0, Some(t)) if t.len() == 2 => Some([u16::from_be_bytes([t[0], t[1]]) & mask, 0, 0]),
+        (2, Some(t)) if t.len() == 6 => Some([
+            u16::from_be_bytes([t[0], t[1]]) & mask,
+            u16::from_be_bytes([t[2], t[3]]) & mask,
+            u16::from_be_bytes([t[4], t[5]]) & mask,
+        ]),
         (0 | 2, Some(_)) => return bad("tRNS chunk has the wrong length"),
         _ => None,
     };
@@ -207,7 +230,10 @@ pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
     };
     let has_alpha = ctype == 4 || ctype == 6 || key.is_some() || !pal_alpha.is_empty();
 
-    // Size of the scanline data, checked before inflating.
+    // Sizes, checked before inflating. The scanline data comes first. The decoded pixels and soft mask can be far
+    // larger (a 1-bit palette image grows 24 times, 32 with a mask) and are what the image costs once it is laid out.
+    let gray = ctype == 0 || ctype == 4;
+    let oc = if gray { 1 } else { 3 };
     let passes: &[(usize, usize, usize, usize)] = if interlace == 1 { &ADAM7 } else { &[(0, 0, 1, 1)] };
     let dims = |&(xs, ys, dx, dy): &(usize, usize, usize, usize)| {
         (if w > xs { (w - xs).div_ceil(dx) } else { 0 }, if h > ys { (h - ys).div_ceil(dy) } else { 0 })
@@ -222,15 +248,17 @@ pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
     if expected > MAX_RAW_BYTES {
         return bad(format!("{expected} bytes of image data exceed the {MAX_RAW_BYTES} byte limit"));
     }
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, expected as usize)
+    let decoded = w as u64 * h as u64 * (oc + has_alpha as usize) as u64;
+    if decoded > MAX_DECODED_BYTES {
+        return bad(format!("the decoded image would take {decoded} bytes, over the {MAX_DECODED_BYTES} byte limit"));
+    }
+    let mut raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, expected as usize)
         .map_err(|e| Error::BadPng(format!("bad IDAT stream: {:?}", e.status)))?;
     drop(idat);
     if raw.len() as u64 != expected {
         return bad(format!("image data is {} bytes, expected {expected}", raw.len()));
     }
 
-    let gray = ctype == 0 || ctype == 4;
-    let oc = if gray { 1 } else { 3 };
     let mut pixels = vec![0u8; w * h * oc];
     let mut alpha = if has_alpha { Some(vec![255u8; w * h]) } else { None };
     let scale = |v: u16| -> u8 {
@@ -248,11 +276,14 @@ pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
             continue;
         }
         let stride = (pw * bits_pp).div_ceil(8);
-        let mut prev = vec![0u8; stride];
-        let mut cur = vec![0u8; stride];
+        let mut prev_off: Option<usize> = None;
         for row in 0..ph {
-            cur.copy_from_slice(&raw[off + 1..off + 1 + stride]);
-            unfilter(raw[off], &mut cur, &prev, bpp)?;
+            // Unfiltered in place: the row above is already final, so no row buffers are allocated.
+            let (done, rest) = raw.split_at_mut(off);
+            let prev = prev_off.map(|o| &done[o + 1..o + 1 + stride]);
+            unfilter(rest[0], &mut rest[1..1 + stride], prev, bpp)?;
+            let cur = &rest[1..1 + stride];
+            prev_off = Some(off);
             off += 1 + stride;
             let y = p.1 + row * p.3;
             for i in 0..pw {
@@ -301,7 +332,6 @@ pub(crate) fn decode(b: &[u8]) -> Result<Decoded, Error> {
                     }
                 }
             }
-            std::mem::swap(&mut prev, &mut cur);
         }
     }
     if alpha.as_ref().is_some_and(|a| a.iter().all(|&v| v == 255)) {

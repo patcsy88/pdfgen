@@ -25,6 +25,16 @@ fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&body).to_be_bytes());
 }
 
+/// `png` with one more chunk spliced in at byte offset `at`: 8 is right after the signature, 33 right after IHDR.
+fn with_chunk(png: &[u8], at: usize, ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut c = Vec::new();
+    chunk(&mut c, ty, data);
+    let mut v = png[..at].to_vec();
+    v.extend_from_slice(&c);
+    v.extend_from_slice(&png[at..]);
+    v
+}
+
 struct Png {
     w: u32,
     h: u32,
@@ -380,6 +390,17 @@ fn malformed_pngs_are_refused_not_panicked() {
         p.plte = Some(vec![1, 2, 3, 4]);
         p.rows = rows8(4, 4, 1, |_, _, _| 0);
     }), "PLTE not a multiple of 3");
+    bad(&with(&|p| {
+        p.ctype = 3;
+        p.plte = Some(vec![1, 2, 3, 4, 5, 6]);
+        p.trns = Some(vec![0; 3]);
+        p.rows = rows8(4, 4, 1, |x, _, _| (x % 2) as u8);
+    }), "tRNS with more entries than the palette");
+    bad(&with_chunk(&good, 8, b"gAMA", &[0; 4]), "a chunk ahead of IHDR");
+    let mut v = good.clone();
+    let idat = good.windows(4).position(|w| w == b"IDAT").unwrap();
+    v[idat + 4] ^= 1; // first byte of the IDAT data: its CRC no longer matches
+    bad(&v, "IDAT CRC");
 }
 
 #[test]
@@ -391,4 +412,178 @@ fn pixel_limit_is_checked_before_inflating() {
         Err(Error::BadPng(m)) => assert!(m.contains("limit"), "{m}"),
         other => panic!("expected BadPng over the limit, got {other:?}"),
     }
+}
+
+#[test]
+fn decoded_size_is_checked_before_inflating() {
+    // The scanline data passes its cap in both cases; what would be allocated afterwards does not. The IDAT holds
+    // one tiny row, so a decoder that got as far as inflating would fail with a different message.
+    let refused = |p: &Png, what: &str| match Image::png(&p.encode(&[])) {
+        Err(Error::BadPng(m)) => assert!(m.contains("decoded"), "{what}: {m}"),
+        other => panic!("{what}: expected BadPng over the decoded limit, got {other:?}"),
+    };
+    // 10000 x 10000 at 1 bit: 12.5 MB of scanlines, 300 MB of RGB and 100 MB of mask once decoded.
+    let mut p = Png::new(10000, 10000, 1, 3);
+    p.plte = Some(vec![0, 0, 0, 255, 255, 255]);
+    p.trns = Some(vec![0]);
+    p.rows = vec![vec![0; 3]];
+    refused(&p, "1-bit palette with tRNS");
+    // One row of 89478485 RGB pixels: the scanlines are exactly 256 MiB and the pixels 256 MiB - 1, so a colour key's
+    // mask is what takes the decoded image over the cap.
+    let mut p = Png::new(89_478_485, 1, 8, 2);
+    p.trns = Some(vec![0; 6]);
+    p.rows = vec![vec![0; 3]];
+    refused(&p, "RGB with a colour key");
+    p.trns = None;
+    match Image::png(&p.encode(&[])) {
+        Err(Error::BadPng(m)) => assert!(m.starts_with("image data is"), "without the mask both caps hold: {m}"),
+        other => panic!("expected BadPng for the short scanline data, got {other:?}"),
+    }
+}
+
+#[test]
+fn colour_key_is_masked_to_the_bit_depth() {
+    // A key is two bytes per sample in the file; below 16 bits only the low `depth` bits count.
+    let mut p = Png::new(2, 1, 8, 0);
+    p.rows = vec![vec![0, 7]];
+    p.trns = Some(vec![0x01, 0x00]);
+    let (_, _, cs, data, mask) = only(vec![Image::png(&p.encode(&[])).unwrap()]);
+    assert_eq!((cs.as_str(), data, mask.unwrap()), ("DeviceGray", vec![0, 7], vec![0, 255]), "8-bit gray, key 0x0100 is 0");
+
+    let mut p = Png::new(2, 1, 1, 0);
+    p.rows = vec![vec![0b01_000000]];
+    p.trns = Some(vec![0xFF, 0xFF]);
+    let (_, _, _, data, mask) = only(vec![Image::png(&p.encode(&[])).unwrap()]);
+    assert_eq!((data, mask.unwrap()), (vec![0, 255], vec![255, 0]), "1-bit gray, key 0xFFFF is 1");
+
+    let mut p = Png::new(2, 1, 8, 2);
+    p.rows = vec![vec![0x12, 0x34, 0x56, 0x12, 0x34, 0x57]];
+    p.trns = Some(vec![0xAB, 0x12, 0xCD, 0x34, 0xEF, 0x56]);
+    let (_, _, _, data, mask) = only(vec![Image::png(&p.encode(&[])).unwrap()]);
+    assert_eq!((data.len(), mask.unwrap()), (6, vec![0, 255]), "8-bit RGB, key (0x12, 0x34, 0x56)");
+
+    // At 16 bits nothing is masked: the whole value must match.
+    let mut p = Png::new(2, 1, 16, 0);
+    p.rows = vec![vec![0x12, 0x34, 0x02, 0x34]];
+    p.trns = Some(vec![0x12, 0x34]);
+    let (_, _, _, data, mask) = only(vec![Image::png(&p.encode(&[])).unwrap()]);
+    assert_eq!((data, mask.unwrap()), (vec![0x12, 0x02], vec![0, 255]), "16-bit gray");
+}
+
+#[test]
+fn ancillary_chunks_are_skipped_and_unknown_critical_ones_refused() {
+    let mut p = Png::new(3, 2, 8, 2);
+    p.rows = rows8(3, 2, 3, pix);
+    let good = p.encode(&[]);
+    let want = only(vec![Image::png(&good).unwrap()]);
+    // Colour management, text, physical size and APNG chunks after IHDR, and a private ancillary one.
+    for ty in [b"gAMA", b"iCCP", b"pHYs", b"tEXt", b"acTL", b"fcTL", b"zzzz"] {
+        let png = with_chunk(&good, 33, ty, &[1, 2, 3, 4, 5]);
+        let name = String::from_utf8_lossy(ty);
+        assert_eq!(only(vec![Image::png(&png).unwrap_or_else(|e| panic!("{name}: {e}"))]), want, "{name}");
+    }
+    // APNG frame data after the default image's IDAT.
+    let png = with_chunk(&good, good.len() - 12, b"fdAT", &[0, 0, 0, 1, 9, 9]);
+    assert_eq!(only(vec![Image::png(&png).unwrap()]), want, "fdAT");
+
+    // An upper-case first letter makes a chunk critical: one the decoder does not know cannot be skipped.
+    for ty in [b"XTRA", b"Abcd"] {
+        match Image::png(&with_chunk(&good, 33, ty, &[0])) {
+            Err(Error::BadPng(m)) => assert!(m.contains("critical") && m.contains(&*String::from_utf8_lossy(ty)), "{m}"),
+            other => panic!("{}: expected BadPng, got {other:?}", String::from_utf8_lossy(ty)),
+        }
+    }
+}
+
+#[test]
+fn chunk_type_in_an_error_is_printable() {
+    let mut p = Png::new(1, 1, 8, 0);
+    p.rows = vec![vec![0]];
+    let good = p.encode(&[]);
+    // A chunk of four bytes that are not letters and a wrong CRC, right after IHDR: the message must not carry them.
+    let mut v = good[..33].to_vec();
+    v.extend_from_slice(&[0, 0, 0, 0, 0x0A, 0x1B, b'[', b'2', 0, 0, 0, 0]);
+    v.extend_from_slice(&good[33..]);
+    match Image::png(&v) {
+        Err(Error::BadPng(m)) => {
+            assert!(m.contains("CRC"), "{m}");
+            assert!(!m.chars().any(char::is_control), "{m:?}");
+        }
+        other => panic!("expected BadPng, got {other:?}"),
+    }
+    // An ordinary type is still named.
+    let mut v = good.clone();
+    v[20] ^= 1;
+    match Image::png(&v) {
+        Err(Error::BadPng(m)) => assert!(m.contains("IHDR"), "{m}"),
+        other => panic!("expected BadPng, got {other:?}"),
+    }
+}
+
+/// Packs samples of `depth` bits (1, 2, 4, 8 or 16) into one scanline, most significant bit first.
+fn pack(depth: usize, samples: &[u16]) -> Vec<u8> {
+    let mut row = vec![0u8; (samples.len() * depth).div_ceil(8)];
+    for (i, &s) in samples.iter().enumerate() {
+        match depth {
+            16 => row[2 * i..2 * i + 2].copy_from_slice(&s.to_be_bytes()),
+            8 => row[i] = s as u8,
+            _ => row[i * depth / 8] |= (s as u8) << (8 - depth - i * depth % 8),
+        }
+    }
+    row
+}
+
+#[test]
+fn adam7_matches_non_interlaced_below_8_bits_and_at_16() {
+    for (ctype, depth) in [(0u8, 1usize), (0, 2), (0, 4), (0, 16), (3, 1), (3, 2), (3, 4), (3, 8)] {
+        let max: u32 = if depth == 16 { 0xFFFF } else { (1 << depth) - 1 };
+        let pal: Vec<u8> = (0..=max.min(255) as usize).flat_map(|i| [(i * 3) as u8, (255 - i) as u8, (i ^ 0x55) as u8]).collect();
+        for (w, h) in [(11usize, 9usize), (1, 1), (3, 2), (8, 8), (9, 3)] {
+            let val = |x: usize, y: usize| (((x * 7 + y * 5 + 1) * 4001) as u32 % (max + 1)) as u16;
+            let full: Vec<Vec<u16>> = (0..h).map(|y| (0..w).map(|x| val(x, y)).collect()).collect();
+            let mut flat = Png::new(w as u32, h as u32, depth as u8, ctype);
+            flat.rows = full.iter().map(|r| pack(depth, r)).collect();
+            let mut inter = Png::new(w as u32, h as u32, depth as u8, ctype);
+            inter.interlace = 1;
+            let (mut rows, mut starts) = (vec![], vec![]);
+            for &(xs, ys, dx, dy) in &ADAM7 {
+                if xs >= w || ys >= h {
+                    continue;
+                }
+                starts.push(rows.len());
+                for y in (ys..h).step_by(dy) {
+                    let samples: Vec<u16> = (xs..w).step_by(dx).map(|x| full[y][x]).collect();
+                    rows.push(pack(depth, &samples));
+                }
+            }
+            inter.rows = rows;
+            if ctype == 3 {
+                flat.plte = Some(pal.clone());
+                inter.plte = Some(pal.clone());
+            }
+            let ctx = format!("colour type {ctype}, {depth} bits, {w}x{h}");
+            let f = images(&render(vec![Image::png(&flat.encode(&[])).unwrap(), Image::png(&inter.encode(&starts)).unwrap()]));
+            assert_eq!(f.len(), 2, "{ctx}");
+            assert_eq!(f[0], f[1], "{ctx}: interlaced and plain differ");
+            if ctype == 0 {
+                let want: Vec<u8> = full.iter().flatten().map(|&v| if depth == 16 { (v >> 8) as u8 } else { (v as u32 * 255 / max) as u8 }).collect();
+                assert_eq!(f[0].3, want, "{ctx}: gray scaling");
+            }
+        }
+    }
+}
+
+#[test]
+fn rgba_16_bit_and_gray_alpha_8_bit() {
+    let mut p = Png::new(2, 1, 16, 6);
+    p.rows = vec![vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01, 0x02]];
+    let (_, _, cs, data, mask) = only(vec![Image::png(&p.encode(&[])).unwrap()]);
+    assert_eq!(cs, "DeviceRGB");
+    assert_eq!(data, [0x11, 0x33, 0x55, 0x99, 0xBB, 0xDD]);
+    assert_eq!(mask.unwrap(), [0x77, 0x01]);
+
+    let mut p = Png::new(2, 1, 8, 4);
+    p.rows = vec![vec![10, 200, 20, 0]];
+    let (_, _, cs, data, mask) = only(vec![Image::png(&p.encode(&[])).unwrap()]);
+    assert_eq!((cs.as_str(), data, mask.unwrap()), ("DeviceGray", vec![10, 20], vec![200, 0]));
 }
