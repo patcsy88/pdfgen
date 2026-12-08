@@ -45,11 +45,12 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   above and rejects everything else by name and line. Images come only from `data:` URIs and nothing reads a file or
   the network. In the Rust core, the C ABI and all five wrappers (see [HTML and CSS](#html-and-css)).
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.7.0`.
+  `go get github.com/patcsy88/pdfgen/go@v0.8.0`.
 
 ### Release history
 
-The latest release is [v0.7.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.2) (2026-12-05). Earlier ones are
+The latest release is [v0.8.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.0) (2026-12-08). Earlier ones are
+[v0.7.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.2) (2026-12-05),
 [v0.7.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.1) (2026-12-04),
 [v0.7.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.0) (2026-12-01),
 [v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) (2026-11-29),
@@ -86,7 +87,15 @@ add `AnnotKind`, `Field`, `FieldKind`, `Block::Field`, `Document::annotate_last`
 on `Error` or `Block` that lists every variant must add an arm). A document that uses none of them renders byte for
 byte as before.
 v0.7.2 changes no public API and no output: it adds a concurrent stress test to the Rust core and refreshes the
-roadmap. `git log v0.7.2..HEAD` lists anything pushed to `main` since.
+roadmap.
+v0.8.0 adds page size and margins (see [Page size and margins](#page-size-and-margins)) and PNG images, including `data:` PNG
+images in `add_html`; it is a minor release because the public Rust API gained `PageSetup`, `Document::page`,
+`Document::set_page`, `Image::png` and `Error::BadPng` (a `match` on `Error` that lists every variant must add an arm), and the
+C ABI gained `pdfgen_doc_set_page` and `pdfgen_doc_add_image_png`, with a call for each in the five wrappers. A document
+that sets no page and adds no PNG renders byte for byte as in v0.7.2. One behaviour differs: the messages of `add_html`
+and `Svg::parse` write a control character of the input as an escape (`\n`), so a message stays one line. The vendored
+Arlington models gained the soft mask of an image, and the `pdfgen-core` package gained its crates.io metadata and licence
+texts. `git log v0.8.0..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
 |---|---|---|---|---|

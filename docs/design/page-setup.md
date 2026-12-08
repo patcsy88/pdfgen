@@ -1,6 +1,6 @@
 # Design note: page size and margins
 
-Status: implemented after v0.7.2 (`core/src/lib.rs`, `core/src/forms.rs`, `core/src/html/convert.rs`, `ffi/src/lib.rs`).
+Status: implemented in v0.8.0 (`core/src/lib.rs`, `core/src/forms.rs`, `core/src/html/convert.rs`, `ffi/src/lib.rs`).
 Roadmap item: P0, "Text, tables, images and pagination" (the main gap there was a fixed A4 page with 50 pt margins).
 
 ## Problem
