@@ -1,0 +1,10 @@
+<Project>
+
+  <!-- Each project writes packages.lock.json: the exact version and SHA-512 content hash of every package it restores.
+       CI restores in locked mode, which fails if a package or a hash differs from the lock file. After a change to a
+       PackageReference, run dotnet restore on this directory with its force-evaluate option and commit the lock files. -->
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+
+</Project>

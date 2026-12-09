@@ -40,6 +40,23 @@
   </dependencies>
 
   <build>
+    <!-- Plugins this build runs without naming them: Maven picks a version for itself, and 3.8.x, 3.9.x and 3.10.x pick
+         different ones. The resources plugin runs in every build; license-check.py and dependency-lock.py call the
+         dependency plugin by its full name. maven.lock holds the SHA-256 of every jar a build downloads. -->
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-resources-plugin</artifactId>
+          <version>3.5.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-dependency-plugin</artifactId>
+          <version>3.11.0</version>
+        </plugin>
+      </plugins>
+    </pluginManagement>
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

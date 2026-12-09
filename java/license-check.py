@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Checks every package Maven resolves for java/ (test scope included) against the license allowlist.
 
-Run from java/: `python3 license-check.py`. Exits 0 only if every package's declared license is allowed.
+Run from java/: `python3 license-check.py [--repo DIR]`. Exits 0 only if every package's declared license is allowed.
+DIR is the local repository Maven uses, default ~/.m2/repository. CI gives it the one its build filled, so the POMs
+read here are the ones that build used.
 The license comes from the package's POM <licenses> block, following <parent> POMs. A package whose POMs
 declare nothing must be listed in UNDECLARED with the evidence, otherwise the check fails.
 """
@@ -26,16 +28,16 @@ NAMES = {
 # No <licenses> in any POM; the license is in the jar. slf4j-api's META-INF/LICENSE.txt is the MIT text.
 UNDECLARED = {("org.slf4j", "slf4j-api"): "MIT"}
 
-REPO = Path.home() / ".m2" / "repository"
+DEFAULT_REPO = Path.home() / ".m2" / "repository"
 
 
-def pom_path(group: str, artifact: str, version: str) -> Path:
-    return REPO / group.replace(".", "/") / artifact / version / f"{artifact}-{version}.pom"
+def pom_path(repo: Path, group: str, artifact: str, version: str) -> Path:
+    return repo / group.replace(".", "/") / artifact / version / f"{artifact}-{version}.pom"
 
 
-def declared(group: str, artifact: str, version: str) -> list[str]:
+def declared(repo: Path, group: str, artifact: str, version: str) -> list[str]:
     """License names from the POM, or from the nearest parent that declares any."""
-    pom = pom_path(group, artifact, version)
+    pom = pom_path(repo, group, artifact, version)
     if not pom.is_file():
         return []
     text = pom.read_text(encoding="utf-8")
@@ -45,14 +47,16 @@ def declared(group: str, artifact: str, version: str) -> list[str]:
     parent = re.search(r"<parent>(.*?)</parent>", text, re.S)
     if parent:
         g, a, v = (re.search(rf"<{t}>(.*?)</{t}>", parent.group(1)).group(1).strip() for t in ("groupId", "artifactId", "version"))
-        return declared(g, a, v)
+        return declared(repo, g, a, v)
     return []
 
 
-def resolved() -> list[tuple[str, str, str]]:
+def resolved(repo: Path) -> list[tuple[str, str, str]]:
     with tempfile.NamedTemporaryFile("r", suffix=".txt") as out:
         subprocess.run(
-            ["mvn", "-q", "-B", "dependency:list", "-DincludeScope=test", f"-DoutputFile={out.name}"],
+            # The goal is named in full: a short prefix makes Maven open every default plugin to find the match, and
+            # the version comes from pluginManagement in pom.xml.
+            ["mvn", "-q", "-B", f"-Dmaven.repo.local={repo}", "org.apache.maven.plugins:maven-dependency-plugin:list", "-DincludeScope=test", f"-DoutputFile={out.name}"],
             check=True,
             capture_output=True,
         )
@@ -65,14 +69,21 @@ def resolved() -> list[tuple[str, str, str]]:
     return sorted(found)
 
 
-def main() -> int:
-    packages = resolved()
+def main(argv: list[str]) -> int:
+    if argv == []:
+        repo = DEFAULT_REPO
+    elif len(argv) == 2 and argv[0] == "--repo":
+        repo = Path(argv[1]).resolve()
+    else:
+        print("usage: license-check.py [--repo DIR]", file=sys.stderr)
+        return 2
+    packages = resolved(repo)
     if not packages:
         print("no packages resolved; is this run from java/?", file=sys.stderr)
         return 1
     failed = False
     for group, artifact, version in packages:
-        names = declared(group, artifact, version)
+        names = declared(repo, group, artifact, version)
         licenses = {NAMES.get(n.lower(), n) for n in names} or (
             {UNDECLARED[(group, artifact)]} if (group, artifact) in UNDECLARED else set()
         )
@@ -85,4 +96,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

@@ -20,8 +20,10 @@ Run from the repo root. Wrapper tests need `cargo build --release -p ffi` first,
 | Node | `cd node && npm ci && npm test` |
 | Python | `cd python && python3 -W error -m unittest discover -s tests` |
 | Java | `cd java && mvn -B test` |
+| Maven jar lock | `cd java && python3 dependency-lock.py` |
 | Go | `cd go && LD_LIBRARY_PATH=../target/release go test -race -count=1 ./...` |
 | .NET | `cd dotnet && dotnet test` |
+| NuGet lock | `dotnet restore dotnet --locked-mode` |
 
 Run only the check that covers your change, not every one of them.
 
@@ -71,7 +73,7 @@ Pick the least-capable agent that can do the job.
 
 **Versions.** The source is `[workspace.package]` in `Cargo.toml`. A bump touches 8 more sites; `tools/version-check.py` lists any that differ.
 
-**Lockfiles.** Commit a manifest change and its lockfile together. Splitting them breaks `--locked` and `npm ci`.
+**Lockfiles.** Commit a manifest change and its lockfile together. Splitting them breaks `--locked`, `npm ci` and `dotnet restore --locked-mode`. The NuGet lock files are `dotnet/*/packages.lock.json` (`dotnet restore dotnet --force-evaluate` regenerates them) and Maven's is `java/maven.lock` (`cd java && python3 dependency-lock.py --update`, with the oldest Maven in use, 3.8.7). Both are generated: do not edit them by hand.
 
 **Licenses.** New dependencies must pass `deny.toml` (Rust) and the npm allowlists. Wrappers have no third-party runtime dependencies except `koffi` in the Node wrapper; add no others.
 

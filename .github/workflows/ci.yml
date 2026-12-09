@@ -97,7 +97,17 @@ jobs:
       - name: Install qpdf
         run: sudo apt-get update && sudo apt-get install -y qpdf
       - run: cargo build --release -p ffi --locked
-      - run: dotnet test dotnet/
+      - name: Restore in locked mode; the lock files must be committed and unchanged
+        # Locked mode checks each package's version and content hash against packages.lock.json, but writes a missing
+        # lock file instead of failing, so a lock file that was never committed has to be caught here.
+        run: |
+          dotnet restore dotnet/ --locked-mode
+          if [ -n "$(git status --porcelain -- dotnet)" ]; then
+            git status --short -- dotnet
+            echo "::error::the restore created or changed files under dotnet/; commit the packages.lock.json files"
+            exit 1
+          fi
+      - run: dotnet test dotnet/ --no-restore
       - run: PDFGEN_CHECK_DIR=dotnet/PdfGen.Tests/bin/Debug/net10.0 cargo test -p pdfgen-core --test external_pdfs --locked
 
   node:
@@ -164,10 +174,14 @@ jobs:
       - name: Install qpdf
         run: sudo apt-get update && sudo apt-get install -y qpdf
       - run: cargo build --release -p ffi --locked
-      - run: mvn -B test
+      # One local repository for every Maven step, filled by nothing else: the jars checked at the end are the jars used.
+      - run: mvn -B -C -Dmaven.repo.local=${{ runner.temp }}/m2 test
         working-directory: java
       - run: PDFGEN_CHECK_DIR=java/test-output cargo test -p pdfgen-core --test external_pdfs --locked
-      - run: python3 license-check.py
+      - run: python3 license-check.py --repo ${{ runner.temp }}/m2
+        working-directory: java
+      - name: Every jar the build downloaded matches java/maven.lock
+        run: python3 dependency-lock.py --repo ${{ runner.temp }}/m2
         working-directory: java
 
   go:

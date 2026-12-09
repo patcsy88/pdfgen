@@ -140,6 +140,7 @@ cd .. && PDFGEN_CHECK_DIR=python/test-output cargo test -p pdfgen-core --test ex
 cd java && mvn test                                  # writes java/test-output/*.pdf
 cd .. && PDFGEN_CHECK_DIR=java/test-output cargo test -p pdfgen-core --test external_pdfs
 cd java && python3 license-check.py                  # every Maven package, test scope included
+cd java && python3 dependency-lock.py                # every jar Maven downloads against java/maven.lock; needs the network
 
 # Go: needs the release library above, Go, a C compiler (cgo) and qpdf on PATH. Standard library only.
 cd go && LD_LIBRARY_PATH=../target/release go test ./...   # writes go/test-output/*.pdf
@@ -150,7 +151,10 @@ python3 tools/version-check.py                       # every manifest carries th
 ```
 
 The .NET build fails with a clear message if that library is missing. NuGet
-restores 13 test-only packages (MIT / Apache-2.0; listed in `dotnet/NOTICE.txt`). To keep the NuGet cache and
+restores 13 test-only packages (MIT / Apache-2.0; listed in `dotnet/NOTICE.txt`) and checks the version and SHA-512
+content hash of each against `packages.lock.json` (`dotnet/Directory.Build.props` turns the lock files on). CI restores with
+`dotnet restore dotnet/ --locked-mode`, which fails on any difference; after you change a `PackageReference`, run
+`dotnet restore dotnet/ --force-evaluate` and commit both lock files. To keep the NuGet cache and
 dotnet's per-user files inside this directory instead of `~/.nuget` and
 `~/.dotnet`, set these first (`.dotnet-home/` is git-ignored):
 
@@ -172,6 +176,8 @@ and on pull requests: one job each for Rust (tests, `tools/abi-check.py`,
 `tools/version-check.py`, `tools/gen_fontdata.py --check`, `cargo deny check`), .NET, Node.js (24 and 26), Python (3.10 and
 3.13), Java and Go (1.24 and stable). Each wrapper job builds the release library, runs
 the wrapper's tests and, except .NET, the `external_pdfs` checks.
+The .NET job restores in locked mode and fails if the restore creates or changes a lock file. The Java job gives every
+Maven step one local repository and checks every jar in it against `java/maven.lock`.
 Every action is pinned to a commit SHA. The workflow passes `actionlint` and runs green on GitHub,
 including the Temurin JDK 25 build, Python 3.10, and Node 24 and 26.
 
@@ -1112,6 +1118,17 @@ The Java tests (27) write every PDF to `java/test-output/` (git-ignored) and req
 separately over that directory with the `external_pdfs` test shown under Build and
 test. `license-check.py` reads each resolved package's license from its POM and
 exits 1 unless it is one of the seven allowed licenses.
+
+Maven has no lock file of its own. `pom.xml` pins every plugin the build runs, and `java/maven.lock` holds the SHA-256
+of every jar a build downloads: the test dependencies, the plugins and what they need, and Surefire's TestNG provider.
+`python3 dependency-lock.py` builds and tests in an empty local repository and exits 1 if a downloaded jar is not in the
+lock or differs from it; `--update` rewrites the lock. CI gives every Maven step one local repository
+(`-Dmaven.repo.local`) and runs `python3 dependency-lock.py --repo DIR` on it, so the jars it checks are the jars the
+build used and the tests run once; `-C` also makes a checksum that disagrees with the one Central publishes an error.
+Make the lock with the oldest Maven in use: 3.8.7 downloads one jar (`plexus-utils` 1.1) that 3.9.11 and 3.10.2 do
+not, and a lock made with it passes on all three. POMs are not locked: a POM only chooses which jars come down, and a
+jar that is not in the lock fails. The check runs after the build, so it fails the run rather than stopping a plugin
+from running; Maven itself, the JDK and the machine are not covered.
 
 ## Use from Go
 
