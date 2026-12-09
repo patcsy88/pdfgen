@@ -33,7 +33,7 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 - **One C ABI, five wrappers:** .NET, Node.js, Python, Java and Go call the same `libpdfgen_ffi`. Python and
   Go use only their standard library; the Node wrapper's one dependency is koffi.
 - **Errors instead of broken PDFs:** out-of-range sizes, widths, tables and images are rejected with an error
-  and never written (limits in the table below).
+  and never written (see [Limits](#limits)).
 - **Validated output:** every test PDF goes through `qpdf --check`, the Arlington model and content-stream
   checks, and seeded random-input tests; PDFs with an added font are checked with `qpdf --check` only,
   because the vendored Arlington models do not cover CID fonts. CI runs Rust, .NET, Node.js (24 and 26),
@@ -50,75 +50,31 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 
 ### Release history
 
-The latest release is [v0.8.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.1) (2026-12-09). Earlier ones are
-[v0.8.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.0) (2026-12-08),
-[v0.7.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.2) (2026-12-05),
-[v0.7.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.1) (2026-12-04),
-[v0.7.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.0) (2026-12-01),
-[v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) (2026-11-29),
-[v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) (2026-11-29),
-[v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) (2026-11-29),
-[v0.2.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.2) (2026-11-28),
-[v0.2.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.1) (2026-11-28),
-[v0.2.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.0) (2026-11-28) and
-[v0.1.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.1.1) (2026-11-27). v0.2.0 was a minor release
-because some input that v0.1.1 rendered is now rejected: see the limits in the first row. v0.2.1 adds no new
-limits. v0.2.2 changed only the version and the README (a Threading section). v0.3.0 adds embedded TrueType fonts;
-it is a minor release because the public Rust API gained `Block::FontText` and `Error::BadFont` (a `match` on
-`Error` or `Block` that lists every variant must add an arm), and in Java a literal `null` as the font
-argument of `addText` is now ambiguous. v0.4.0 adds per-document resource limits (see [Limits](#limits)); it is
-a minor release because the public Rust API gained `Limits`, `Document::set_limits` and `Error::BadLimit` (a
-`match` on `Error` that lists every variant must add an arm). At the default limits behavior is unchanged,
-except that a rendered page's content never passes the content cap, where v0.3.0 could pass it by one line.
-v0.5.0 adds document metadata (see [Metadata](#metadata)); it is a minor release because the public Rust API gained
-`Metadata`, `Timestamp`, `Document::set_metadata` and `Error::BadMetadata` (a `match` on `Error` that lists every
-variant must add an arm). A document that sets no metadata renders byte for byte as in v0.4.0.
-Version 0.6.0 (headers, footers and page numbers, see [Headers, footers and page numbers](#headers-footers-and-page-numbers))
-was never tagged: CI failed on its release commit, because a test wrote a custom-font PDF into a wrapper's
-`test-output/`, which the Arlington check cannot validate. Its changes are in v0.7.0.
-v0.7.0 adds headers, footers and page numbers, and hyperlinks and bookmarks (see [Hyperlinks and bookmarks](#hyperlinks-and-bookmarks));
-it is a minor release because the public Rust API gained `Band`, `HeaderFooter`, `Document::set_header_footer`,
-`Link`, `Block::Anchor`, `Block::Bookmark`, `Document::add_anchor`, `add_bookmark`, `link_last`, `Error::BadHeaderFooter`,
-`Error::BadLink` and `Error::BadBookmark` (a `match` on `Error` or `Block` that lists every variant must add an arm).
-A document that uses none of this renders byte for byte as in v0.5.0. The vendored Arlington models gained the
-annotation, action, destination and outline models these use.
-v0.7.1 adds, since v0.7.0 (see [SVG](#svg), [PDF/UA](#pdfua), [Annotations and forms](#annotations-and-forms) and
-[HTML and CSS](#html-and-css)): SVG, PDF/A, PDF/UA, annotations and interactive forms, and an HTML/CSS adapter, which
-add `AnnotKind`, `Field`, `FieldKind`, `Block::Field`, `Document::annotate_last`, `Document::add_field`, `HtmlOptions`,
-`Document::add_html`, `Document::name_font`, `Error::BadAnnotation`, `Error::BadField` and `Error::BadHtml` (a `match`
-on `Error` or `Block` that lists every variant must add an arm). A document that uses none of them renders byte for
-byte as before.
-v0.7.2 changes no public API and no output: it adds a concurrent stress test to the Rust core and refreshes the
-roadmap.
-v0.8.0 adds page size and margins (see [Page size and margins](#page-size-and-margins)) and PNG images, including `data:` PNG
-images in `add_html`; it is a minor release because the public Rust API gained `PageSetup`, `Document::page`,
-`Document::set_page`, `Image::png` and `Error::BadPng` (a `match` on `Error` that lists every variant must add an arm), and the
-C ABI gained `pdfgen_doc_set_page` and `pdfgen_doc_add_image_png`, with a call for each in the five wrappers. A document
-that sets no page and adds no PNG renders byte for byte as in v0.7.2. One behaviour differs: the messages of `add_html`
-and `Svg::parse` write a control character of the input as an escape (`\n`), so a message stays one line. The vendored
-Arlington models gained the soft mask of an image, and the `pdfgen-core` package gained its crates.io metadata and licence
-texts.
-v0.8.1 is a patch release: no `Error` variant and no C ABI signature changed. It adds one public Rust method,
-`Document::add_png`, which `pdfgen_doc_add_image_png` now calls: a PNG that would decode to more than `max_content_bytes`
-less the image data the document already holds is refused from its header, before it is inflated (`Error::BadPng`);
-before, only the fixed per-image caps applied until `render`. `render` fails with `Error::TooLarge` for a file of 10^10
-bytes or more, which the xref table cannot address. The .NET wrapper loads `pdfgen_ffi` from the assembly directory by
-absolute path, and the Java and .NET wrappers read a drop-down's choices once, so the count they pass matches the
-cells. `tools/abi-check.py` also compares each wrapper's constants with the header, `deny.toml` checks unmaintained and
-unsound advisories across `Cargo.lock`, `SECURITY.md` is a real policy, and the README says how to install the Go
-module. `git log v0.8.1..HEAD` lists anything pushed to `main` since.
+Full notes are on the [Releases page](https://github.com/patcsy88/pdfgen/releases); v0.4.0 and v0.5.0 are tags only, so
+`git log v0.3.0..v0.5.0` is their record. `git log v0.8.1..HEAD` lists what was pushed to `main` since the latest release.
 
-| Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
-|---|---|---|---|---|
-| Input limits | Text size at most 618.33 pt; column width above 8 pt; NaN, infinite and non-positive sizes and widths rejected; a table row taller than a page together with its header (`RowTooTall`); non-8-bit JPEG | Text and table font size at least 1; at most 256 columns; at most 10000 pages; at most 256 MiB of page content plus image data; JPEG at most 100 Mpx | | A font file at most 16 MiB; at most 64 fonts and 256 MiB of font files per document; used font files and the embedded subsets count toward the 256 MiB cap |
-| JPEG | 8-bit baseline or progressive gray/RGB, embedded unchanged | Frame header length checked, an SOS marker required; second or unsupported frame headers and short segments rejected | | |
-| Layout | | | A table header moves to the next page with its first row, so it is no longer drawn alone at the bottom of a page and repeated above that row | Text in an added font wraps by that font's advances; tables still use Helvetica |
-| Fonts | The four built-in faces, WinAnsi, not embedded | | | `add_font` embeds a TrueType subset with a `ToUnicode` map: `pdfgen_doc_add_font` in the C ABI and a `CustomFont` handle in each wrapper; fonts whose `OS/2` `fsType` forbids embedding, subsetting or outlines are rejected |
-| Memory | | Wrapping stops at what a page can hold, so a huge cell no longer allocates every line first; image bytes count toward the cap; a tiny image keeps a valid matrix | The content cap is checked after every line of a table cell, so one huge cell can pass it by about a line instead of a whole cell | |
-| Native library lookup | | Python and Node use the `target/release` default only in a source checkout; `PDFGEN_LIB` is made absolute in Python, Node and Java; .NET loads from the assembly directory only | Python and Node use the default only for the real `<repo>/python/pdfgen` and `<repo>/node/src` layouts; a vendored copy anywhere else needs `PDFGEN_LIB` | |
-| Handles and I/O | Go and Java no longer free a handle during a native call | Native handles guarded against copy and close races; Python `save()` keeps an existing file when the render fails; hostile `bytes`, `Uint8Array` or `Array` subclasses can no longer desync a length; .NET throws `ArgumentNullException` for a null row | | A font code from `pdfgen_doc_add_font` is unique in the process, so another document rejects it with `PDFGEN_ERR_ARG` |
-| Dependency policy | | `cargo deny check` (licenses, advisories, bans, sources) in CI | | No new dependency: the TrueType parser is written in this repository, because `ttf-parser` as a dependency of the library fails `cargo deny` (RUSTSEC-2026-0192, unmaintained); the copy below the test-only `lopdf` is a separate case, see `deny.toml` |
-| CI | | | Node tests on 24 and 26; checkouts do not persist the token; `tools/gen_fontdata.py --check` runs | |
+| Release | Date | Key additions |
+|---|---|---|
+| [v0.8.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.1) | 2026-12-09 | The content limit is checked before a PNG is decoded; stricter native library loading in .NET; `SECURITY.md` and Go install steps |
+| [v0.8.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.0) | 2026-12-08 | [Page size and margins](#page-size-and-margins); PNG images with alpha, also as `data:` images in `add_html` |
+| [v0.7.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.2) | 2026-12-05 | No API or output change: a concurrency stress test and a refreshed roadmap |
+| [v0.7.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.1) | 2026-12-04 | [SVG](#svg), PDF/A, [PDF/UA](#pdfua), [annotations and forms](#annotations-and-forms), and the [HTML/CSS adapter](#html-and-css) |
+| [v0.7.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.0) | 2026-12-01 | [Headers, footers and page numbers](#headers-footers-and-page-numbers); [hyperlinks and bookmarks](#hyperlinks-and-bookmarks) |
+| [v0.5.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.5.0) | 2026-11-29 | Document [metadata](#metadata) |
+| [v0.4.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.4.0) | 2026-11-29 | Per-document resource [limits](#limits) |
+| [v0.3.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.3.0) | 2026-11-29 | Embedded TrueType fonts |
+| [v0.2.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.2) | 2026-11-28 | A Threading section in the README; no code change |
+| [v0.2.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.1) | 2026-11-28 | A table header stays with its first row; Python and Node load the default library only from the repository layout |
+| [v0.2.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.2.0) | 2026-11-28 | Hardening after a review of the core, the C ABI and the wrappers: limits on pages, columns, content bytes and JPEG headers; stricter native library lookup |
+| [v0.1.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.1.1) | 2026-11-27 | Bug fixes and input checks (`BadDimension`, `RowTooTall`, 12-bit JPEGs refused) |
+| [v0.1.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.1.0) | 2026-11-27 | First tagged release |
+
+Version 0.6.0 (headers, footers and page numbers) was never tagged: CI failed on its release commit, and its changes
+are in v0.7.0.
+
+Upgrading: v0.2.0 rejects some input that v0.1.1 rendered (see [Limits](#limits)). v0.3.0, v0.4.0, v0.5.0, v0.7.0, v0.7.1
+and v0.8.0 each added variants to `Error` or `Block`, so a `match` that lists every variant needs new arms; in Java,
+v0.3.0 made a literal `null` as the font argument of `addText` ambiguous.
 
 ## Prerequisites
 
@@ -366,6 +322,17 @@ the decoded pixels with their soft mask) are not configurable. A lowered `max_co
 and for a PNG by `add_html` and `add_png` (the C ABI's and every wrapper's add-PNG call), before the PNG is inflated, against
 what the limit leaves after the image data the document already holds. It is not checked when an `Image` you decoded yourself
 is added with `add_image`, or when a JPEG or raw image is added: those count at `render`.
+
+Other input is checked whatever the limits are:
+
+| Input | Rule | Error |
+|---|---|---|
+| Text size | at least 1 and at most the page's text height / 1.2 (618.33 pt on the default page), never above 1000 | `Error::BadDimension` at `render` |
+| Table font size | 1 to 1000 | `Error::BadDimension` at `render` |
+| Column width | finite and above 8 pt (twice the cell padding); the columns together may not reach beyond x = 32767 | `Error::BadDimension` at `render` |
+| Image and SVG width | finite and positive; one wider than the text area is scaled down | `Error::BadDimension` at `render` |
+| Table row | a row and the table's header must fit one page together | `Error::RowTooTall` at `render` |
+| JPEG | 8-bit baseline or progressive Huffman, gray or RGB, at most 100 Mpx, one frame header whose length matches its components, an SOS marker, no truncated segment | `Error::BadJpeg` when the JPEG is added |
 
 ### Metadata
 
