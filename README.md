@@ -45,12 +45,13 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   above and rejects everything else by name and line. Images come only from `data:` URIs and nothing reads a file or
   the network. In the Rust core, the C ABI and all five wrappers (see [HTML and CSS](#html-and-css)).
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.8.0` and build the native library from the same tag (see
+  `go get github.com/patcsy88/pdfgen/go@v0.8.1` and build the native library from the same tag (see
   [Use from Go](#use-from-go)).
 
 ### Release history
 
-The latest release is [v0.8.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.0) (2026-12-08). Earlier ones are
+The latest release is [v0.8.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.1) (2026-12-09). Earlier ones are
+[v0.8.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.0) (2026-12-08),
 [v0.7.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.2) (2026-12-05),
 [v0.7.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.1) (2026-12-04),
 [v0.7.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.0) (2026-12-01),
@@ -96,7 +97,16 @@ C ABI gained `pdfgen_doc_set_page` and `pdfgen_doc_add_image_png`, with a call f
 that sets no page and adds no PNG renders byte for byte as in v0.7.2. One behaviour differs: the messages of `add_html`
 and `Svg::parse` write a control character of the input as an escape (`\n`), so a message stays one line. The vendored
 Arlington models gained the soft mask of an image, and the `pdfgen-core` package gained its crates.io metadata and licence
-texts. `git log v0.8.0..HEAD` lists anything pushed to `main` since.
+texts.
+v0.8.1 is a patch release: no `Error` variant and no C ABI signature changed. It adds one public Rust method,
+`Document::add_png`, which `pdfgen_doc_add_image_png` now calls: a PNG that would decode to more than `max_content_bytes`
+less the image data the document already holds is refused from its header, before it is inflated (`Error::BadPng`);
+before, only the fixed per-image caps applied until `render`. `render` fails with `Error::TooLarge` for a file of 10^10
+bytes or more, which the xref table cannot address. The .NET wrapper loads `pdfgen_ffi` from the assembly directory by
+absolute path, and the Java and .NET wrappers read a drop-down's choices once, so the count they pass matches the
+cells. `tools/abi-check.py` also compares each wrapper's constants with the header, `deny.toml` checks unmaintained and
+unsound advisories across `Cargo.lock`, `SECURITY.md` is a real policy, and the README says how to install the Go
+module. `git log v0.8.1..HEAD` lists anything pushed to `main` since.
 
 | Area | In v0.1.1 | Added in v0.2.0 | Added in v0.2.1 | Added in v0.3.0 |
 |---|---|---|---|---|
@@ -1149,11 +1159,11 @@ the module version you require. It needs Rust and a C compiler (`cc`).
 
 ```bash
 # The library: a clone of the tag, built in release mode.
-git clone --branch v0.8.0 https://github.com/patcsy88/pdfgen
+git clone --branch v0.8.1 https://github.com/patcsy88/pdfgen
 (cd pdfgen && cargo build --release --locked -p ffi)    # -> pdfgen/target/release/libpdfgen_ffi.so
 
 # The module, in your own Go project.
-go get github.com/patcsy88/pdfgen/go@v0.8.0
+go get github.com/patcsy88/pdfgen/go@v0.8.1
 
 # Build with the library's directory for the linker, and run with it on the loader path.
 LIB=$PWD/pdfgen/target/release
