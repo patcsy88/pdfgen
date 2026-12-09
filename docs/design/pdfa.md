@@ -79,7 +79,7 @@ The object numbering follows the rule of v0.6.0 and v0.7.0: new objects (the pro
 
 ### 4. The sRGB profile
 
-`core/src/icc.rs` builds an ICC v4 `mntr`/`RGB `/`XYZ ` display profile in memory: header (128 bytes), a tag table of `desc`, `wtpt`, `rXYZ`, `gXYZ`, `bXYZ`, `rTRC`, `gTRC`, `bTRC` (the three TRC tags share one `para` parametric curve of type 3, the sRGB piecewise function) and `cpry`. The colorant values are the sRGB primaries chromatically adapted to D50 (the standard published values, stored as `s15Fixed16`). The profile ID (MD5 field) is left zero, which the specification allows. A unit test parses the output back with a small independent reader in the test and checks the header fields, the tag table (offsets inside the file, 4-byte aligned, no overlap), the `para` function values at 0, the knee and 1, and the primaries' sum against D50 within the `s15Fixed16` quantum.
+`core/src/icc.rs` builds an ICC v4 `mntr`/`RGB `/`XYZ ` display profile in memory: header (128 bytes), a tag table of `desc`, `wtpt`, `rXYZ`, `gXYZ`, `bXYZ`, `rTRC`, `gTRC`, `bTRC` (the three TRC tags share one `para` parametric curve of type 3, the sRGB piecewise function) and `cprt`. The colorant values are the sRGB primaries chromatically adapted to D50 (the standard published values, stored as `s15Fixed16`). The profile ID (MD5 field) is left zero, which the specification allows. A unit test parses the output back with a small independent reader in the test and checks the header fields, the tag table (offsets inside the file, 4-byte aligned, no overlap), the `para` function values at 0, the knee and 1, and the primaries' sum against D50 within the `s15Fixed16` quantum.
 
 ### 5. Tables in an added font
 
