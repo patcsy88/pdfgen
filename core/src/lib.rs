@@ -62,10 +62,14 @@ const MAX_EXTGSTATES: usize = 256;
 const MAX_PATTERNS: usize = 4096;
 /// Resource number of the first added font on a page (`/F5`); `/F1` to `/F4` are the built-in faces.
 const CUSTOM_FONT_FIRST: usize = 5;
-// The xref writes every offset in the 10 digits the format fixes, so a file may not reach 10^10 bytes. The
-// output is the deflated page content plus the image data and the font files text used, all counted against
-// `MAX_CONTENT_BYTES` (deflate grows incompressible input by well under 1%), plus per-object overhead of a few MiB.
-const _: () = assert!(MAX_CONTENT_BYTES as u64 * 2 < 10_000_000_000);
+// The xref writes every offset in the 10 digits the format fixes, so a file may not reach 10^10 bytes (`MAX_FILE_BYTES`,
+// refused by `Writer::finish`). The output is the deflated page content plus the image data and the font files text
+// used, all counted against `MAX_CONTENT_BYTES` (deflate grows incompressible input by well under 1%), plus the
+// objects around them: a dictionary and an xref entry for each image, font and page, of which only part is charged,
+// so a document of many tiny images writes several times what it is charged. The assertion keeps the charged part
+// far below 10^10, and `finish` refuses what still gets there.
+const MAX_FILE_BYTES: u64 = 10_000_000_000;
+const _: () = assert!(MAX_CONTENT_BYTES as u64 * 2 < MAX_FILE_BYTES);
 
 /// Resource limits of one [`Document`], set with [`Document::set_limits`]. A limit can be set to any value
 /// from its floor up to its ceiling, including one above its current value, but never above the ceiling:
@@ -3317,7 +3321,7 @@ impl<'a> Layout<'a> {
             );
         }
         self.write_extras(&mut w, &ex, first_page);
-        Ok(w.finish(info_id))
+        w.finish(info_id)
     }
 }
 
@@ -3433,13 +3437,16 @@ impl Writer {
         self.obj(id, body);
     }
 
-    fn finish(mut self, info_id: Option<usize>) -> Vec<u8> {
+    /// Fails with [`Error::TooLarge`] when the objects take 10^10 bytes or more: the xref could not write their offsets.
+    fn finish(mut self, info_id: Option<usize>) -> Result<Vec<u8>, Error> {
+        check_file_len(self.buf.len())?;
         self.offsets.sort_unstable();
         let n = self.offsets.last().map(|o| o.0).unwrap_or(0) + 1;
         let xref = self.buf.len();
         self.buf.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
         for (i, (id, off)) in self.offsets.iter().enumerate() {
-            debug_assert_eq!(*id, i + 1, "object ids must be contiguous from 1 for the xref to be in id order");
+            // An entry carries no id, so a gap would put every later offset under the wrong object.
+            assert_eq!(*id, i + 1, "object ids must be contiguous from 1 for the xref to be in id order");
             self.buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
         }
         // ISO 32000-2 14.4: /ID is required in PDF 2.0, two byte strings of at least
@@ -3453,8 +3460,16 @@ impl Writer {
         self.buf.extend_from_slice(
             format!("trailer\n<< /Size {n} /Root 1 0 R{info} /ID [<{id}> <{id}>] >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
         );
-        self.buf
+        Ok(self.buf)
     }
+}
+
+/// The xref writes each offset in 10 digits, and every object starts below the length written so far.
+fn check_file_len(len: usize) -> Result<(), Error> {
+    if len as u64 >= MAX_FILE_BYTES {
+        return Err(Error::TooLarge(format!("the objects take {len} bytes; the xref table holds offsets below {MAX_FILE_BYTES}")));
+    }
+    Ok(())
 }
 
 fn fnv1a64(seed: u64, data: &[u8]) -> u64 {
@@ -3464,6 +3479,21 @@ fn fnv1a64(seed: u64, data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_whose_offsets_need_eleven_digits_is_refused() {
+        assert!(check_file_len(9_999_999_999).is_ok());
+        assert!(matches!(check_file_len(10_000_000_000), Err(Error::TooLarge(_))));
+    }
+
+    #[test]
+    #[should_panic(expected = "contiguous")]
+    fn a_gap_in_the_object_ids_is_not_written_as_an_xref() {
+        let mut w = Writer::new();
+        w.obj(1, b"<< >>".to_vec());
+        w.obj(3, b"<< >>".to_vec());
+        let _ = w.finish(None);
+    }
 
     /// `/Lang` is ASCII after validation, so the UTF-16BE branch is only reachable here.
     #[test]
