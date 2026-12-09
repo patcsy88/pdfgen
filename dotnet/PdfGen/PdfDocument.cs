@@ -180,17 +180,22 @@ internal static class Interop
     internal static string NoNul(string s, string paramName) =>
         s.Contains('\0') ? throw new ArgumentException("string contains a NUL character", paramName) : s;
 
-    /// <summary>Runs <paramref name="use"/> with NUL-terminated UTF-8 copies of <paramref name="cells"/>.</summary>
+    /// <summary>
+    /// Runs <paramref name="use"/> with NUL-terminated UTF-8 copies of <paramref name="cells"/>. The list is read once,
+    /// into an array, so what is checked, what is copied and the count passed on are the same cells even if the
+    /// caller's list changes meanwhile.
+    /// </summary>
     internal static int WithUtf8(IReadOnlyList<string> cells, Func<IntPtr[], int> use)
     {
         ArgumentNullException.ThrowIfNull(cells);
-        foreach (var c in cells)
+        var items = cells.ToArray();
+        foreach (var c in items)
             NoNul(c ?? throw new ArgumentNullException(nameof(cells)), nameof(cells));
-        var ptrs = new IntPtr[cells.Count];
+        var ptrs = new IntPtr[items.Length];
         try
         {
             for (int i = 0; i < ptrs.Length; i++)
-                ptrs[i] = Marshal.StringToCoTaskMemUTF8(cells[i]);
+                ptrs[i] = Marshal.StringToCoTaskMemUTF8(items[i]);
             return use(ptrs);
         }
         finally

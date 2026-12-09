@@ -330,10 +330,11 @@ public final class PdfDocument extends NativeHandle {
         }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment n = utf8(arena, name, "name");
-            MemorySegment array = cellArray(arena, choices.toArray(new String[0]));
+            String[] items = choices.toArray(new String[0]);
+            MemorySegment array = cellArray(arena, items);
             MemorySegment t = utf8OrNull(arena, options.tooltip(), "tooltip");
             try (Hold h = hold()) {
-                PdfException.check(Native.get().docAddDropdown(h.handle, n, array, choices.size(), selected, width,
+                PdfException.check(Native.get().docAddDropdown(h.handle, n, array, items.length, selected, width,
                         height, options.flags(), t));
             }
         }
