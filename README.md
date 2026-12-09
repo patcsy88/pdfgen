@@ -50,8 +50,8 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 
 ### Release history
 
-Full notes are on the [Releases page](https://github.com/patcsy88/pdfgen/releases); v0.4.0 and v0.5.0 are tags only, so
-`git log v0.3.0..v0.5.0` is their record. `git log v0.8.1..HEAD` lists what was pushed to `main` since the latest release.
+Full notes for every release are on the [Releases page](https://github.com/patcsy88/pdfgen/releases).
+`git log v0.8.1..HEAD` lists what was pushed to `main` since the latest release.
 
 | Release | Date | Key additions |
 |---|---|---|
