@@ -259,7 +259,7 @@ fn an_anchor_before_a_table_points_at_its_top_and_a_backward_link_resolves() {
 
 #[test]
 fn uri_rules() {
-    let ok = ["http://a", "https://example.com/a?b=c#d", "HTTP://A", "mailto:a@b.c", "http://a/(b)\\c"];
+    let ok = ["http://a", "https://example.com/a?b=c#d", "HTTP://A", "MailTo:a@b.c", "mailto:a@b.c", "http://a/(b)\\c"];
     for u in ok {
         let mut d = Document::new();
         d.add_text("x", Font::Helvetica, 12.0);
@@ -278,6 +278,12 @@ fn uri_rules() {
         "http://caf\u{e9}",
         "http://a\tb",
         "http://a\nb",
+        "JaVaScRiPt:alert(1)",
+        " javascript:alert(1)",
+        "\0javascript:alert(1)",
+        "%6Aavascript:alert(1)",
+        "java\tscript:alert(1)",
+        "vbscript:msgbox(1)",
         long_bad.as_str(),
     ];
     for u in bad {

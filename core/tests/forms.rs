@@ -744,6 +744,19 @@ fn the_values_in_a_form_cannot_inject_syntax() {
     assert!(f.get_pages().len() == 1);
 }
 
+#[test]
+fn a_field_name_that_looks_like_pdf_syntax_stays_a_string() {
+    // A name takes any printable ASCII but a dot, so these are valid. They are written as text strings.
+    let names = [") >> /AA << /S /JavaScript /JS (alert) >> (", ") >> (", "/Type /Catalog", "<</S/JavaScript/JS(1)>>"];
+    let b = doc(vec![text(names[0], "v"), checkbox(names[1], true), dropdown(names[2], &["x"], None), radio(names[3], "on", true)]).render().unwrap();
+    check("evil_names", &b);
+    let f = load(&b);
+    let got: BTreeSet<Vec<u8>> = top_fields(&f).iter().map(|(_, w)| s(w.get(b"T").unwrap())).collect();
+    assert_eq!(got, names.iter().map(|n| n.as_bytes().to_vec()).collect::<BTreeSet<_>>());
+    assert!(!f.objects.values().any(|o| o.as_dict().is_ok_and(|d| d.has(b"JS") || d.has(b"AA"))));
+    assert!(f.get_pages().len() == 1);
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Clone, determinism
 // ---------------------------------------------------------------------------------------------------------

@@ -939,6 +939,14 @@ fn errors_name_the_line_and_the_feature() {
     assert_bad("<a href=\"page.html\">x</a>", &["scheme"]);
     assert_bad("<a href=\"javascript:alert(1)\">x</a>", &["scheme"]);
     assert_bad("<a href=\"https://x.org/a b\">x</a>", &["printable ASCII"]);
+    // The scheme is checked on the decoded value, so case, entities, percent-encoding and blanks get no other scheme
+    // through: an entity-encoded `j` is still `javascript:`, and `%6A` never becomes one.
+    for href in ["JaVaScRiPt:alert(1)", "&#106;avascript:alert(1)", "&#x6A;avascript:alert(1)", "%6Aavascript:alert(1)", "  javascript:alert(1)", "data:text/html,x", "vbscript:x"] {
+        assert_bad(&format!("<a href=\"{href}\">x</a>"), &["<a href", "scheme"]);
+    }
+    for href in ["java&#9;script:alert(1)", "java&#10;script:alert(1)"] {
+        assert_bad(&format!("<a href=\"{href}\">x</a>"), &["<a href", "printable ASCII"]);
+    }
 }
 
 #[test]
