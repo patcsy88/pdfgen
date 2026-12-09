@@ -45,16 +45,17 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   above and rejects everything else by name and line. Images come only from `data:` URIs and nothing reads a file or
   the network. In the Rust core, the C ABI and all five wrappers (see [HTML and CSS](#html-and-css)).
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.8.1` and build the native library from the same tag (see
+  `go get github.com/patcsy88/pdfgen/go@v0.8.2` and build the native library from the same tag (see
   [Use from Go](#use-from-go)).
 
 ### Release history
 
 Full notes for every release are on the [Releases page](https://github.com/patcsy88/pdfgen/releases).
-`git log v0.8.1..HEAD` lists what was pushed to `main` since the latest release.
+`git log v0.8.2..HEAD` lists what was pushed to `main` since the latest release.
 
 | Release | Date | Key additions |
 |---|---|---|
+| [v0.8.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.2) | 2026-12-10 | The PDF/A sRGB profile's copyright tag is written as `cprt`; Maven and NuGet dependency locks, checked in CI |
 | [v0.8.1](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.1) | 2026-12-09 | The content limit is checked before a PNG is decoded; stricter native library loading in .NET; `SECURITY.md` and Go install steps |
 | [v0.8.0](https://github.com/patcsy88/pdfgen/releases/tag/v0.8.0) | 2026-12-08 | [Page size and margins](#page-size-and-margins); PNG images with alpha, also as `data:` images in `add_html` |
 | [v0.7.2](https://github.com/patcsy88/pdfgen/releases/tag/v0.7.2) | 2026-12-05 | No API or output change: a concurrency stress test and a refreshed roadmap |
@@ -1143,11 +1144,11 @@ the module version you require. It needs Rust and a C compiler (`cc`).
 
 ```bash
 # The library: a clone of the tag, built in release mode.
-git clone --branch v0.8.1 https://github.com/patcsy88/pdfgen
+git clone --branch v0.8.2 https://github.com/patcsy88/pdfgen
 (cd pdfgen && cargo build --release --locked -p ffi)    # -> pdfgen/target/release/libpdfgen_ffi.so
 
 # The module, in your own Go project.
-go get github.com/patcsy88/pdfgen/go@v0.8.1
+go get github.com/patcsy88/pdfgen/go@v0.8.2
 
 # Build with the library's directory for the linker, and run with it on the loader path.
 LIB=$PWD/pdfgen/target/release
