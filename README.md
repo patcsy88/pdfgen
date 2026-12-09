@@ -317,7 +317,7 @@ err = doc.AddTextWithFont("Привет 中", font, 12)
 Since v0.4.0 each document has its own limits (v0.3.0 had them fixed at the values below), and a caller sets
 each one to any value from its floor up to its ceiling. The default of every limit is its
 ceiling, so a document that sets none behaves as before. Nothing can be set above a ceiling: the ceilings keep
-the file under the 10^10 bytes the xref table can address and bound the work `render` and `add_font` do.
+the file far below the 10^10 bytes the xref table can address (`render` fails with `Error::TooLarge` if it still gets there: the ceiling charges page content, image data and font files, not the objects around them) and bound the work `render` and `add_font` do.
 
 | Limit | Default and ceiling | Lowest value | Checked |
 |---|---|---|---|
@@ -1121,8 +1121,9 @@ native memory; a `Cleaner` frees anything left over. A closed object throws
 
 The library is not searched for: set `PDFGEN_LIB` to its path (a relative path is resolved against the
 current directory), or the first call throws
-`UnsatisfiedLinkError`. Surefire sets it to `target/release/libpdfgen_ffi.so`; override with
-`-Dpdfgen.lib=...`. The Surefire
+`UnsatisfiedLinkError`. Only the environment variable is read; a JVM system property of that name does nothing.
+Surefire sets `PDFGEN_LIB` from the Maven property `pdfgen.lib` (default `target/release/libpdfgen_ffi.so`); override
+it with `mvn -Dpdfgen.lib=...`. The Surefire
 configuration passes `--enable-native-access=ALL-UNNAMED` to the JVM; running without
 that flag was not tested. The build sets `maven.compiler.release` to 25, and the tests
 ran on JDK 25 only (Temurin in CI, Microsoft build 25.0.5.1 locally); the API is final from Java 22, but 22 to 24 are untested. On
@@ -1180,6 +1181,11 @@ the loader pick it over system directories. `go test` and any binary built here 
 library on the loader path at run time, e.g. `LD_LIBRARY_PATH=target/release`.
 The tests ran on Go 1.27.4 locally, also under `-race`; CI runs Go 1.24, the `go 1.24` directive's floor, and the
 current stable release. Only Linux is declared in the cgo flags.
+
+The `-L${SRCDIR}/../target/release` flag resolves only inside a checkout of this repository: a project that imports
+the module gets the contents of `go/` alone, so the directory does not exist there. A copy of `go/` outside the
+repository failed to link (`cannot find -lpdfgen_ffi`) and passed `TestVersion` once the library had been built here and
+the linker and the loader were each given its directory: `CGO_LDFLAGS=-L<dir>` and `LD_LIBRARY_PATH=<dir>`.
 
 The Go tests (28) write every PDF to `go/test-output/` (git-ignored) and require
 `qpdf --check` to pass on each. The Arlington and content-stream checks run
@@ -1269,10 +1275,13 @@ above `import "C"` in `go/pdfgen.go`.
 
 `tools/abi-check.py` compares the name, argument count and argument widths (pointer,
 32-bit, 64-bit, float) of every function across the Rust source, the header and the
-five wrapper declarations, and exits 1 on any difference. For the header only, it also
-compares the `PDFGEN_*` values with the constants in `ffi/src/lib.rs` and the order of
-`Font::ALL`. It does not compare signedness or pointee types, and it does not check the
-constants that each wrapper declares for itself.
+five wrapper declarations, and exits 1 on any difference. For the header it also
+compares `PDFGEN_OK`, the `PDFGEN_ERR_*` codes and the order of `Font::ALL` with `ffi/src/lib.rs` and `core/src/lib.rs`.
+Each wrapper's own enum, class or constant block (fonts, limits, metadata fields, page slots, bands, PDF/A and PDF/UA
+levels, annotation kinds, and where a wrapper names them link kinds, field flags and the HTML bookmark flag) is compared
+with the header: it must hold exactly that family's constants, with the same values. A link kind, field flag or bookmark
+flag that a wrapper passes as a literal at the call site has no declaration to compare and is not checked. Signedness and
+pointee types are not compared.
 
 - Handles are opaque pointers. Free each with its matching `*_free`; passing NULL
   to a `*_free` function is a no-op.

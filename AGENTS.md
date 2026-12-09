@@ -4,7 +4,7 @@ Guidance for AI agents working in this repository. Human docs are in `README.md`
 
 ## Project
 
-pdfgen: a small PDF 2.0 report generator. A Rust core (`core/`) sits behind a hand-written C ABI (`ffi/`) with wrappers for .NET, Node.js, Python, Java and Go. Version 0.2.1. Nothing is published to a package registry.
+pdfgen: a small PDF 2.0 report generator. A Rust core (`core/`) sits behind a hand-written C ABI (`ffi/`) with wrappers for .NET, Node.js, Python, Java and Go. Nothing is published to a package registry.
 
 ## Commands
 
@@ -73,7 +73,7 @@ Pick the least-capable agent that can do the job.
 
 **Lockfiles.** Commit a manifest change and its lockfile together. Splitting them breaks `--locked` and `npm ci`.
 
-**Licenses.** New dependencies must pass `deny.toml` (Rust) and the npm allowlists. Wrappers have no third-party runtime dependencies; keep it that way.
+**Licenses.** New dependencies must pass `deny.toml` (Rust) and the npm allowlists. Wrappers have no third-party runtime dependencies except `koffi` in the Node wrapper; add no others.
 
 **Tests that write PDFs.** The PDFs go to each wrapper's `test-output/`, and `external_pdfs` then validates them. Scratch files must end in `.qdf`, `.pdf` or `.out`: qpdf 12 under AppArmor refuses other extensions with "Permission denied".
 
