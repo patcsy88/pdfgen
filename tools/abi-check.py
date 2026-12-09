@@ -10,9 +10,13 @@ value reduced to a width class: ptr, i32 (any 32-bit integer), i64 (any 64-bit i
 void. Signedness and pointee types are NOT compared: Java has no unsigned types and several wrappers
 pass every pointer as an untyped one.
 
-Constants are compared for the C header only: PDFGEN_OK and every PDFGEN_ERR_* against the `pub const`
-values in ffi/src/lib.rs, and every PDFGEN_FONT_* against the position of that font in `Font::ALL` in
-core/src/lib.rs. The wrappers' own copies of these constants are NOT checked.
+Constants are compared for the C header against ffi/src/lib.rs: PDFGEN_OK and every PDFGEN_ERR_* against the
+`pub const` values, and every PDFGEN_FONT_* against the position of that font in `Font::ALL` in core/src/lib.rs.
+Each wrapper's own copy of the other header families (FONT, LIMIT, META, SLOT, BAND, PDFA, PDFUA, ANNOT, and the
+LINK, FIELD_FLAG and HTML flags where it names them) is then compared with the header: an enum, class or constant
+block must hold exactly the header's constants of its family, under a name that ends the same way, with the same
+value. A wrapper that passes a link kind, a field flag or the HTML bookmark flag as a literal at the call site
+(.NET, and Node, Java or Go for some of them) has no declaration to compare; those literals are NOT checked.
 
 Standard library only.
 """
@@ -238,6 +242,146 @@ def constant_problems(root):
     return out, len(want)
 
 
+# --- Wrapper constants -----------------------------------------------------------------------------------
+CONST_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT", "LINK", "FIELD_FLAG", "HTML"]
+ENUM_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT"]
+# The enum (or class, Object.freeze or typed const block) each wrapper names for a header family.
+ENUM_BLOCKS = {
+    "Font": "FONT", "PdfFont": "FONT",
+    "Limit": "LIMIT", "PdfLimit": "LIMIT",
+    "MetadataField": "META", "PdfMetadataField": "META",
+    "PageSlot": "SLOT", "PdfPageSlot": "SLOT",
+    "Band": "BAND", "PageBand": "BAND", "PdfBand": "BAND",
+    "PdfaLevel": "PDFA",
+    "PdfUaLevel": "PDFUA",
+    "AnnotKind": "ANNOT", "PdfAnnotKind": "ANNOT",
+}
+# Families a wrapper declares as separate named integers, besides its enums.
+NAMED_GROUPS = {"c#": [], "node": ["FIELD_FLAG"], "python": ["LINK", "FIELD_FLAG", "HTML"], "java": ["LINK", "HTML"],
+                "go": ["FIELD_FLAG", "HTML"]}
+
+
+def strip_comments(src):
+    return re.sub(r"//.*", "", re.sub(r"/\*.*?\*/", "", src, flags=re.S))
+
+
+def python_blocks(root):
+    out = []
+    for rel in ("python/pdfgen/__init__.py", "python/pdfgen/_native.py"):
+        named = {}
+        for node in ast.parse((root / rel).read_text()).body:
+            if isinstance(node, ast.ClassDef) and any(ast.unparse(b).endswith("IntEnum") for b in node.bases):
+                if node.name in ENUM_BLOCKS:
+                    items = [(s.targets[0].id, s.value.value) for s in node.body
+                             if isinstance(s, ast.Assign) and isinstance(s.targets[0], ast.Name)
+                             and isinstance(s.value, ast.Constant) and type(s.value.value) is int]
+                    out.append((ENUM_BLOCKS[node.name], f"{rel} {node.name}", items))
+            elif (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                  and isinstance(node.value, ast.Constant) and type(node.value.value) is int):
+                m = re.match(r"(LINK|FIELD_FLAG|HTML|ANNOT)_(\w+)$", node.targets[0].id)
+                if m:
+                    named.setdefault(m.group(1), []).append((m.group(2), node.value.value))
+        out += [(g, f"{rel} {g}_*", items) for g, items in named.items()]
+    return out
+
+
+def node_blocks(root):
+    src = (root / "node/src/index.js").read_text()
+    out = []
+    for m in re.finditer(r"export const (\w+) = Object\.freeze\(\{(.*?)\}\)", src, re.S):
+        if m.group(1) in ENUM_BLOCKS:
+            items = [(k, int(v)) for k, v in re.findall(r"(\w+)\s*:\s*(-?\d+)", strip_comments(m.group(2)))]
+            out.append((ENUM_BLOCKS[m.group(1)], f"node/src/index.js {m.group(1)}", items))
+    flags = [(k, int(v)) for k, v in re.findall(r"^const FIELD_(\w+) = (\d+);", src, re.M)]
+    if flags:
+        out.append(("FIELD_FLAG", "node/src/index.js FIELD_*", flags))
+    return out
+
+
+def go_blocks(root):
+    src = (root / "go/pdfgen.go").read_text()
+    out = []
+    for m in re.finditer(r"^const \(\n(.*?)^\)", src, re.S | re.M):
+        typ, items = None, []
+        for line in re.sub(r"//.*", "", m.group(1)).splitlines():
+            spec = re.match(r"\s*(\w+)(?:\s+(\w+))?(?:\s*=\s*(.+?))?\s*$", line)
+            if not spec:
+                continue
+            name, t, val = spec.groups()
+            typ = typ or t
+            # `= iota` and a bare name that repeats it are the position of the spec in the block.
+            value = len(items) if val in (None, "iota") else (int(val) if re.fullmatch(r"-?\d+", val) else None)
+            items.append((name, value))
+        if typ in ENUM_BLOCKS:
+            out.append((ENUM_BLOCKS[typ], f"go/pdfgen.go {typ}", items))
+        elif items and all(n.startswith("fieldFlag") for n, _ in items):
+            out.append(("FIELD_FLAG", "go/pdfgen.go fieldFlag*", items))
+    html = [(n, int(v)) for n, v in re.findall(r"^const (htmlBookmarks)\s*=\s*(\d+)", src, re.M)]
+    if html:
+        out.append(("HTML", "go/pdfgen.go htmlBookmarks", html))
+    return out
+
+
+def java_blocks(root):
+    out = []
+    for path in sorted((root / "java/src/main").rglob("*.java")):
+        src = path.read_text()
+        rel = path.relative_to(root)
+        for m in re.finditer(r"\benum\s+(\w+)[^{]*\{(.*?)^\}", src, re.S | re.M):
+            if m.group(1) in ENUM_BLOCKS:
+                items = [(k, int(v)) for k, v in re.findall(r"\b([A-Z][A-Z0-9_]*)\((\d+)\)\s*[,;]", strip_comments(m.group(2)))]
+                out.append((ENUM_BLOCKS[m.group(1)], f"{rel} {m.group(1)}", items))
+        named = {}
+        for g, k, v in re.findall(r"static final int (LINK|HTML)_(\w+)\s*=\s*(\d+);", src):
+            named.setdefault(g, []).append((k, int(v)))
+        out += [(g, f"{rel} {g}_*", items) for g, items in named.items()]
+    return out
+
+
+def csharp_blocks(root):
+    src = (root / "dotnet/PdfGen/PdfDocument.cs").read_text()
+    out = []
+    for m in re.finditer(r"\bpublic enum (\w+)\s*\{(.*?)^\}", src, re.S | re.M):
+        if m.group(1) in ENUM_BLOCKS:
+            items = [(k, int(v)) for k, v in re.findall(r"^\s*(\w+)\s*=\s*(\d+)\s*,?\s*$", strip_comments(m.group(2)), re.M)]
+            out.append((ENUM_BLOCKS[m.group(1)], f"dotnet/PdfGen/PdfDocument.cs {m.group(1)}", items))
+    return out
+
+
+WRAPPER_BLOCKS = [("c#", csharp_blocks), ("node", node_blocks), ("python", python_blocks), ("java", java_blocks),
+                  ("go", go_blocks)]
+
+
+def wrapper_constant_problems(root):
+    """Compares the constants each wrapper declares with the header. Returns (problems, number compared)."""
+    have = header_constants(root)
+    family = {g: {n[len(g) + 1:]: v for n, v in have.items() if n.startswith(g + "_")} for g in CONST_GROUPS}
+    norm = lambda s: s.replace("_", "").lower()
+    problems, compared = [], 0
+    for label, fn in WRAPPER_BLOCKS:
+        blocks = fn(root)
+        for g in ENUM_GROUPS + NAMED_GROUPS[label]:
+            if not any(b[0] == g for b in blocks):
+                problems.append(f"{label}: declares no constants for PDFGEN_{g}_*")
+        for g, where, items in blocks:
+            want = {norm(k): (k, v) for k, v in family[g].items()}
+            claimed = set()
+            for ident, value in items:
+                hits = [k for k in want if norm(ident).endswith(k)]
+                if not hits:
+                    problems.append(f"{label}: {where}: {ident} = {value} matches no PDFGEN_{g}_* constant")
+                    continue
+                key = max(hits, key=len)
+                claimed.add(key)
+                name, expected = want[key]
+                compared += 1
+                if value != expected:
+                    problems.append(f"{label}: {where}: {ident} is {value}, PDFGEN_{g}_{name} is {expected}")
+            for key in sorted(want.keys() - claimed):
+                problems.append(f"{label}: {where}: no constant for PDFGEN_{g}_{want[key][0]}")
+    return problems, compared
+
+
 SITES = [("header", header), ("c#", csharp), ("node", node), ("python", python), ("java", java), ("go", go)]
 
 
@@ -249,6 +393,7 @@ def main(argv):
         truth = rust(root)
         found = {label: fn(root) for label, fn in SITES}
         const_problems, nconst = constant_problems(root)
+        wrapper_problems, nwrapper = wrapper_constant_problems(root)
     except (ParseError, OSError, StopIteration) as e:
         print(f"abi-check: cannot parse: {e}", file=sys.stderr)
         return 2
@@ -256,7 +401,7 @@ def main(argv):
         print("abi-check: found no exported functions in ffi/src/lib.rs", file=sys.stderr)
         return 2
 
-    problems = list(const_problems)
+    problems = const_problems + wrapper_problems
     for label, fns in found.items():
         for name in sorted(truth.keys() - fns.keys()):
             problems.append(f"{label}: missing {name}")
@@ -271,7 +416,7 @@ def main(argv):
         print("\n".join("  " + p for p in problems))
         return 1
     print(f"abi-check: ok  {len(truth)} functions agree across rust + {', '.join(found)}; "
-          f"{nconst} header constants match")
+          f"{nconst} header constants match; {nwrapper} wrapper constants match the header")
     return 0
 
 
