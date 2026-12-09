@@ -19,7 +19,7 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 | `go/` | Go wrapper (cgo) and its tests |
 | `core/afm/` | Adobe AFM font metrics used for text widths, plus their license |
 | `tools/gen_fontdata.py` | regenerates `core/src/fontdata.rs` from `core/afm/` |
-| `deny.toml` | license allowlist, advisory, ban and source policy for `cargo deny` |
+| `deny.toml` | license allowlist, ban and source policy, and the advisory policy for `cargo deny`: vulnerabilities, yanked releases, and unmaintained or unsound crates anywhere in `Cargo.lock`, with one ignore (RUSTSEC-2026-0192, `ttf-parser`, reached only through the test-only `lopdf`) |
 
 ## Key features
 
@@ -106,7 +106,7 @@ texts. `git log v0.8.0..HEAD` lists anything pushed to `main` since.
 | Memory | | Wrapping stops at what a page can hold, so a huge cell no longer allocates every line first; image bytes count toward the cap; a tiny image keeps a valid matrix | The content cap is checked after every line of a table cell, so one huge cell can pass it by about a line instead of a whole cell | |
 | Native library lookup | | Python and Node use the `target/release` default only in a source checkout; `PDFGEN_LIB` is made absolute in Python, Node and Java; .NET loads from the assembly directory only | Python and Node use the default only for the real `<repo>/python/pdfgen` and `<repo>/node/src` layouts; a vendored copy anywhere else needs `PDFGEN_LIB` | |
 | Handles and I/O | Go and Java no longer free a handle during a native call | Native handles guarded against copy and close races; Python `save()` keeps an existing file when the render fails; hostile `bytes`, `Uint8Array` or `Array` subclasses can no longer desync a length; .NET throws `ArgumentNullException` for a null row | | A font code from `pdfgen_doc_add_font` is unique in the process, so another document rejects it with `PDFGEN_ERR_ARG` |
-| Dependency policy | | `cargo deny check` (licenses, advisories, bans, sources) in CI | | No new dependency: the TrueType parser is written in this repository, because `ttf-parser` fails `cargo deny` (RUSTSEC-2026-0192, unmaintained) |
+| Dependency policy | | `cargo deny check` (licenses, advisories, bans, sources) in CI | | No new dependency: the TrueType parser is written in this repository, because `ttf-parser` as a dependency of the library fails `cargo deny` (RUSTSEC-2026-0192, unmaintained); the copy below the test-only `lopdf` is a separate case, see `deny.toml` |
 | CI | | | Node tests on 24 and 26; checkouts do not persist the token; `tools/gen_fontdata.py --check` runs | |
 
 ## Prerequisites

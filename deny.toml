@@ -17,6 +17,13 @@ confidence-threshold = 0.8
 # A known vulnerability always fails the check. A yanked release means the author withdrew that exact
 # version, so it fails too instead of only warning.
 yanked = "deny"
+# `unmaintained` and `unsound` stop at the workspace crates and their direct dependencies unless told otherwise, so
+# `ttf-parser` below `lopdf` was never reported. `all` covers every crate in Cargo.lock, test-only ones included.
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained with no safe upgrade. It is reached only through lopdf, the PDF reader the tests use: no build of the library or of a wrapper contains it. The library parses TrueType in core/src/truetype.rs instead." },
+]
 
 [bans]
 # A wildcard version requirement (`*`) accepts any release, including one published after this review.
