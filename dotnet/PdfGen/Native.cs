@@ -1,16 +1,31 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
-
-// Load the native library only from the directory of this assembly: the default probing also walks
-// LD_LIBRARY_PATH / PATH, where a planted library of the same name would be loaded and run.
-[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
 
 namespace PdfGen;
 
 /// <summary>Raw P/Invoke declarations for the pdfgen_ffi C ABI. Use <see cref="PdfDocument"/> instead.</summary>
 internal static partial class Native
 {
-    // Resolves to libpdfgen_ffi.so / libpdfgen_ffi.dylib / pdfgen_ffi.dll.
+    // Loaded by Resolve: libpdfgen_ffi.so / libpdfgen_ffi.dylib / pdfgen_ffi.dll from the directory of this assembly.
     private const string Lib = "pdfgen_ffi";
+
+    // DefaultDllImportSearchPaths(AssemblyDirectory) only puts the assembly directory first: when the library is not
+    // there the runtime goes on to the OS loader (LD_LIBRARY_PATH; PATH and the current directory on Windows), where
+    // a planted library of the same name would be loaded and run. Loading an absolute path leaves nothing to search,
+    // and a missing file throws DllNotFoundException. The static constructor makes this run before the first call.
+    static Native() => NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, Resolve);
+
+    private static IntPtr Resolve(string name, Assembly assembly, DllImportSearchPath? searchPath)
+    {
+        if (name != Lib)
+        {
+            return IntPtr.Zero;
+        }
+        var file = OperatingSystem.IsWindows() ? "pdfgen_ffi.dll" : OperatingSystem.IsMacOS() ? "libpdfgen_ffi.dylib" : "libpdfgen_ffi.so";
+        // Location is empty when the assembly is bundled into a single file; its native files sit beside the host.
+        var dir = assembly.Location.Length > 0 ? Path.GetDirectoryName(assembly.Location)! : AppContext.BaseDirectory;
+        return NativeLibrary.Load(Path.Combine(dir, file));
+    }
 
     internal const int Ok = 0;
 
