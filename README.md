@@ -45,7 +45,8 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
   above and rejects everything else by name and line. Images come only from `data:` URIs and nothing reads a file or
   the network. In the Rust core, the C ABI and all five wrappers (see [HTML and CSS](#html-and-css)).
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.8.0`.
+  `go get github.com/patcsy88/pdfgen/go@v0.8.0` and build the native library from the same tag (see
+  [Use from Go](#use-from-go)).
 
 ### Release history
 
@@ -1141,6 +1142,35 @@ The module in `go/` links `libpdfgen_ffi.so` through cgo, the same C ABI the oth
 wrappers use. It has no third-party modules: `go.mod` has no `require` lines and there
 is no `go.sum`.
 
+### Install
+
+The module is Go source that links the native library; no binary is published, so build the library from the tag of
+the module version you require. It needs Rust and a C compiler (`cc`).
+
+```bash
+# The library: a clone of the tag, built in release mode.
+git clone --branch v0.8.0 https://github.com/patcsy88/pdfgen
+(cd pdfgen && cargo build --release --locked -p ffi)    # -> pdfgen/target/release/libpdfgen_ffi.so
+
+# The module, in your own Go project.
+go get github.com/patcsy88/pdfgen/go@v0.8.0
+
+# Build with the library's directory for the linker, and run with it on the loader path.
+LIB=$PWD/pdfgen/target/release
+CGO_LDFLAGS="-L$LIB" go build -o report .
+LD_LIBRARY_PATH=$LIB ./report
+```
+
+Both are needed. The module's own flag, `-L${SRCDIR}/../target/release`, resolves only inside a checkout of this
+repository, because a module holds the contents of `go/` alone: without `CGO_LDFLAGS` the link fails
+(`cannot find -lpdfgen_ffi`). Without the loader path the program builds but stops at start-up with
+`error while loading shared libraries: libpdfgen_ffi.so`. `go test` needs both as well. To fix the directory in
+the binary instead of setting `LD_LIBRARY_PATH`, add `-Wl,-rpath,$LIB` to `CGO_LDFLAGS`; that path is the one on the
+build machine. Tried on Linux with Go 1.27.4, the module from the Go proxy and a clone of `v0.8.0`; other platforms
+are untested (the cgo flags are declared for Linux only).
+
+### Use
+
 ```go
 import pdfgen "github.com/patcsy88/pdfgen/go"
 
@@ -1181,11 +1211,6 @@ the loader pick it over system directories. `go test` and any binary built here 
 library on the loader path at run time, e.g. `LD_LIBRARY_PATH=target/release`.
 The tests ran on Go 1.27.4 locally, also under `-race`; CI runs Go 1.24, the `go 1.24` directive's floor, and the
 current stable release. Only Linux is declared in the cgo flags.
-
-The `-L${SRCDIR}/../target/release` flag resolves only inside a checkout of this repository: a project that imports
-the module gets the contents of `go/` alone, so the directory does not exist there. A copy of `go/` outside the
-repository failed to link (`cannot find -lpdfgen_ffi`) and passed `TestVersion` once the library had been built here and
-the linker and the loader were each given its directory: `CGO_LDFLAGS=-L<dir>` and `LD_LIBRARY_PATH=<dir>`.
 
 The Go tests (28) write every PDF to `go/test-output/` (git-ignored) and require
 `qpdf --check` to pass on each. The Arlington and content-stream checks run
