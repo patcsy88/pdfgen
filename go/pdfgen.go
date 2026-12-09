@@ -513,8 +513,9 @@ func (d *Document) NameFont(name string, font *CustomFont) error {
 
 // SetLimit sets one limit of the document to value, which must lie between the limit's lowest value and its
 // default (see the Limit constants). The default is also the highest value, so no value above it is accepted.
-// Call it before AddFont: the font limits and the content-bytes limit apply when a font is added; pages,
-// columns and content bytes apply when the document is rendered, where exceeding one makes Render fail. An
+// Call it before AddFont and AddPNG: the font limits and the content-bytes limit apply when a font is added, and
+// the content-bytes limit when a PNG is added; pages, columns and content bytes apply when the document is
+// rendered, where exceeding one makes Render fail. An
 // unknown limit, a value out of range, or fonts already added that do not fit the new value (more fonts than
 // LimitFonts, a font file larger than LimitFontFileBytes, or font files together above LimitContentBytes)
 // is a *Error with code -3, and the old limit stays. The one exception is a value above math.MaxUint, which
@@ -744,8 +745,9 @@ func (d *Document) AddJPEG(jpeg []byte, widthPt float32) error {
 
 // AddPNG adds a PNG, widthPt points wide; the height follows its aspect ratio. Any colour type and bit depth is
 // accepted. An alpha channel or a tRNS chunk becomes a soft mask. data is copied. A file that is not a PNG the
-// engine can read is a *Error with code -4 and the document is unchanged. A widthPt that is not finite and above 0
-// is a *Error with code -3.
+// engine can read, or that would decode to more than LimitContentBytes leaves after the image data the document
+// already holds (refused before it is inflated), is a *Error with code -4 and the document is unchanged. A
+// widthPt that is not finite and above 0 is a *Error with code -3.
 func (d *Document) AddPNG(data []byte, widthPt float32) error {
 	return d.use(func(h *C.PdfgenDoc) error {
 		return call(func() C.int32_t {

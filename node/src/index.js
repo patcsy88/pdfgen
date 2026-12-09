@@ -317,9 +317,10 @@ export class PdfDocument {
    * integer, throws a `RangeError` before any native call. A value the library rejects (outside the limit's
    * range, a negative or unknown `limit` id, or already-added fonts that do not fit: more than `Limit.Fonts`,
    * a font file larger than `Limit.FontFileBytes`, or font files together above `Limit.ContentBytes`) throws a
-   * `PdfError` with code -3 and keeps the old value. Call it before `addFont`: the font limits and the
-   * content-bytes limit apply when a font is added; pages, columns and content bytes apply when the document is
-   * rendered, where exceeding one makes `render` fail with a `PdfError` (code -4).
+   * `PdfError` with code -3 and keeps the old value. Call it before `addFont` and `addPng`: the font limits and
+   * the content-bytes limit apply when a font is added, and the content-bytes limit when a PNG is added; pages,
+   * columns and content bytes apply when the document is rendered, where exceeding one makes `render` fail with
+   * a `PdfError` (code -4).
    * @param {number} limit
    * @param {number} value
    */
@@ -714,9 +715,10 @@ export class PdfDocument {
 
   /**
    * Adds a PNG, `widthPt` points wide; the height follows its aspect ratio. Any colour type and bit depth is
-   * accepted. An alpha channel or a `tRNS` chunk becomes a soft mask. A file that is not a PNG the engine can read
-   * throws a `PdfError` (code -4) and the document is unchanged; a `widthPt` that is not finite and above 0 throws
-   * a `PdfError` with code -3.
+   * accepted. An alpha channel or a `tRNS` chunk becomes a soft mask. A file that is not a PNG the engine can read,
+   * or that would decode to more than `Limit.ContentBytes` leaves after the image data the document already holds
+   * (refused before it is inflated), throws a `PdfError` (code -4) and the document is unchanged; a `widthPt` that
+   * is not finite and above 0 throws a `PdfError` with code -3.
    */
   addPng(png, widthPt) {
     if (!(png instanceof Uint8Array)) throw new TypeError('png must be a Buffer or Uint8Array');

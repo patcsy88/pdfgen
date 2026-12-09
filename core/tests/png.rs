@@ -4,7 +4,7 @@
 mod common;
 
 use lopdf::{Dictionary, Object};
-use pdfgen_core::{Document, Error, Image};
+use pdfgen_core::{Document, Error, Image, Limits};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -439,6 +439,50 @@ fn decoded_size_is_checked_before_inflating() {
     p.trns = None;
     match Image::png(&p.encode(&[])) {
         Err(Error::BadPng(m)) => assert!(m.starts_with("image data is"), "without the mask both caps hold: {m}"),
+        other => panic!("expected BadPng for the short scanline data, got {other:?}"),
+    }
+}
+
+#[test]
+fn add_png_is_held_to_the_content_limit_before_inflating() {
+    // 40 x 25 gray is 1000 bytes decoded, from a few dozen bytes of PNG.
+    let mut p = Png::new(40, 25, 8, 0);
+    p.rows = rows8(40, 25, 1, pix);
+    let png = p.encode(&[]);
+    let mut limits = Limits::default();
+    limits.max_content_bytes = 1500;
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    d.add_png(&png, 60.0).unwrap();
+    // 500 bytes are left: the second one is refused and the document keeps the one it has.
+    match d.add_png(&png, 60.0) {
+        Err(Error::BadPng(m)) => assert!(m.contains("would take 1000 bytes") && m.contains("over the 500 byte limit"), "{m}"),
+        other => panic!("expected BadPng over the limit, got {other:?}"),
+    }
+    assert_eq!(images(&d.render().unwrap()).len(), 1);
+
+    // An image added by hand counts, and a PNG of exactly what is left is accepted: 1000 + 1000 fits in 2000.
+    limits.max_content_bytes = 2000;
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    d.add_image(Image::gray(40, 25, vec![0; 1000]).unwrap(), 60.0);
+    d.add_png(&png, 60.0).unwrap();
+    assert!(matches!(d.add_png(&png, 60.0), Err(Error::BadPng(_))));
+
+    // Refused from the header: this one declares 100 MB of pixels and carries one row, so a decoder that got as far
+    // as inflating it would fail with another message. At the default limit it does get that far.
+    let mut p = Png::new(10000, 10000, 8, 0);
+    p.rows = vec![vec![0; 10000]];
+    let hostile = p.encode(&[]);
+    limits.max_content_bytes = 1 << 20;
+    let mut d = Document::new();
+    d.set_limits(limits).unwrap();
+    match d.add_png(&hostile, 60.0) {
+        Err(Error::BadPng(m)) => assert!(m.contains("would take 100000000 bytes"), "{m}"),
+        other => panic!("expected BadPng over the limit, got {other:?}"),
+    }
+    match Document::new().add_png(&hostile, 60.0) {
+        Err(Error::BadPng(m)) => assert!(m.starts_with("image data is"), "{m}"),
         other => panic!("expected BadPng for the short scanline data, got {other:?}"),
     }
 }

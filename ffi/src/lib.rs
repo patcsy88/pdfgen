@@ -879,8 +879,10 @@ pub unsafe extern "C" fn pdfgen_doc_add_image_jpeg(doc: *mut PdfgenDoc, data: *c
 }
 
 /// Adds a PNG, decoded here to 8-bit gray or RGB, `width_pt` points wide. Any colour type and bit depth is
-/// accepted. An alpha channel or a `tRNS` chunk becomes a soft mask. A file the core cannot decode fails now with
-/// `PDFGEN_ERR_CORE` and the document is unchanged. Nothing keeps a pointer to `data`.
+/// accepted. An alpha channel or a `tRNS` chunk becomes a soft mask. A file the core cannot decode, or one whose
+/// decoded pixels and mask would pass what `PDFGEN_LIMIT_CONTENT_BYTES` leaves after the image data the document
+/// already holds, fails now with `PDFGEN_ERR_CORE` before it is inflated, and the document is unchanged. Nothing
+/// keeps a pointer to `data`.
 ///
 /// # Safety
 /// `doc` valid handle; `data` points to `len` readable bytes.
@@ -890,11 +892,8 @@ pub unsafe extern "C" fn pdfgen_doc_add_image_png(doc: *mut PdfgenDoc, data: *co
         let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
         tri!(check_width("image", width_pt));
         let data = tri!(bytes(data, len));
-        match Image::png(data) {
-            Ok(image) => {
-                doc.0.add(Block::Image { image, width: width_pt });
-                PDFGEN_OK
-            }
+        match doc.0.add_png(data, width_pt) {
+            Ok(()) => PDFGEN_OK,
             Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
         }
     })

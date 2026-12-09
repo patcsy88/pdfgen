@@ -213,6 +213,25 @@ fn png_with_alpha_through_the_c_abi() {
     }
 }
 
+#[test]
+fn png_is_held_to_the_content_limit_through_the_c_abi() {
+    let v = rgba_png();
+    unsafe {
+        let doc = pdfgen_doc_new();
+        // The PNG decodes to 32 bytes (24 of pixels, 8 of mask): one fits in 40, the next finds 8 left.
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_CONTENT_BYTES, 40), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_add_image_png(doc, v.as_ptr(), v.len(), 64.0), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_add_image_png(doc, v.as_ptr(), v.len(), 64.0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("would take 32 bytes") && last_error().contains("over the 8 byte limit"), "{}", last_error());
+        // The refusal left nothing behind: with room again the same call succeeds and the document renders.
+        assert_eq!(pdfgen_doc_set_limit(doc, PDFGEN_LIMIT_CONTENT_BYTES, 1 << 20), PDFGEN_OK, "{}", last_error());
+        assert_eq!(pdfgen_doc_add_image_png(doc, v.as_ptr(), v.len(), 64.0), PDFGEN_OK, "{}", last_error());
+        let bytes = render(doc);
+        pdfgen_doc_free(doc);
+        qpdf_check("ffi_png_limit.pdf", &bytes);
+    }
+}
+
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><rect x="10" y="5" width="30" height="20" fill="#ff0000" fill-opacity="0.5"/><text x="5" y="45" font-size="8">Hi</text></svg>"##;
 
 #[test]

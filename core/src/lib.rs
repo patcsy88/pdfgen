@@ -93,8 +93,8 @@ pub struct Limits {
     /// (1 to 256 MiB); more fails `render` with [`Error::TooLarge`]. The embedded subsets of the fonts used are
     /// held to the same cap on their own sum, not added to the first total. The font files a document holds
     /// may not pass it either: `add_font` fails with [`Error::BadFont`].
-    /// `add_html` refuses a PNG that would decode to more than this leaves after the image data the document
-    /// already holds.
+    /// `add_html` and `add_png` refuse a PNG that would decode to more than this leaves after the image data the
+    /// document already holds.
     pub max_content_bytes: usize,
     /// Most columns of a table (1 to 256); more fails `render` with [`Error::BadDimension`].
     pub max_columns: usize,
@@ -1333,6 +1333,8 @@ pub struct HtmlOptions {
 #[derive(Debug, Clone, Default)]
 pub struct Document {
     blocks: Vec<Block>,
+    /// Bytes of image data in `blocks`: what the images already added take of `max_content_bytes`.
+    image_held: usize,
     fonts: Vec<CustomFont>,
     limits: Limits,
     page: PageSetup,
@@ -1356,6 +1358,9 @@ impl Document {
     }
 
     pub fn add(&mut self, block: Block) -> &mut Self {
+        if let Block::Image { image, .. } = &block {
+            self.image_held += image.data_len();
+        }
         self.blocks.push(block);
         self
     }
@@ -1412,9 +1417,9 @@ impl Document {
         self.limits
     }
 
-    /// Sets the limits of this document. Call it before `add_font` and `add_html`: the font limits and the
-    /// content-bytes limit apply when a font is added and when `add_html` adds a PNG; pages, columns and content
-    /// bytes apply at `render`. A clone keeps the limits.
+    /// Sets the limits of this document. Call it before `add_font`, `add_html` and `add_png`: the font limits and the
+    /// content-bytes limit apply when a font is added and when `add_html` or `add_png` adds a PNG; pages, columns
+    /// and content bytes apply at `render`. A clone keeps the limits.
     ///
     /// Fails with [`Error::BadLimit`], leaving the old limits, if a field is below its floor or above its
     /// ceiling (see [`Limits`]), or if the fonts the document already holds are more than `max_fonts`, include
@@ -1612,8 +1617,26 @@ impl Document {
         Ok(())
     }
 
+    /// Adds a decoded [`Image`], `width` points wide. Its data counts toward `max_content_bytes` when the document
+    /// renders, not now; [`Document::add_png`] checks a PNG against the limit before it decodes it.
     pub fn add_image(&mut self, image: Image, width: f32) -> &mut Self {
         self.add(Block::Image { image, width })
+    }
+
+    /// Bytes of image data the document can still hold: `max_content_bytes` less the images it has.
+    pub(crate) fn image_room(&self) -> usize {
+        self.limits.max_content_bytes.saturating_sub(self.image_held)
+    }
+
+    /// Decodes a PNG as [`Image::png`] does and adds it, `width` points wide, like [`Document::add_image`]. A PNG
+    /// decodes to many times its size, and image data counts toward `max_content_bytes` when the document renders,
+    /// so one whose pixels and soft mask would pass what `max_content_bytes` leaves after the image data the
+    /// document already holds is refused from its header, before it is inflated. Call [`Document::set_limits`]
+    /// first. Fails with [`Error::BadPng`], leaving the document unchanged.
+    pub fn add_png(&mut self, png: &[u8], width: f32) -> Result<(), Error> {
+        let image = Image::png_within(png, self.image_room() as u64)?;
+        self.add_image(image, width);
+        Ok(())
     }
 
     /// Adds a parsed [`Svg`] as vector graphics, `width` points wide (scaled down to the text area when wider)

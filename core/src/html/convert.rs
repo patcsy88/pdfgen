@@ -78,7 +78,6 @@ pub(crate) fn convert(target: &Document, tree: &Tree, options: &HtmlOptions) -> 
         .rev()
         .find_map(|b| if let Block::Bookmark { level, .. } = b { Some(*level) } else { None })
         .unwrap_or(0);
-    let held: usize = target.blocks.iter().map(|b| if let Block::Image { image, .. } = b { image.data_len() } else { 0 }).sum();
     let mut c = Conv {
         tree,
         names: &target.font_names,
@@ -99,7 +98,7 @@ pub(crate) fn convert(target: &Document, tree: &Tree, options: &HtmlOptions) -> 
         hr: None,
         text_w: target.page.text_w(),
         max_size: target.page.max_text_size(),
-        image_left: target.limits.max_content_bytes.saturating_sub(held),
+        image_left: target.image_room(),
     };
     c.prepass()?;
     c.flow(ROOT, &Style::default(), &Flow::flow(1))?;

@@ -296,9 +296,10 @@ public sealed class PdfDocument : IDisposable
     private IntPtr Handle => _handle != IntPtr.Zero ? _handle : throw new ObjectDisposedException(nameof(PdfDocument));
 
     /// <summary>
-    /// Sets a limit of this document, up to its ceiling. Call it before <see cref="AddFont"/>: the font
-    /// limits and the content-bytes limit apply when a font is added; pages, columns and content bytes apply
-    /// when the document is rendered, where exceeding one makes <see cref="Render"/> throw
+    /// Sets a limit of this document, up to its ceiling. Call it before <see cref="AddFont"/> and
+    /// <see cref="AddPng"/>: the font limits and the content-bytes limit apply when a font is added, and the
+    /// content-bytes limit when a PNG is added; pages, columns and content bytes apply when the document is
+    /// rendered, where exceeding one makes <see cref="Render"/> throw
     /// <see cref="PdfException"/>. A value outside the range documented on
     /// <see cref="PdfLimit"/>, an unknown limit, or a limit the fonts already added do not fit (more fonts than
     /// <see cref="PdfLimit.Fonts"/>, a font file larger than <see cref="PdfLimit.FontFileBytes"/>, or font files
@@ -875,8 +876,10 @@ public sealed class PdfDocument : IDisposable
     /// <summary>
     /// Adds a PNG, <paramref name="widthPt"/> points wide; the height follows its aspect ratio. Any colour type and
     /// bit depth is accepted. An alpha channel or a <c>tRNS</c> chunk becomes a soft mask. A file that is not a PNG
-    /// the engine can read throws <see cref="PdfException"/> (code -4) and the document is unchanged; a
-    /// <paramref name="widthPt"/> that is not finite and above 0 throws <see cref="PdfException"/> with code -3.
+    /// the engine can read, or that would decode to more than <see cref="PdfLimit.ContentBytes"/> leaves after the
+    /// image data the document already holds (refused before it is inflated), throws <see cref="PdfException"/>
+    /// (code -4) and the document is unchanged; a <paramref name="widthPt"/> that is not finite and above 0 throws
+    /// <see cref="PdfException"/> with code -3.
     /// </summary>
     public PdfDocument AddPng(byte[] png, float widthPt)
     {

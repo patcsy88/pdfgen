@@ -1268,6 +1268,9 @@ fn a_page_of_pngs_is_held_to_the_content_limit_and_leaves_the_document_alone() {
     let m = bad_in(&mut d, &page);
     assert!(m.starts_with("line 1:") && m.contains("bad png") && m.contains("would take 700000 bytes") && m.contains("over the 300000 byte limit"), "{m}");
     assert!(pdf(&d) == before, "the refused page changed the document");
+    // add_png draws on the same room: what the page took is gone from it, and a refusal changes nothing.
+    assert!(matches!(d.add_png(&png, 100.0), Err(Error::BadPng(m)) if m.contains("would take 700000 bytes")));
+    assert!(pdf(&d) == before, "the refused PNG changed the document");
 
     // Within one page it is the image that does not fit that is named, with its line.
     let mut d = Document::new();

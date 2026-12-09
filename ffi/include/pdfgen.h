@@ -100,9 +100,10 @@ int32_t pdfgen_doc_add_text(PdfgenDoc *doc, const char *text, int32_t font, floa
 int32_t pdfgen_doc_add_font(PdfgenDoc *doc, const uint8_t *data, size_t len, int32_t *out_font);
 
 /* Sets one limit of the document. limit is a PDFGEN_LIMIT_* id, value the new limit. Call it before
- * pdfgen_doc_add_font(): the font limits and the content-bytes limit apply when a font is added; pages,
- * columns and content bytes apply when the document is rendered, where exceeding one makes
- * pdfgen_doc_render() fail with PDFGEN_ERR_CORE.
+ * pdfgen_doc_add_font() and pdfgen_doc_add_image_png(): the font limits and the content-bytes limit apply
+ * when a font is added, and the content-bytes limit when a PNG is added; pages, columns and content bytes
+ * apply when the document is rendered, where exceeding one makes pdfgen_doc_render() fail with
+ * PDFGEN_ERR_CORE.
  * Errors: NULL doc (PDFGEN_ERR_NULL); an unknown limit id, a value outside the range listed above, or fonts
  * already added that do not fit the new value (PDFGEN_ERR_ARG; the old limit stays and the message is in
  * pdfgen_last_error()). */
@@ -337,9 +338,11 @@ int32_t pdfgen_doc_add_image_jpeg(PdfgenDoc *doc, const uint8_t *data, size_t le
  * bit depth is accepted, Adam7 interlacing included; the pixels are decoded here to 8-bit gray or RGB and
  * compressed again. An alpha channel or a tRNS chunk becomes a soft mask, and an image that turns out opaque
  * has none. Gamma, colour profile and animation chunks are ignored. A file that is not a PNG the engine can
- * read (an unknown critical chunk included), is over 100 million pixels, or would decode to more than 256 MiB
- * (its scanline data, or its pixels and mask together), gives PDFGEN_ERR_CORE with the reason in
- * pdfgen_last_error(), and the document is unchanged. Errors: NULL doc, or NULL data with len above 0
+ * read (an unknown critical chunk included), is over 100 million pixels, would decode to more than 256 MiB
+ * (its scanline data, or its pixels and mask together), or would decode to more than PDFGEN_LIMIT_CONTENT_BYTES
+ * leaves after the image data the document already holds, gives PDFGEN_ERR_CORE with the reason in
+ * pdfgen_last_error(), and the document is unchanged; the last two are refused from the header, before the
+ * data is inflated. Errors: NULL doc, or NULL data with len above 0
  * (PDFGEN_ERR_NULL); width_pt not finite and > 0 (PDFGEN_ERR_ARG). The data is copied. */
 int32_t pdfgen_doc_add_image_png(PdfgenDoc *doc, const uint8_t *data, size_t len, float width_pt);
 

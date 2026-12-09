@@ -322,14 +322,14 @@ the file under the 10^10 bytes the xref table can address and bound the work `re
 | Limit | Default and ceiling | Lowest value | Checked |
 |---|---|---|---|
 | Pages | 10000 | 1 | `render` |
-| Content bytes: uncompressed page content, image data and the font files used, counted together | 256 MiB | 1 | `render`, `add_font` for the font files held, and `add_html` for the PNG images it adds |
+| Content bytes: uncompressed page content, image data and the font files used, counted together | 256 MiB | 1 | `render`, `add_font` for the font files held, and `add_html` and `add_png` for the PNG images they add |
 | Table columns | 256 | 1 | `render` |
 | Fonts | 64 | 0 | `add_font` |
 | Font file size | 16 MiB | 1 | `add_font` |
 
-Set limits before `add_font` and `add_html`. Exceeding a limit makes `render`, `add_font` or `add_html` fail (`Error::TooLarge`
+Set limits before `add_font`, `add_html` and `add_png`. Exceeding a limit makes `render`, `add_font`, `add_html` or `add_png` fail (`Error::TooLarge`
 for pages and content bytes, `Error::BadDimension` for columns, `Error::BadFont` for the font limits, `Error::BadHtml` for a
-PNG in an `add_html` page that would pass the content bytes left; C error code `-4`). A
+PNG in an `add_html` page and `Error::BadPng` for a PNG given to `add_png`, in both cases one that would pass the content bytes left; C error code `-4`). A
 value outside the range, an unknown limit, or a lowered font limit that the fonts already added do not fit is
 rejected and the old value stays (`Error::BadLimit`; C error code `-3`).
 
@@ -351,8 +351,10 @@ doc.set_limits(limits)?;
 ```
 
 The JPEG and PNG pixel cap (100 Mpx) and the two PNG size caps (256 MiB each, for the inflated scanline data and for
-the decoded pixels with their soft mask) are not configurable. A lowered `max_content_bytes` is checked when `render` runs
-and by `add_html` for the PNGs of a page, but not when an image is added with `add_image` or a wrapper's add-image call.
+the decoded pixels with their soft mask) are not configurable. A lowered `max_content_bytes` is checked when `render` runs,
+and for a PNG by `add_html` and `add_png` (the C ABI's and every wrapper's add-PNG call), before the PNG is inflated, against
+what the limit leaves after the image data the document already holds. It is not checked when an `Image` you decoded yourself
+is added with `add_image`, or when a JPEG or raw image is added: those count at `render`.
 
 ### Metadata
 

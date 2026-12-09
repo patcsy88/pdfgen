@@ -31,9 +31,10 @@ public final class PdfDocument extends NativeHandle {
 
     /**
      * Sets a limit of this document to any value from its floor up to its ceiling; the accepted range of each is
-     * listed on {@link Limit}. Call it before {@link #addFont(byte[])}: the font limits and the content-bytes limit
-     * apply when a font is added; pages, columns and content bytes apply when the document is rendered, where
-     * exceeding one makes {@link #render()} throw {@link PdfException}.
+     * listed on {@link Limit}. Call it before {@link #addFont(byte[])} and {@link #addPng(byte[], float)}: the font
+     * limits and the content-bytes limit apply when a font is added, and the content-bytes limit when a PNG is
+     * added; pages, columns and content bytes apply when the document is rendered, where exceeding one makes
+     * {@link #render()} throw {@link PdfException}.
      * {@link Limit#CONTENT_BYTES} is a document-wide total of page content, image data and font files used.
      *
      * @throws IllegalArgumentException if {@code value} is negative
@@ -704,7 +705,8 @@ public final class PdfDocument extends NativeHandle {
      *
      * @throws NullPointerException if {@code png} is null
      * @throws PdfException with code -3 if {@code widthPt} is not finite and above 0, with code -4 for a file that
-     *     is not a PNG the engine can read
+     *     is not a PNG the engine can read, or that would decode to more than {@link Limit#CONTENT_BYTES} leaves
+     *     after the image data the document already holds (refused before it is inflated)
      */
     public PdfDocument addPng(byte[] png, float widthPt) {
         if (png == null) {

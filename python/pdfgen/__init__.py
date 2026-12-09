@@ -375,9 +375,11 @@ class PdfDocument(_Handle):
         `CONTENT_BYTES`) raises PdfError (code -3) and keeps the old value. A `value` that is negative, not
         an int (bool included) or above the platform size_t maximum raises ValueError.
 
-        Call it before `add_font`: the font limits and the content-bytes limit apply when a font is added
-        (`add_font` raises PdfError, code -4, when one is exceeded); pages, columns and content bytes apply
-        when the document is rendered, where exceeding one makes `render` raise PdfError (code -4).
+        Call it before `add_font` and `add_png`: the font limits and the content-bytes limit apply when a font is
+        added (`add_font` raises PdfError, code -4, when one is exceeded), and the content-bytes limit when a PNG is
+        added (`add_png` raises PdfError, code -4, for a PNG that would decode to more than it leaves); pages,
+        columns and content bytes apply when the document is rendered, where exceeding one makes `render` raise
+        PdfError (code -4).
         """
         limit_id = _limit_id(limit)
         size = _size(value, "value")
@@ -761,8 +763,9 @@ class PdfDocument(_Handle):
         """Adds a PNG, `width_pt` points wide; the height follows its aspect ratio.
 
         Any colour type and bit depth is accepted. An alpha channel or a `tRNS` chunk becomes a soft mask. A file
-        that is not a PNG the engine can read raises PdfError (code -4) and the document is unchanged. A `width_pt`
-        that is not finite and above 0 raises PdfError (code -3).
+        that is not a PNG the engine can read, or that would decode to more than `Limit.CONTENT_BYTES` leaves after
+        the image data the document already holds (refused before it is inflated), raises PdfError (code -4) and
+        the document is unchanged. A `width_pt` that is not finite and above 0 raises PdfError (code -3).
         """
         data = _buffer(png, "png")
         with self._use() as h:
