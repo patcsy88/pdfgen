@@ -122,8 +122,12 @@ function requireString(value, name) {
 
 function requireCells(cells) {
   if (!Array.isArray(cells)) throw new TypeError('cells must be an array of strings');
-  cells.forEach((c, i) => requireString(c, `cells[${i}]`));
-  return cells;
+  // One read of each element, into an array of this module's own. A getter, a Proxy or a subclass could answer
+  // differently when the native call reads the array again, or run caller code then.
+  const length = cells.length;
+  const copy = [];
+  for (let i = 0; i < length; i++) copy.push(requireString(cells[i], `cells[${i}]`));
+  return copy;
 }
 
 function optionalString(value, name) {
@@ -133,11 +137,12 @@ function optionalString(value, name) {
 /** The flags and tooltip of a field options object. `multiline` is passed on: the library refuses it outside a text field. */
 function fieldOptions(options) {
   if (options === null || typeof options !== 'object') throw new TypeError('options must be an object');
-  for (const k of ['required', 'readOnly', 'multiline']) {
-    if (options[k] !== undefined && typeof options[k] !== 'boolean') throw new TypeError(`${k} must be a boolean`);
+  let flags = 0;
+  for (const [k, bit] of [['required', FIELD_REQUIRED], ['readOnly', FIELD_READONLY], ['multiline', FIELD_MULTILINE]]) {
+    const v = options[k]; // read once: a getter could answer differently a second time
+    if (v !== undefined && typeof v !== 'boolean') throw new TypeError(`${k} must be a boolean`);
+    if (v) flags |= bit;
   }
-  const flags =
-    (options.required ? FIELD_REQUIRED : 0) | (options.readOnly ? FIELD_READONLY : 0) | (options.multiline ? FIELD_MULTILINE : 0);
   return { flags, tooltip: optionalString(options.tooltip, 'tooltip') };
 }
 
@@ -166,13 +171,33 @@ function requireSize(value, name) {
 // native side is given this count together with a pointer to the real storage, so the property cannot be used.
 const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length').get;
 
+// `Date.prototype.getTime` as the engine has it: it reads the time of a real `Date` and throws for anything else,
+// and runs no caller code, which a method of a `Date` subclass or a Proxy could.
+const dateTime = Date.prototype.getTime;
+
 // Frees native objects that were never disposed explicitly.
 const docs = new FinalizationRegistry((h) => n.pdfgen_doc_free(h));
 const tables = new FinalizationRegistry((h) => n.pdfgen_table_free(h));
 
+// What `PdfDocument` needs from a `PdfTable` and a `CustomFont`, set by their classes below. `#x in value` is true
+// only for an object the class made itself, so a forged one (`Object.create(PdfTable.prototype)`, a Proxy, a subclass
+// that overrides a getter) is refused, and reading a private field runs no caller code. A call that took the handle
+// from a public getter could be made to run a getter that disposes the document first.
+let isTable;
+let tableHandle;
+let customFontOf;
+
 /** A table under construction. Call `dispose()` after adding it to a document. */
 export class PdfTable {
   #handle;
+
+  static {
+    isTable = (value) => typeof value === 'object' && value !== null && #handle in value;
+    tableHandle = (table) => {
+      if (table.#handle === null) throw new Error('PdfTable is disposed');
+      return table.#handle;
+    };
+  }
 
   /** @param {number[]} columnWidths widths in points @param {number} [fontSize] */
   constructor(columnWidths, fontSize = 10) {
@@ -192,12 +217,16 @@ export class PdfTable {
   }
 
   setHeader(...cells) {
-    check(n.pdfgen_table_set_header(this.handle, requireCells(cells), cells.length));
+    tableHandle(this); // a disposed table is reported before a bad cell
+    const c = requireCells(cells);
+    check(n.pdfgen_table_set_header(tableHandle(this), c, c.length));
     return this;
   }
 
   addRow(...cells) {
-    check(n.pdfgen_table_add_row(this.handle, requireCells(cells), cells.length));
+    tableHandle(this);
+    const c = requireCells(cells);
+    check(n.pdfgen_table_add_row(tableHandle(this), c, c.length));
     return this;
   }
 
@@ -224,6 +253,11 @@ export class CustomFont {
   #document;
   #code;
 
+  static {
+    // `[document, code]` of a font this class made, else `null`.
+    customFontOf = (value) => (typeof value === 'object' && value !== null && #code in value ? [value.#document, value.#code] : null);
+  }
+
   constructor(token, document, code) {
     if (token !== fontToken) throw new TypeError('CustomFont is created by PdfDocument.addFont');
     this.#document = document;
@@ -241,7 +275,33 @@ export class CustomFont {
   }
 }
 
-/** A document being built. Call `dispose()` when done. */
+/**
+ * The font code `font` stands for in a call on `doc`: the code of a `CustomFont` of that document, or a `Font` value
+ * as it is (the library checks it). A `CustomFont` of another document throws a TypeError.
+ */
+function fontCode(font, doc) {
+  const custom = customFontOf(font);
+  if (custom === null) return font;
+  if (custom[0] !== doc) throw new TypeError('font belongs to a different PdfDocument');
+  return custom[1];
+}
+
+/** A font argument that is not a `CustomFont` must be a number: a `Font` value, or a code the library checks. */
+function requireFontCode(code) {
+  if (typeof code !== 'number') throw new TypeError('font must be a Font value or a CustomFont returned by addFont');
+  return code;
+}
+
+/**
+ * A document being built. Call `dispose()` when done.
+ *
+ * A method that takes caller-made values reads `this.#h` last, in the native call itself, after every read of an
+ * argument that could run caller code (an options getter, a forged object, a `Date` subclass), and passes native code
+ * only values it has read once into locals. Caller code that disposes the document meanwhile then makes the call
+ * throw instead of reaching native code with a freed handle. This assumes the engine's own built-ins
+ * (`Number.isInteger`, `Function.prototype.call`, `Array.prototype.push`): code that replaces those already runs
+ * with all the power of the process.
+ */
 export class PdfDocument {
   #handle;
 
@@ -262,18 +322,20 @@ export class PdfDocument {
     return this.#handle;
   }
 
+  /** Throws if the document is disposed: called first, so a disposed document is reported before a bad argument. */
+  #open() {
+    if (this.#handle === null) throw new Error('PdfDocument is disposed');
+  }
+
   /**
    * Adds wrapped text. `font` is a `Font` value or a `CustomFont` returned by `addFont` on this same document;
    * a `CustomFont` from another document throws a TypeError.
    */
   addText(text, font = Font.Helvetica, size = 12) {
-    const h = this.#h;
+    this.#open();
     requireString(text, 'text');
-    if (font instanceof CustomFont) {
-      if (font.document !== this) throw new TypeError('font belongs to a different PdfDocument');
-      font = font.code;
-    }
-    check(n.pdfgen_doc_add_text(h, text, font, size));
+    const code = requireFontCode(fontCode(font, this));
+    check(n.pdfgen_doc_add_text(this.#h, text, code, size));
     return this;
   }
 
@@ -303,11 +365,12 @@ export class PdfDocument {
    * @param {CustomFont} font
    */
   nameFont(name, font) {
-    const h = this.#h;
+    this.#open();
     requireString(name, 'name');
-    if (!(font instanceof CustomFont)) throw new TypeError('font must be a CustomFont returned by addFont');
-    if (font.document !== this) throw new TypeError('font belongs to a different PdfDocument');
-    check(n.pdfgen_doc_name_font(h, name, font.code));
+    const custom = customFontOf(font);
+    if (custom === null) throw new TypeError('font must be a CustomFont returned by addFont');
+    if (custom[0] !== this) throw new TypeError('font belongs to a different PdfDocument');
+    check(n.pdfgen_doc_name_font(this.#h, name, custom[1]));
     return this;
   }
 
@@ -421,19 +484,24 @@ export class PdfDocument {
   }
 
   #setDate(field, date) {
-    const h = this.#h;
+    this.#open();
     let text = null;
     if (date !== null && date !== undefined) {
-      if (!(date instanceof Date)) throw new TypeError('date must be a Date');
-      const ms = date.getTime();
+      let ms;
+      try {
+        ms = dateTime.call(date);
+      } catch {
+        throw new TypeError('date must be a Date');
+      }
       if (Number.isNaN(ms)) throw new RangeError('date is an invalid Date');
-      const year = date.getUTCFullYear();
+      const d = new Date(ms); // a plain Date: the methods below are the engine's, whatever `date` is
+      const year = d.getUTCFullYear();
       const y = year < 0 ? `-${pad(-year, 4)}` : pad(year, 4);
       text =
-        `${y}-${pad(date.getUTCMonth() + 1, 2)}-${pad(date.getUTCDate(), 2)}` +
-        `T${pad(date.getUTCHours(), 2)}:${pad(date.getUTCMinutes(), 2)}:${pad(date.getUTCSeconds(), 2)}Z`;
+        `${y}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}` +
+        `T${pad(d.getUTCHours(), 2)}:${pad(d.getUTCMinutes(), 2)}:${pad(d.getUTCSeconds(), 2)}Z`;
     }
-    check(n.pdfgen_doc_set_metadata(h, field, text));
+    check(n.pdfgen_doc_set_metadata(this.#h, field, text));
     return this;
   }
 
@@ -573,11 +641,13 @@ export class PdfDocument {
    * @param {{value?: string, width?: number, height?: number, required?: boolean, readOnly?: boolean, multiline?: boolean, tooltip?: string}} [options]
    */
   addTextField(name, options = {}) {
-    const h = this.#h;
+    this.#open();
     const nm = requireString(name, 'name');
     const { flags, tooltip } = fieldOptions(options);
     const value = optionalString(options.value, 'value');
-    check(n.pdfgen_doc_add_text_field(h, nm, value, options.width ?? 200, options.height ?? 20, flags, tooltip));
+    const width = options.width ?? 200;
+    const height = options.height ?? 20;
+    check(n.pdfgen_doc_add_text_field(this.#h, nm, value, width, height, flags, tooltip));
     return this;
   }
 
@@ -588,11 +658,13 @@ export class PdfDocument {
    * @param {{checked?: boolean, size?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
    */
   addCheckbox(name, options = {}) {
-    const h = this.#h;
+    this.#open();
     const nm = requireString(name, 'name');
     const { flags, tooltip } = fieldOptions(options);
-    if (options.checked !== undefined && typeof options.checked !== 'boolean') throw new TypeError('checked must be a boolean');
-    check(n.pdfgen_doc_add_checkbox(h, nm, options.checked ? 1 : 0, options.size ?? 14, flags, tooltip));
+    const checked = options.checked;
+    if (checked !== undefined && typeof checked !== 'boolean') throw new TypeError('checked must be a boolean');
+    const size = options.size ?? 14;
+    check(n.pdfgen_doc_add_checkbox(this.#h, nm, checked ? 1 : 0, size, flags, tooltip));
     return this;
   }
 
@@ -606,12 +678,14 @@ export class PdfDocument {
    * @param {{selected?: boolean, size?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
    */
   addRadio(group, exportValue, options = {}) {
-    const h = this.#h;
+    this.#open();
     const g = requireString(group, 'group');
     const ex = requireString(exportValue, 'exportValue');
     const { flags, tooltip } = fieldOptions(options);
-    if (options.selected !== undefined && typeof options.selected !== 'boolean') throw new TypeError('selected must be a boolean');
-    check(n.pdfgen_doc_add_radio(h, g, ex, options.selected ? 1 : 0, options.size ?? 14, flags, tooltip));
+    const selected = options.selected;
+    if (selected !== undefined && typeof selected !== 'boolean') throw new TypeError('selected must be a boolean');
+    const size = options.size ?? 14;
+    check(n.pdfgen_doc_add_radio(this.#h, g, ex, selected ? 1 : 0, size, flags, tooltip));
     return this;
   }
 
@@ -625,12 +699,15 @@ export class PdfDocument {
    * @param {{selected?: number, width?: number, height?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
    */
   addDropdown(name, choices, options = {}) {
-    const h = this.#h;
+    this.#open();
     const nm = requireString(name, 'name');
     const opts = requireCells(choices);
     const { flags, tooltip } = fieldOptions(options);
-    const selected = options.selected === undefined || options.selected === null ? -1 : requireInt32(options.selected, 'selected');
-    check(n.pdfgen_doc_add_dropdown(h, nm, opts, opts.length, selected, options.width ?? 200, options.height ?? 20, flags, tooltip));
+    const picked = options.selected;
+    const selected = picked === undefined || picked === null ? -1 : requireInt32(picked, 'selected');
+    const width = options.width ?? 200;
+    const height = options.height ?? 20;
+    check(n.pdfgen_doc_add_dropdown(this.#h, nm, opts, opts.length, selected, width, height, flags, tooltip));
     return this;
   }
 
@@ -645,13 +722,10 @@ export class PdfDocument {
    * @param {number} size
    */
   setPageBandStyle(band, font, size) {
-    const h = this.#h;
+    this.#open();
     requireInt32(band, 'band');
-    if (font instanceof CustomFont) {
-      if (font.document !== this) throw new TypeError('font belongs to a different PdfDocument');
-      font = font.code;
-    }
-    check(n.pdfgen_doc_set_page_band_style(h, band, font, size));
+    const code = requireFontCode(fontCode(font, this));
+    check(n.pdfgen_doc_set_page_band_style(this.#h, band, code, size));
     return this;
   }
 
@@ -781,19 +855,15 @@ export class PdfDocument {
    * @param {CustomFont} [font]
    */
   addTable(table, font) {
-    if (!(table instanceof PdfTable)) throw new TypeError('table must be a PdfTable');
+    if (!isTable(table)) throw new TypeError('table must be a PdfTable');
+    this.#open();
     if (font === undefined) {
-      check(n.pdfgen_doc_add_table(this.#h, table.handle));
+      check(n.pdfgen_doc_add_table(this.#h, tableHandle(table)));
       return this;
     }
-    const h = this.#h;
-    if (font instanceof CustomFont) {
-      if (font.document !== this) throw new TypeError('font belongs to a different PdfDocument');
-      font = font.code;
-    } else {
-      requireInt32(font, 'font');
-    }
-    check(n.pdfgen_doc_add_table_with_font(h, table.handle, font));
+    const code = fontCode(font, this);
+    requireInt32(code, 'font');
+    check(n.pdfgen_doc_add_table_with_font(this.#h, tableHandle(table), code));
     return this;
   }
 

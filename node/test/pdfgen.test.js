@@ -1864,3 +1864,68 @@ describe('html', () => {
     assert.throws(() => one.nameFont('Test', f), /disposed/);
   });
 });
+
+// Caller-made code that disposes the document while a method is in the middle of a call: an options getter, a
+// forged `CustomFont` or `PdfTable`, a `Date` subclass, an array with an accessor. Each runs in a child process
+// (`hostile-worker.js`), because reaching native code with a freed handle ends the process or writes into another
+// document, and only the child can report that.
+describe('caller code that disposes the document in the middle of a call', () => {
+  const worker = join(dirname(fileURLToPath(import.meta.url)), 'hostile-worker.js');
+  const hostile = (scenario) => {
+    const r = spawnSync(process.execPath, [worker, scenario], { encoding: 'utf8' });
+    assert.equal(
+      r.status,
+      0,
+      `${scenario}: the child ${r.signal ? `was killed by ${r.signal}` : `exited ${r.status}`}:\n${r.stdout}${r.stderr}`,
+    );
+    return JSON.parse(r.stdout);
+  };
+
+  it('refuses a forged CustomFont without asking it anything', () => {
+    const r = hostile('forgedFont');
+    for (const [method, threw] of Object.entries(r.results)) {
+      // Refused by the wrapper (a TypeError, or a RangeError for the integer `font` of addTable), never by native code.
+      assert.ok(threw && ['TypeError', 'RangeError'].includes(threw.error), `${method}: ${JSON.stringify(threw)}`);
+    }
+    assert.equal(r.ran, false, 'a getter of the forged font ran');
+    assert.equal(r.alive, true, 'the document was disposed');
+  });
+
+  it('refuses a forged PdfTable, and uses a real one from its private state, not from a getter', () => {
+    const r = hostile('forgedTable');
+    assert.equal(r.forged?.error, 'TypeError', JSON.stringify(r.forged));
+    assert.match(r.forged.message, /must be a PdfTable/);
+    assert.equal(r.loud, null, `a subclass of PdfTable was refused: ${JSON.stringify(r.loud)}`);
+    // setHeader and addRow take the handle from the private state too: a subclass that overrides `handle`, or an
+    // instance with an accessor of that name, is not asked, and the table is the same as a plain one.
+    assert.deepEqual(r.methods, { setHeader: null, addRow: null, ownAccessor: null });
+    assert.equal(r.same, true, 'the table of the subclass differs from a plain one');
+    assert.equal(r.ran, false, 'a handle getter ran');
+    assert.equal(r.alive, true, 'the document was disposed');
+  });
+
+  it('throws, rather than call native code, when an option getter disposes the document', () => {
+    const { results } = hostile('fieldOptionGetters');
+    assert.ok(results.length >= 16, `${results.length} cases`);
+    for (const { method, prop, ran, threw, victimUntouched } of results) {
+      const what = `${method} ${prop}`;
+      assert.equal(ran, true, `${what}: the option was never read`);
+      assert.match(threw?.message ?? '', /disposed/, `${what}: ${JSON.stringify(threw)}`);
+      assert.equal(victimUntouched, true, `${what}: a call reached the document that took the freed memory`);
+    }
+  });
+
+  it('reads each element of the choices of a drop-down once, and passes native code a copy', () => {
+    const r = hostile('choicesAccessor');
+    assert.equal(r.reads, 1);
+    assert.equal(r.same, true, 'the drop-down differs from one made from a plain array');
+  });
+
+  it('reads the time of a Date with the engine, whatever a subclass or a Proxy does', () => {
+    const r = hostile('dateSubclass');
+    assert.equal(r.ran, false, 'a method of the subclass or a trap of the proxy ran');
+    assert.equal(r.proxy?.error, 'TypeError', JSON.stringify(r.proxy));
+    assert.match(r.proxy.message, /must be a Date/);
+    assert.equal(r.same, true, 'the date was not the one the subclass holds');
+  });
+});
