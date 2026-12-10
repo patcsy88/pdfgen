@@ -314,6 +314,24 @@ fn svg_is_parsed_at_the_call_and_the_input_is_not_kept() {
 }
 
 #[test]
+fn the_svgs_of_one_document_share_the_core_s_document_wide_cap() {
+    // Shapes that draw nothing but count as elements: a 100 000-element SVG each, so ten reach the cap.
+    let svg = format!(r#"<svg viewBox="0 0 1 1">{}</svg>"#, r#"<rect width="1" height="1" display="none"/>"#.repeat(99_999));
+    unsafe {
+        let doc = pdfgen_doc_new();
+        for i in 0..10 {
+            assert_eq!(pdfgen_doc_add_svg(doc, svg.as_ptr(), svg.len(), 100.0), PDFGEN_OK, "svg {i}: {}", last_error());
+        }
+        let before = render(doc);
+        let one = br#"<svg viewBox="0 0 1 1"/>"#;
+        assert_eq!(pdfgen_doc_add_svg(doc, one.as_ptr(), one.len(), 100.0), PDFGEN_ERR_CORE);
+        assert!(last_error().contains("together") && last_error().contains("1000000"), "{}", last_error());
+        assert_eq!(render(doc), before, "a refused SVG changed the document");
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
 fn version_string() {
     let v = unsafe { CStr::from_ptr(pdfgen_version()) }.to_str().unwrap();
     assert_eq!(v, env!("CARGO_PKG_VERSION"));

@@ -350,8 +350,10 @@ int32_t pdfgen_doc_add_image_png(PdfgenDoc *doc, const uint8_t *data, size_t len
  * ratio, and a block wider than the text area is scaled down). data is UTF-8 SVG text of len bytes, not
  * NUL-terminated; data may be NULL only if len is 0. It is parsed here and copied: nothing keeps the pointer.
  * Only a documented subset of SVG 1.1 is accepted (see the README): anything else, malformed XML, or a document
- * over the limits (8 MiB, 32 levels, 100000 elements, 1000000 path segments) gives PDFGEN_ERR_CORE with the
- * line and the feature in pdfgen_last_error(), and the document is unchanged. Errors: NULL doc, or NULL data
+ * over the limits (8 MiB, 32 levels, 100000 elements, 1000000 path segments), or one that would take all the SVGs
+ * of the document past 1000000 elements, 10000000 path segments or 2000000 clip-path segments together, gives
+ * PDFGEN_ERR_CORE with the reason in pdfgen_last_error() (the line and the feature for a bad SVG, the total for
+ * the document-wide limits), and the document is unchanged. Errors: NULL doc, or NULL data
  * with len above 0 (PDFGEN_ERR_NULL); width_pt not finite and > 0 (PDFGEN_ERR_ARG). */
 int32_t pdfgen_doc_add_svg(PdfgenDoc *doc, const uint8_t *data, size_t len, float width_pt);
 

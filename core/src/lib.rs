@@ -21,7 +21,10 @@ mod truetype;
 
 /// Largest font file `Document::add_font` accepts.
 pub use truetype::MAX_FONT_BYTES;
-pub use svg::{Svg, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS, MAX_SVG_SEGMENTS};
+pub use svg::{
+    Svg, MAX_DOCUMENT_SVG_CLIP_SEGMENTS, MAX_DOCUMENT_SVG_ELEMENTS, MAX_DOCUMENT_SVG_SEGMENTS, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS,
+    MAX_SVG_SEGMENTS,
+};
 pub use forms::{
     AnnotKind, Field, FieldKind, MAX_ANNOTS_PER_BLOCK, MAX_ANNOT_CONTENTS_BYTES, MAX_DROPDOWN_OPTIONS, MAX_FIELD_EXPORT_BYTES, MAX_FIELD_NAME_BYTES,
     MAX_FIELD_VALUE_BYTES, MAX_OPTION_BYTES, MAX_RADIO_BUTTONS, MAX_TOOLTIP_BYTES,
@@ -286,7 +289,10 @@ pub enum Error {
     /// An [`Svg`] is not valid: malformed XML, an element, attribute or value outside the supported subset, a
     /// number to write beyond 32767 in magnitude, or a limit ([`MAX_SVG_BYTES`], [`MAX_SVG_DEPTH`],
     /// [`MAX_SVG_ELEMENTS`], [`MAX_SVG_SEGMENTS`]). The message names the feature and the line. `render` returns it
-    /// too when the box the viewBox is mapped into needs a coordinate beyond 32767.
+    /// too when the box the viewBox is mapped into needs a coordinate beyond 32767. [`Document::try_add_svg`] returns
+    /// it for an SVG that would take all the SVGs of the document past [`MAX_DOCUMENT_SVG_ELEMENTS`],
+    /// [`MAX_DOCUMENT_SVG_SEGMENTS`] or [`MAX_DOCUMENT_SVG_CLIP_SEGMENTS`], with the total in the message and no
+    /// line.
     BadSvg(String),
     /// A document in PDF/A mode ([`Document::set_pdfa`]) holds something that cannot be a PDF/A-4 file: a text
     /// block or table in a built-in face, a header or footer band in a built-in face, an SVG with text, or a
@@ -1339,6 +1345,8 @@ pub struct Document {
     blocks: Vec<Block>,
     /// Bytes of image data in `blocks`: what the images already added take of `max_content_bytes`.
     image_held: usize,
+    /// Elements and path segments of the SVGs in `blocks`, against the document-wide SVG limits.
+    svg_held: svg::SvgHeld,
     fonts: Vec<CustomFont>,
     limits: Limits,
     page: PageSetup,
@@ -1362,8 +1370,10 @@ impl Document {
     }
 
     pub fn add(&mut self, block: Block) -> &mut Self {
-        if let Block::Image { image, .. } = &block {
-            self.image_held += image.data_len();
+        match &block {
+            Block::Image { image, .. } => self.image_held += image.data_len(),
+            Block::Svg { svg, .. } => self.svg_held.add(svg),
+            _ => {}
         }
         self.blocks.push(block);
         self
@@ -1646,8 +1656,24 @@ impl Document {
     /// Adds a parsed [`Svg`] as vector graphics, `width` points wide (scaled down to the text area when wider)
     /// and as tall as its aspect ratio makes it. It is placed like an image: at the left margin, on a new page
     /// when it does not fit, with 8 pt below it. A document without an SVG renders as before.
+    ///
+    /// The SVG is not checked against [`MAX_DOCUMENT_SVG_ELEMENTS`], [`MAX_DOCUMENT_SVG_SEGMENTS`] and
+    /// [`MAX_DOCUMENT_SVG_CLIP_SEGMENTS`]: you hold it already, as with [`Document::add_image`]. It still counts
+    /// toward them for what is added later. Use [`Document::try_add_svg`] for one that came from outside.
     pub fn add_svg(&mut self, svg: Svg, width: f32) -> &mut Self {
         self.add(Block::Svg { svg, width })
+    }
+
+    /// Adds a parsed [`Svg`] like [`Document::add_svg`], unless the SVGs of this document together would pass
+    /// [`MAX_DOCUMENT_SVG_ELEMENTS`] elements, [`MAX_DOCUMENT_SVG_SEGMENTS`] path segments or
+    /// [`MAX_DOCUMENT_SVG_CLIP_SEGMENTS`] clip-path segments, counted as for one SVG (after `use` expansion) and per
+    /// block, so one `Svg` added twice counts twice. A parsed SVG is held in memory as everything it expands to, so
+    /// a document that took any number of them could hold gigabytes before `render` applies `max_content_bytes`.
+    /// Fails with [`Error::BadSvg`], leaving the document unchanged.
+    pub fn try_add_svg(&mut self, svg: Svg, width: f32) -> Result<(), Error> {
+        self.svg_held.check(&svg)?;
+        self.add_svg(svg, width);
+        Ok(())
     }
 
     pub fn add_page_break(&mut self) -> &mut Self {

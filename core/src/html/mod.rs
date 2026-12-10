@@ -66,6 +66,7 @@ pub(crate) fn add_html(doc: &mut Document, html: &str, options: &HtmlOptions) ->
     let base = doc.blocks.len();
     let page = out.doc;
     doc.image_held += page.image_held;
+    doc.svg_held.absorb(page.svg_held);
     doc.blocks.extend(page.blocks);
     doc.links.extend(page.links.into_iter().map(|(i, l)| (i + base, l)));
     doc.roles.extend(page.roles.into_iter().map(|(i, r)| (i + base, r)));

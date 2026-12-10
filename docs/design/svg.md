@@ -148,9 +148,12 @@ Fixed constants, enforced by `Svg::parse` before any document exists (as `MAX_JP
 | `MAX_SVG_ELEMENTS` | 100 000 | Elements after `use` expansion, so a `use` of a `use` of a `g` cannot multiply a few hundred bytes into millions of shapes |
 | `MAX_SVG_SEGMENTS` | 1 000 000 | Path segments after `use` expansion and arc splitting, so parse-time memory stays near 30 MB. Every shape element (`rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`) is checked against what is left |
 | `MAX_SVG_TEXT_BYTES` | 1 MiB | Bytes of drawn text after `use` expansion, so one long `text` used many times is not copied and measured each time (the items share one string) |
+| `MAX_DOCUMENT_SVG_ELEMENTS` | 1 000 000 | Elements after `use` expansion in all the SVGs of one document together, counted per block (one `Svg` added twice counts twice). Added in the release after 0.8.2 |
+| `MAX_DOCUMENT_SVG_SEGMENTS` | 10 000 000 | Path segments after `use` expansion in all the SVGs of one document together, counted the same way |
+| `MAX_DOCUMENT_SVG_CLIP_SEGMENTS` | 2 000 000 | Clip-path segments after `use` expansion in all the SVGs of one document together: a clip is held again, moved into the root coordinates, for every element it clips, at 56 bytes a segment, where the uses of a path share one copy. These are in the path segments above too |
 | dash array | 32 entries, sum above 0, no negative entry, at least one entry of 0.00005 or more | `stroke-dasharray` |
 
-The display list is built with these counters, so a bomb fails during the build, not after allocating it. The content written at `render` is bounded by `max_content_bytes`, a limit the caller can lower.
+The display list is built with these counters, so a bomb fails during the build, not after allocating it. The content written at `render` is bounded by `max_content_bytes`, a limit the caller can lower. The limits of one SVG do not bound a document of many, though: an SVG under 1 KB that stays inside them holds about 7.5 MiB as a display list (32 768 shapes at about 240 bytes), so `try_add_svg`, `add_html` (an inline `<svg>`, a `data:` image and each `<hr>`) and `pdfgen_doc_add_svg` also keep the SVGs of a document under the three document-wide totals. The totals are fixed, not tied to `max_content_bytes`: that limit counts output bytes, and a shape holds about 240 bytes in memory against some 40 to 80 written per shape (measured on the bomb), so a lowered limit would have refused documents that render. At the totals a document holds at most about 230 MiB as elements and 110 MiB as clips, plus path data.
 
 ### 7. Rust API
 
@@ -176,6 +179,9 @@ pub enum Block {
 
 impl Document {
     pub fn add_svg(&mut self, svg: Svg, width: f32) -> &mut Self;
+    /// Like `add_svg`, unless the SVGs of the document would pass the document-wide totals: `Error::BadSvg`,
+    /// the document unchanged.
+    pub fn try_add_svg(&mut self, svg: Svg, width: f32) -> Result<(), Error>;
 }
 ```
 

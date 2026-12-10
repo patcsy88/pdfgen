@@ -6,7 +6,10 @@
 
 use lopdf::content::Content;
 use lopdf::Object;
-use pdfgen_core::{Document, Error, Limits, Svg, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS, MAX_SVG_SEGMENTS};
+use pdfgen_core::{
+    Document, Error, HtmlOptions, Limits, Svg, MAX_DOCUMENT_SVG_CLIP_SEGMENTS, MAX_DOCUMENT_SVG_ELEMENTS, MAX_DOCUMENT_SVG_SEGMENTS,
+    MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS, MAX_SVG_SEGMENTS,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -553,4 +556,110 @@ fn a_gradient_used_by_many_shapes_is_parsed_once_and_shared() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     // One gradient, not 20 000 copies of its 256 stops.
     assert!(peak < 64 * MIB, "{} MiB", peak / MIB);
+}
+
+/// A shape that counts as an element but draws nothing, so a document can reach the document-wide element cap
+/// without holding the memory that such a count normally means.
+const HIDDEN: &str = r#"<rect width="1" height="1" display="none"/>"#;
+
+/// An SVG of exactly `n` elements: the root and `n - 1` hidden shapes.
+fn hidden_svg(n: usize) -> Svg {
+    Svg::parse(svg(&HIDDEN.repeat(n - 1)).as_bytes()).unwrap()
+}
+
+#[track_caller]
+fn refused(r: Result<(), Error>, want: &[&str]) {
+    match r {
+        Err(Error::BadSvg(m)) => {
+            for w in want {
+                assert!(m.contains(w), "`{m}` lacks `{w}`");
+            }
+        }
+        other => panic!("accepted past the cap: {other:?}"),
+    }
+}
+
+#[test]
+fn the_svgs_of_one_document_share_an_element_cap() {
+    let _serial = serial();
+    let full = hidden_svg(MAX_SVG_ELEMENTS);
+    let mut doc = Document::new();
+    for i in 0..MAX_DOCUMENT_SVG_ELEMENTS / MAX_SVG_ELEMENTS - 1 {
+        doc.try_add_svg(full.clone(), 100.0).unwrap_or_else(|e| panic!("svg {i}: {e}"));
+    }
+    // One element under the cap, then exactly the cap: both fit.
+    doc.try_add_svg(hidden_svg(MAX_SVG_ELEMENTS - 1), 100.0).unwrap();
+    doc.try_add_svg(hidden_svg(1), 100.0).unwrap();
+    let before = doc.render().unwrap();
+    // One element more is refused, however large the SVG is, and the document is as it was.
+    let want = ["together", "elements after use expansion", &MAX_DOCUMENT_SVG_ELEMENTS.to_string()];
+    refused(doc.try_add_svg(hidden_svg(1), 100.0), &want);
+    refused(doc.try_add_svg(full.clone(), 100.0), &want);
+    assert_eq!(doc.render().unwrap(), before, "a refused SVG changed the document");
+}
+
+#[test]
+fn the_svgs_of_one_document_share_a_segment_cap() {
+    let _serial = serial();
+    // One SVG at the limit of one. Every clone shares its display list, so the memory is held once.
+    let full = Svg::parse(svg(&path_of(MAX_SVG_SEGMENTS)).as_bytes()).unwrap();
+    let mut doc = Document::new();
+    for i in 0..MAX_DOCUMENT_SVG_SEGMENTS / MAX_SVG_SEGMENTS {
+        doc.try_add_svg(full.clone(), 100.0).unwrap_or_else(|e| panic!("svg {i}: {e}"));
+    }
+    refused(doc.try_add_svg(full.clone(), 100.0), &["together", "path segments after use expansion", &MAX_DOCUMENT_SVG_SEGMENTS.to_string()]);
+    // The cap is on segments: an SVG with none still fits, and the refused one took nothing.
+    doc.try_add_svg(hidden_svg(1), 100.0).unwrap();
+}
+
+/// An SVG of `uses` uses of one group that a 500-segment clip clips: `500 * uses` clip segments, each use holding its
+/// own copy (a clip is moved into the root coordinates for every element it clips, where the uses of a path share
+/// it). The segment limit counts them twice, once held and once for the item that writes them: about `1005 * uses`.
+fn clipped(uses: usize) -> Svg {
+    let clip = format!(r#"<clipPath id="c">{}</clipPath>"#, path_of(500));
+    let group = r##"<defs><g id="a" clip-path="url(#c)"><rect width="1" height="1"/></g></defs>"##;
+    Svg::parse(svg(&format!("{clip}{group}{}", r##"<use href="#a"/>"##.repeat(uses))).as_bytes()).unwrap()
+}
+
+#[test]
+fn the_svgs_of_one_document_share_a_cap_on_clip_segments() {
+    let _serial = serial();
+    let (r, took, peak) = measure(|| {
+        let mut doc = Document::new();
+        // 400 000 clip segments each, 804 000 segments in all: inside every limit of one SVG, and five of them are
+        // 4 million segments, far inside the 10 000 000 a document may hold, though they hold 112 MiB of clips.
+        // Exactly the cap fits.
+        for i in 0..MAX_DOCUMENT_SVG_CLIP_SEGMENTS / 400_000 {
+            doc.try_add_svg(clipped(800), 100.0).unwrap_or_else(|e| panic!("svg {i}: {e}"));
+        }
+        let r = doc.try_add_svg(clipped(1), 100.0);
+        // The cap is on clips: an SVG without one still fits.
+        doc.try_add_svg(hidden_svg(1), 100.0).unwrap();
+        r
+    });
+    refused(r, &["together", "clip path segments after use expansion", &MAX_DOCUMENT_SVG_CLIP_SEGMENTS.to_string()]);
+    assert!(took < Duration::from_secs(60), "{took:?}");
+    assert!(peak < 256 * MIB, "held {} MiB", peak / MIB);
+}
+
+#[test]
+fn a_page_of_use_bombs_is_refused_before_the_document_holds_gigabytes() {
+    let _serial = serial();
+    // About 900 bytes each and inside every limit of one SVG, but each holds some 7 MiB once parsed: the 60 on this
+    // page would hold over 400 MiB, and the 16 MiB a page may be would hold over 100 GB.
+    let page: String = (0..60).map(|_| format!("{}\n", bomb(5, 8))).collect();
+    assert!(page.len() < 64 * 1024);
+    let mut doc = Document::new();
+    let (r, took, peak) = measure(|| doc.add_html(&page, &HtmlOptions::default()));
+    let m = match r {
+        Err(Error::BadHtml(m)) => m,
+        other => panic!("accepted a page of use bombs: {other:?}"),
+    };
+    assert!(m.contains("in <svg>") && m.contains("together hold") && m.contains(&MAX_DOCUMENT_SVG_ELEMENTS.to_string()), "{m}");
+    // It stops part way down the page, at the SVG that passes the cap, not after reading all of it.
+    let line: usize = m.strip_prefix("line ").and_then(|r| r.split(':').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{m}"));
+    assert!((2..60).contains(&line), "refused at line {line} of 60");
+    assert!(took < Duration::from_secs(60), "{took:?}");
+    assert!(peak < 256 * MIB, "held {} MiB", peak / MIB);
+    assert_eq!(doc.render().unwrap(), Document::new().render().unwrap(), "a refused page changed the document");
 }

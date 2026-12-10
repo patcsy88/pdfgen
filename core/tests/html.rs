@@ -12,7 +12,10 @@ mod common;
 #[path = "common/verapdf.rs"]
 mod verapdf;
 
-use pdfgen_core::{Block, Document, Error, Field, FieldKind, Font, FontId, HtmlOptions, Image, Limits, Link, Metadata, PdfaLevel, PdfuaLevel, Svg, Table};
+use pdfgen_core::{
+    Block, Document, Error, Field, FieldKind, Font, FontId, HtmlOptions, Image, Limits, Link, Metadata, PdfaLevel, PdfuaLevel, Svg, Table,
+    MAX_DOCUMENT_SVG_ELEMENTS, MAX_SVG_ELEMENTS,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 const FONT: &[u8] = include_bytes!("../../ffi/tests/fixtures/pdfgen-test.ttf");
@@ -2004,4 +2007,84 @@ fn a_carriage_return_reference_is_refused_and_a_form_feed_reads_the_same_either_
         assert_bad(&format!("<p>a{e}b</p>"), &["carriage return", e]);
     }
     assert_eq!(pdf(&html("<p>a\u{c}b</p>")), pdf(&html("<p>a&#12;b</p>")));
+}
+
+/// An SVG page of `n` elements that draws nothing: the root and `n - 1` hidden shapes.
+fn hidden_svg(n: usize) -> String {
+    format!("<svg viewBox=\"0 0 1 1\">{}</svg>", "<rect width=\"1\" height=\"1\" display=\"none\"/>".repeat(n - 1))
+}
+
+#[test]
+fn the_svgs_of_a_page_count_against_the_document_wide_cap_with_those_already_in_the_document() {
+    let full = Svg::parse(hidden_svg(MAX_SVG_ELEMENTS).as_bytes()).unwrap();
+    let mut d = Document::new();
+    for _ in 0..MAX_DOCUMENT_SVG_ELEMENTS / MAX_SVG_ELEMENTS - 1 {
+        d.try_add_svg(full.clone(), 100.0).unwrap();
+    }
+    // Room for one more SVG of the largest size, not two: the page is refused at its second SVG, on line 2, and
+    // nothing of it stays, not even the first.
+    let before = pdf(&d);
+    let m = bad_in(&mut d, &format!("{}\n{}", hidden_svg(MAX_SVG_ELEMENTS), hidden_svg(MAX_SVG_ELEMENTS)));
+    for w in ["line 2:", "in <svg>", "together hold", &MAX_DOCUMENT_SVG_ELEMENTS.to_string()] {
+        assert!(m.contains(w), "{m:?} lacks {w:?}");
+    }
+    assert_eq!(pdf(&d), before, "a refused page changed the document");
+    // The first alone fits. What a page added counts too: the document is then full, for an inline SVG and for a
+    // `data:` URI alike.
+    d.add_html(&hidden_svg(MAX_SVG_ELEMENTS), &HtmlOptions::default()).unwrap();
+    let m = bad_in(&mut d, &hidden_svg(1));
+    assert!(m.contains("in <svg>") && m.contains("together hold"), "{m:?}");
+    let uri = format!("data:image/svg+xml;base64,{}", b64(hidden_svg(1).as_bytes()));
+    let m = bad_in(&mut d, &format!("<img src=\"{uri}\" alt=\"x\">"));
+    assert!(m.contains("line 1:") && m.contains("<img> svg data") && m.contains("together hold"), "{m:?}");
+    // The same two SVGs are fine in a document that is not full.
+    let mut fresh = Document::new();
+    fresh.add_html(&hidden_svg(1), &HtmlOptions::default()).unwrap();
+    fresh.add_html(&format!("<img src=\"{uri}\" alt=\"x\">"), &HtmlOptions::default()).unwrap();
+}
+
+/// A document whose SVGs hold all but `room` of the document-wide element cap.
+fn document_with_room_for(room: usize) -> Document {
+    let held = MAX_DOCUMENT_SVG_ELEMENTS - room;
+    let full = Svg::parse(hidden_svg(MAX_SVG_ELEMENTS).as_bytes()).unwrap();
+    let mut d = Document::new();
+    for _ in 0..held / MAX_SVG_ELEMENTS {
+        d.try_add_svg(full.clone(), 100.0).unwrap();
+    }
+    if held % MAX_SVG_ELEMENTS > 0 {
+        d.try_add_svg(Svg::parse(hidden_svg(held % MAX_SVG_ELEMENTS).as_bytes()).unwrap(), 100.0).unwrap();
+    }
+    d
+}
+
+#[test]
+fn a_rule_counts_against_the_document_wide_cap_as_any_svg_block_does() {
+    // A rule is an SVG of two elements. Room for one: it fits, and the next one does not.
+    let mut d = document_with_room_for(2);
+    d.add_html("<hr>", &HtmlOptions::default()).unwrap();
+    let before = pdf(&d);
+    let m = bad_in(&mut d, "<hr>");
+    assert!(m.contains("line 1:") && m.contains("<hr>") && m.contains("together hold"), "{m:?}");
+    assert_eq!(pdf(&d), before, "a refused rule changed the document");
+
+    // What the rules of a page took is not left for the SVGs after them on it, or on the pages after it.
+    let mut d = document_with_room_for(2);
+    let m = bad_in(&mut d, "<hr><svg viewBox=\"0 0 1 1\"></svg>");
+    assert!(m.contains("in <svg>") && m.contains("together hold"), "{m:?}");
+    d.add_html("<hr>", &HtmlOptions::default()).unwrap();
+    let m = bad_in(&mut d, &hidden_svg(1));
+    assert!(m.contains("in <svg>") && m.contains("together hold"), "{m:?}");
+}
+
+#[test]
+fn what_a_page_holds_is_added_to_the_documents_total_once() {
+    let mut d = Document::new();
+    d.add_html(&hidden_svg(MAX_SVG_ELEMENTS), &HtmlOptions::default()).unwrap();
+    // The page held one SVG of the largest size: nine more make exactly the cap, and a tenth element is over it.
+    let full = Svg::parse(hidden_svg(MAX_SVG_ELEMENTS).as_bytes()).unwrap();
+    for i in 0..MAX_DOCUMENT_SVG_ELEMENTS / MAX_SVG_ELEMENTS - 1 {
+        d.try_add_svg(full.clone(), 100.0).unwrap_or_else(|e| panic!("svg {i}: {e}"));
+    }
+    let one = Svg::parse(hidden_svg(1).as_bytes()).unwrap();
+    assert!(matches!(d.try_add_svg(one, 100.0), Err(Error::BadSvg(_))));
 }

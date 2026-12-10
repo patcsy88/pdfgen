@@ -99,6 +99,7 @@ pub(crate) fn convert(target: &Document, tree: &Tree, options: &HtmlOptions) -> 
         text_w: target.page.text_w(),
         max_size: target.page.max_text_size(),
         image_left: target.image_room(),
+        svg_held: target.svg_held,
     };
     c.prepass()?;
     c.flow(ROOT, &Style::default(), &Flow::flow(1))?;
@@ -648,6 +649,9 @@ struct Conv<'a> {
     /// Bytes of image data the document can still hold: `max_content_bytes` less the images it has and the
     /// ones this page has added. A PNG that would decode to more is refused.
     image_left: usize,
+    /// What the SVGs of the document and of this page so far hold. An SVG that would pass the document-wide SVG
+    /// limits is refused, as a PNG is that passes `image_left`.
+    svg_held: crate::svg::SvgHeld,
 }
 
 impl<'a> Conv<'a> {
@@ -1172,6 +1176,10 @@ impl<'a> Conv<'a> {
             self.hr = Some(Svg::parse(hr_svg(self.text_w).as_bytes()).map_err(|e| core(n.line, "<hr>", e))?);
         }
         let svg = self.hr.clone().unwrap_or_else(|| unreachable!("the rule was just parsed"));
+        // A rule is an SVG block like any other, so it counts: a page of them would otherwise fill the document's
+        // total with nothing that was checked.
+        self.svg_held.check(&svg).map_err(|e| core(n.line, "<hr>", e))?;
+        self.svg_held.add(&svg);
         self.doc.add_svg(svg, self.text_w);
         self.doc.artifact_last().map_err(|e| core(n.line, "<hr>", e))?;
         self.close(st);
@@ -1462,8 +1470,10 @@ impl<'a> Conv<'a> {
         let n = &self.tree.nodes[idx];
         let text = without_style_attr(&n.text);
         let svg = Svg::parse(text.as_bytes()).map_err(|e| svg_error(n.line, "in <svg>", e))?;
+        self.svg_held.check(&svg).map_err(|e| svg_error(n.line, "in <svg>", e))?;
         let width = Self::sized(n, st, false, (svg.width(), svg.height()), self.text_w)?;
         self.anchors();
+        self.svg_held.add(&svg);
         self.doc.add_svg(svg, width);
         Ok(())
     }
@@ -1486,8 +1496,10 @@ impl<'a> Conv<'a> {
             }
             Pic::Svg(bytes) => {
                 let svg = Svg::parse(&bytes).map_err(|e| core(n.line, "<img> svg data", e))?;
+                self.svg_held.check(&svg).map_err(|e| core(n.line, "<img> svg data", e))?;
                 let width = Self::sized(n, st, true, (svg.width(), svg.height()), self.text_w)?;
                 self.anchors();
+                self.svg_held.add(&svg);
                 self.doc.add_svg(svg, width);
             }
         }

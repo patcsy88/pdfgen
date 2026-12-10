@@ -27,6 +27,72 @@ pub const MAX_SVG_ELEMENTS: usize = 100_000;
 pub const MAX_SVG_SEGMENTS: usize = 1_000_000;
 /// Most bytes of text drawn, counted after `use` expansion (a text used many times is counted each time).
 pub const MAX_SVG_TEXT_BYTES: usize = 1 << 20;
+/// Most elements in all the SVGs of one document together, counted as for one SVG (after `use` expansion).
+///
+/// A parsed SVG is held in memory as every element it expands to (about 240 bytes each), so the limits of one SVG
+/// do not bound what a document of many holds: a 1 KB SVG that stays inside them can hold 7.5 MiB.
+/// [`Document::try_add_svg`] and [`Document::add_html`] refuse an SVG that would pass this,
+/// [`MAX_DOCUMENT_SVG_SEGMENTS`] or [`MAX_DOCUMENT_SVG_CLIP_SEGMENTS`].
+///
+/// [`Document::try_add_svg`]: crate::Document::try_add_svg
+/// [`Document::add_html`]: crate::Document::add_html
+pub const MAX_DOCUMENT_SVG_ELEMENTS: usize = 1_000_000;
+/// Most path segments in all the SVGs of one document together, counted as for one SVG (after `use` expansion).
+/// The segments of the clip regions are counted here too, and against [`MAX_DOCUMENT_SVG_CLIP_SEGMENTS`] as well.
+pub const MAX_DOCUMENT_SVG_SEGMENTS: usize = 10_000_000;
+/// Most clip-path segments in all the SVGs of one document together, counted after `use` expansion.
+///
+/// A path shares its segments among every use of it, but a clip is stored again, moved into the root coordinates,
+/// for every element it clips, at 56 bytes a segment. That is a copy per use, so a few KB of SVG can hold hundreds
+/// of MiB of them, and [`MAX_DOCUMENT_SVG_SEGMENTS`] alone would allow some 270 MiB (it counts a clip twice).
+pub const MAX_DOCUMENT_SVG_CLIP_SEGMENTS: usize = 2_000_000;
+
+/// What the SVGs of a document hold, against [`MAX_DOCUMENT_SVG_ELEMENTS`], [`MAX_DOCUMENT_SVG_SEGMENTS`] and
+/// [`MAX_DOCUMENT_SVG_CLIP_SEGMENTS`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SvgHeld {
+    pub elements: usize,
+    pub segments: usize,
+    pub clip_segments: usize,
+}
+
+impl SvgHeld {
+    /// Fails with [`Error::BadSvg`] when `svg` on top of what is held would pass a cap. Nothing changes.
+    pub(crate) fn check(&self, svg: &Svg) -> Result<(), Error> {
+        let elements = self.elements.saturating_add(svg.doc.elements);
+        let segments = self.segments.saturating_add(svg.doc.segments);
+        let clips = self.clip_segments.saturating_add(svg.doc.clip_segments);
+        if elements > MAX_DOCUMENT_SVG_ELEMENTS {
+            return Err(Error::BadSvg(format!(
+                "the document's SVGs would together hold {elements} elements after use expansion, more than the {MAX_DOCUMENT_SVG_ELEMENTS} allowed"
+            )));
+        }
+        if segments > MAX_DOCUMENT_SVG_SEGMENTS {
+            return Err(Error::BadSvg(format!(
+                "the document's SVGs would together hold {segments} path segments after use expansion, more than the {MAX_DOCUMENT_SVG_SEGMENTS} allowed"
+            )));
+        }
+        if clips > MAX_DOCUMENT_SVG_CLIP_SEGMENTS {
+            return Err(Error::BadSvg(format!(
+                "the document's SVGs would together hold {clips} clip path segments after use expansion, more than the {MAX_DOCUMENT_SVG_CLIP_SEGMENTS} allowed"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add(&mut self, svg: &Svg) {
+        self.elements = self.elements.saturating_add(svg.doc.elements);
+        self.segments = self.segments.saturating_add(svg.doc.segments);
+        self.clip_segments = self.clip_segments.saturating_add(svg.doc.clip_segments);
+    }
+
+    /// Takes over what a page converted by `add_html` holds.
+    pub(crate) fn absorb(&mut self, page: SvgHeld) {
+        self.elements = self.elements.saturating_add(page.elements);
+        self.segments = self.segments.saturating_add(page.segments);
+        self.clip_segments = self.clip_segments.saturating_add(page.clip_segments);
+    }
+}
 
 /// A parsed SVG: an immutable display list. Cloning shares it.
 ///

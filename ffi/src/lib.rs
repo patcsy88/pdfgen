@@ -901,7 +901,10 @@ pub unsafe extern "C" fn pdfgen_doc_add_image_png(doc: *mut PdfgenDoc, data: *co
 
 /// Adds an SVG from UTF-8 text (not NUL-terminated), drawn as vector graphics `width_pt` points wide. The text is
 /// parsed here, so a document the core rejects fails now with `PDFGEN_ERR_CORE`, the line and feature in the
-/// message, and the document is unchanged. Nothing keeps a pointer to `data`.
+/// message, and the document is unchanged. So does an SVG that would take the SVGs of the document past the
+/// core's document-wide limits (`MAX_DOCUMENT_SVG_ELEMENTS`, `MAX_DOCUMENT_SVG_SEGMENTS`,
+/// `MAX_DOCUMENT_SVG_CLIP_SEGMENTS`). Nothing keeps a pointer
+/// to `data`.
 ///
 /// # Safety
 /// `doc` valid handle; `data` points to `len` readable bytes.
@@ -911,11 +914,8 @@ pub unsafe extern "C" fn pdfgen_doc_add_svg(doc: *mut PdfgenDoc, data: *const u8
         let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
         tri!(check_width("svg", width_pt));
         let data = tri!(bytes(data, len));
-        match Svg::parse(data) {
-            Ok(svg) => {
-                doc.0.add_svg(svg, width_pt);
-                PDFGEN_OK
-            }
+        match Svg::parse(data).and_then(|svg| doc.0.try_add_svg(svg, width_pt)) {
+            Ok(()) => PDFGEN_OK,
             Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
         }
     })

@@ -40,6 +40,14 @@ pub(crate) struct Doc {
     pub align: Option<(f64, f64)>,
     pub slice: bool,
     pub items: Vec<Item>,
+    /// Elements and path segments the build counted after `use` expansion, which `MAX_SVG_ELEMENTS` and
+    /// `MAX_SVG_SEGMENTS` bound for this SVG and `SvgHeld` adds up for a document.
+    pub elements: usize,
+    pub segments: usize,
+    /// The part of `segments` that is clip regions. A path shares its segments among the uses of it, but a clip is
+    /// stored again, moved into the root coordinates, for every element it clips, so these are what the display list
+    /// holds a copy of.
+    pub clip_segments: usize,
 }
 
 /// One painted shape or text run with everything resolved: no state is inherited from another item.
@@ -1129,6 +1137,8 @@ struct Expand<'a> {
     items: Vec<Item>,
     elements: usize,
     segments: usize,
+    /// Segments of the clip regions held, which are in `segments` too.
+    clip_segments: usize,
     /// Bytes of text drawn so far, after `use` expansion.
     text_bytes: usize,
     /// The nodes being visited, outermost first (a `use` appears below the nodes it expands from).
@@ -1275,6 +1285,7 @@ impl<'a> Expand<'a> {
             }
             mapped
         };
+        self.clip_segments += region.len();
         self.clips.push(Arc::new(Clip { segs: region, even_odd: *even_odd }));
         Ok(true)
     }
@@ -1541,13 +1552,23 @@ pub(crate) fn build(root: &Element) -> Result<Doc, String> {
     let g = root_geometry(root)?;
     let mut pass1 = Pass1 { viewport: (g.view_box[2], g.view_box[3]), ..Pass1::default() };
     let tree = analyze(root, true, &mut pass1)?;
-    let mut ex = Expand { ids: HashMap::new(), items: Vec::new(), elements: 0, segments: 0, text_bytes: 0, stack: Vec::new(), clips: Vec::new() };
+    let mut ex = Expand { ids: HashMap::new(), items: Vec::new(), elements: 0, segments: 0, clip_segments: 0, text_bytes: 0, stack: Vec::new(), clips: Vec::new() };
     index(&tree, &mut ex.ids);
     for d in &pass1.defs {
         index(d, &mut ex.ids);
     }
     ex.visit(&tree, &Style::default(), Matrix::IDENTITY, 1)?;
-    Ok(Doc { width: g.width, height: g.height, view_box: g.view_box, align: g.align, slice: g.slice, items: ex.items })
+    Ok(Doc {
+        width: g.width,
+        height: g.height,
+        view_box: g.view_box,
+        align: g.align,
+        slice: g.slice,
+        items: ex.items,
+        elements: ex.elements,
+        segments: ex.segments,
+        clip_segments: ex.clip_segments,
+    })
 }
 
 #[cfg(test)]
