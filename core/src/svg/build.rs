@@ -44,9 +44,11 @@ pub(crate) struct Doc {
     /// `MAX_SVG_SEGMENTS` bound for this SVG and `SvgHeld` adds up for a document.
     pub elements: usize,
     pub segments: usize,
-    /// The part of `segments` that is clip regions. A path shares its segments among the uses of it, but a clip is
-    /// stored again, moved into the root coordinates, for every element it clips, so these are what the display list
-    /// holds a copy of.
+    /// Segments of the clip regions the build made: one copy for every element a `clip-path` clips, where the uses of
+    /// a path share one. The display list holds them only for the items that draw under the clip (a clip no item
+    /// draws under is dropped when its element is left), so this is an upper bound on what is held. `segments`
+    /// charges the same clips too, once where the clip is made and once more for every item that writes it, so
+    /// `segments - clip_segments` is not the path segments.
     pub clip_segments: usize,
 }
 
@@ -1558,6 +1560,8 @@ pub(crate) fn build(root: &Element) -> Result<Doc, String> {
         index(d, &mut ex.ids);
     }
     ex.visit(&tree, &Style::default(), Matrix::IDENTITY, 1)?;
+    // The list grew by doubling and the SVG is immutable from here, so what a document holds is what it needs.
+    ex.items.shrink_to_fit();
     Ok(Doc {
         width: g.width,
         height: g.height,

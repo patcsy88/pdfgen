@@ -627,7 +627,7 @@ fn the_svgs_of_one_document_share_a_cap_on_clip_segments() {
     let (r, took, peak) = measure(|| {
         let mut doc = Document::new();
         // 400 000 clip segments each, 804 000 segments in all: inside every limit of one SVG, and five of them are
-        // 4 million segments, far inside the 10 000 000 a document may hold, though they hold 112 MiB of clips.
+        // 4 million segments, far inside the 10 000 000 a document may hold, though they hold about 107 MiB of clips.
         // Exactly the cap fits.
         for i in 0..MAX_DOCUMENT_SVG_CLIP_SEGMENTS / 400_000 {
             doc.try_add_svg(clipped(800), 100.0).unwrap_or_else(|e| panic!("svg {i}: {e}"));
