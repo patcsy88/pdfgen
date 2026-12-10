@@ -324,8 +324,9 @@ limits.max_content_bytes = 8 << 20;
 doc.set_limits(limits)?;
 ```
 
-The JPEG and PNG pixel cap (100 Mpx) and the two PNG size caps (256 MiB each, for the inflated scanline data and for
-the decoded pixels with their soft mask) are not configurable. A lowered `max_content_bytes` is checked when `render` runs,
+The JPEG and PNG pixel cap (100 Mpx), the two PNG size caps (256 MiB each, for the inflated scanline data and for
+the decoded pixels with their soft mask) and the document-wide SVG caps (1 000 000 elements, 10 000 000 path
+segments and 2 000 000 clip-path segments in all the SVGs of one document, see [SVG](#svg)) are not configurable. A lowered `max_content_bytes` is checked when `render` runs,
 and for a PNG by `add_html` and `add_png` (the C ABI's and every wrapper's add-PNG call), before the PNG is inflated, against
 what the limit leaves after the image data the document already holds. It is not checked when an `Image` you decoded yourself
 is added with `add_image`, or when a JPEG or raw image is added: those count at `render`.
@@ -594,7 +595,8 @@ one object). Everything is appended through the page-content cap, element by ele
 
 **Limits**, fixed constants checked while the document is built, so a hostile file fails quickly and before it
 allocates much (`MAX_SVG_BYTES`, `MAX_SVG_DEPTH`, `MAX_SVG_ELEMENTS`, `MAX_SVG_SEGMENTS`, and the text budget
-`MAX_SVG_TEXT_BYTES`):
+`MAX_SVG_TEXT_BYTES`), and, for all the SVGs of one document together, `MAX_DOCUMENT_SVG_ELEMENTS`,
+`MAX_DOCUMENT_SVG_SEGMENTS` and `MAX_DOCUMENT_SVG_CLIP_SEGMENTS`:
 
 | Limit | Value |
 |---|---|
@@ -602,6 +604,9 @@ allocates much (`MAX_SVG_BYTES`, `MAX_SVG_DEPTH`, `MAX_SVG_ELEMENTS`, `MAX_SVG_S
 | Element nesting, `use` expansion included | 32 |
 | Elements, after `use` expansion | 100 000 |
 | Path segments (arcs split), after `use` expansion | 1 000 000 |
+| Elements in all the SVGs of one document, counted the same way | 1 000 000 |
+| Path segments in all the SVGs of one document, counted the same way | 10 000 000 |
+| Clip-path segments in all the SVGs of one document, after `use` expansion | 2 000 000 |
 | Text drawn, after `use` expansion | 1 MiB |
 | `stroke-dasharray` | 32 numbers, none negative, a sum above 0, and not all below 0.00005 |
 | `transform` list | 64 transforms |
@@ -609,10 +614,23 @@ allocates much (`MAX_SVG_BYTES`, `MAX_SVG_DEPTH`, `MAX_SVG_ELEMENTS`, `MAX_SVG_S
 Each element's attributes are parsed once, so a `use` of a huge `d` or `style` many times costs the document's size, not
 its size times the uses; a `use` chain that would expand to 10^9 shapes fails at the element limit.
 
+The limits of one SVG do not bound a document of many: a parsed SVG is held as every element it expands to, so an SVG
+of under 1 KB that stays inside them holds about 7.5 MiB (32 768 shapes at about 240 bytes each), and a page of them,
+from a few tens of KB of HTML, held hundreds of MiB before `render` applied `max_content_bytes`. A clip is held again
+for every element it clips, at 56 bytes a segment, where the uses of a path share one copy, so the clip segments have
+a total of their own. The three document-wide totals stop that when an SVG is added: `add_html` (an inline `<svg>`,
+a `data:image/svg+xml` image and each `<hr>`, which is a two-element SVG), `Document::try_add_svg` and
+`pdfgen_doc_add_svg`, which every wrapper calls, refuse an SVG that would take the document's SVGs past any one of
+them, with `Error::BadSvg` (`Error::BadHtml` with the line from `add_html`; C error code `-4`), and the document is
+unchanged. They count each block, so one `Svg` added twice counts twice. A document of 100 000-element SVGs takes
+ten. At the totals the SVGs of a document hold at most about 230 MiB as elements and 110 MiB as clips, plus the path
+data, which the uses of it share and the text of the SVGs bounds. `Document::add_svg` does not check them, as
+`add_image` does not check an image: you hold that `Svg` already, though it counts for what is added after it.
+
 | Where | Parse and add |
 |---|---|
-| Rust | `Svg::parse(&[u8])` then `add_svg(svg, width_pt)` (or `add(Block::Svg { svg, width })`); `Svg::width()` and `height()` are the root viewport in points; `Svg` is `Clone` and a clone shares the display list |
-| C ABI | `pdfgen_doc_add_svg(doc, data, len, width_pt)`: UTF-8 text, not NUL-terminated; parsed at the call. `NULL` doc, or `NULL` data with `len` above 0, is `-1`; a `width_pt` that is not finite and above 0 is `-3`; a rejected SVG is `-4` with the message in `pdfgen_last_error()`, and the document is unchanged |
+| Rust | `Svg::parse(&[u8])` then `try_add_svg(svg, width_pt)`, which also checks the document-wide totals (or `add_svg(svg, width_pt)` or `add(Block::Svg { svg, width })`, which do not); `Svg::width()` and `height()` are the root viewport in points; `Svg` is `Clone` and a clone shares the display list |
+| C ABI | `pdfgen_doc_add_svg(doc, data, len, width_pt)`: UTF-8 text, not NUL-terminated; parsed at the call. `NULL` doc, or `NULL` data with `len` above 0, is `-1`; a `width_pt` that is not finite and above 0 is `-3`; a rejected SVG, or one that would pass the document-wide totals, is `-4` with the message in `pdfgen_last_error()`, and the document is unchanged |
 | .NET | `AddSvg(byte[], float)`, `AddSvg(string, float)` |
 | Node.js | `addSvg(svg, widthPt)` for a `string`, `Buffer` or `Uint8Array` |
 | Python | `add_svg(svg, width_pt)` for `str`, `bytes`, `bytearray` or `memoryview` |
@@ -1061,7 +1079,9 @@ with PdfDocument() as doc:
 
 Failures raise `PdfError` with the native message and the C error code in `code`.
 Arguments ctypes would silently mangle (NUL in a string, an out-of-range unsigned
-integer) raise `ValueError` before reaching the library. Use `with` or `close()` to
+integer) raise `ValueError` before reaching the library. A `str` subclass is encoded by `str`, not by its own
+`encode`, and the NUL check reads the bytes that are sent, so neither an override of `encode` nor one of `__contains__`
+changes what the library is given or how long it is told that is. Use `with` or `close()` to
 free native memory; a finalizer frees anything left over. A closed object raises
 `ValueError`. The library path defaults to `target/release/libpdfgen_ffi.so` in this
 repository, found relative to the package source, and only when the package sits in a source
@@ -1234,6 +1254,12 @@ writeFileSync('report.pdf', doc.render());   // render() returns a Buffer
 Failures throw `PdfError` with the native message and the C error code in `code`.
 A non-string argument, or a string containing a NUL (which the C layer would
 silently truncate), throws `TypeError` before the call.
+A method that takes your objects (field options, a font, a table, a `Date`, an array of cells) reads each value once
+and reads the document's handle last, in the native call itself. A `CustomFont` or `PdfTable` is taken from its
+private state, so a forged one (`Object.create(PdfTable.prototype)`, a Proxy) or a subclass that overrides a getter is
+refused or ignored; a `Date` is read by the engine, not by its methods; cells are copied before the call. Code of yours
+that runs during a call (a getter) and disposes the document makes the call throw `disposed`; native code is never
+reached with a freed handle.
 Call `dispose()` (or use `using`) to free native memory; a finalizer frees anything
 left over. The library path defaults to `target/release/libpdfgen_ffi.so` in this
 repository, and only when the package sits in a source checkout (importing it from any other copy
@@ -1269,7 +1295,8 @@ documents can be built at the same time.
 - **Python:** native calls go through `ctypes.CDLL`, which releases the GIL, so documents on
   separate threads render in parallel.
 - **Node.js:** each worker thread creates and renders its own documents. A document belongs to
-  the worker that created it.
+  the worker that created it. Nothing can overlap a call with `dispose()` on one worker except code of yours that
+  the call runs (a getter, a `Date` subclass); that makes the call throw, as described under Use from Node.js.
 
 There is no generator or factory object: each `PdfDocument` (or `Document` in Rust and Go) is
 already independent of every other.
