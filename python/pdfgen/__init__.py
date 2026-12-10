@@ -108,10 +108,14 @@ def _check(rc: int) -> None:
 def _utf8(value: str, name: str) -> bytes:
     if not isinstance(value, str):
         raise TypeError(f"{name} must be str, not {type(value).__name__}")
-    if "\0" in value:
+    # `str.encode`, not `value.encode`: a subclass can override the method and answer with a bytes of its own
+    # making. The NUL check reads the bytes the native side gets, not the string, whose `__contains__` a subclass
+    # can override too.
+    data = str.encode(value, "utf-8")
+    if b"\0" in data:
         # ctypes would silently cut the string at the NUL.
         raise ValueError(f"{name} must not contain NUL characters")
-    return value.encode("utf-8")
+    return data
 
 
 def _cells(cells: Iterable[str]) -> tuple[C.Array, int]:
@@ -189,6 +193,13 @@ def _buffer(data: bytes | bytearray | memoryview, name: str) -> bytes:
         # native side is handed the length of this value together with a pointer to its real storage.
         return bytes(memoryview(data))
     raise TypeError(f"{name} must be bytes, bytearray or memoryview, not {type(data).__name__}")
+
+
+def _text_or_buffer(data: str | bytes | bytearray | memoryview, name: str) -> bytes:
+    """UTF-8 bytes of a `str`, else `_buffer`: exact `bytes` either way, so `len()` is the size of the storage."""
+    if isinstance(data, str):
+        return str.encode(data, "utf-8")
+    return _buffer(data, name)
 
 
 class _Handle:
@@ -327,8 +338,9 @@ class PdfDocument(_Handle):
         A `CustomFont` made by another document raises ValueError: font codes are per document.
         """
         code = self._font_code(font)
+        data = _utf8(text, "text")
         with self._use() as h:
-            _check(_n.doc_add_text(h, _utf8(text, "text"), code, size))
+            _check(_n.doc_add_text(h, data, code, size))
         return self
 
     def add_font(self, font: bytes | bytearray | memoryview) -> CustomFont:
@@ -357,8 +369,9 @@ class PdfDocument(_Handle):
         if not isinstance(font, CustomFont):
             raise TypeError(f"font must be CustomFont, not {type(font).__name__}")
         code = self._font_code(font)
+        data = _utf8(name, "name")
         with self._use() as h:
-            _check(_n.doc_name_font(h, _utf8(name, "name"), code))
+            _check(_n.doc_name_font(h, data, code))
         return self
 
     def add_page_break(self) -> PdfDocument:
@@ -780,7 +793,7 @@ class PdfDocument(_Handle):
         line and the feature in the message, and the document is unchanged. A `width_pt` that is not finite and
         above 0 raises PdfError (code -3).
         """
-        data = svg.encode("utf-8") if isinstance(svg, str) else _buffer(svg, "svg")
+        data = _text_or_buffer(svg, "svg")
         with self._use() as h:
             _check(_n.doc_add_svg(h, data, len(data), width_pt))
         return self
@@ -795,7 +808,7 @@ class PdfDocument(_Handle):
         `name_font` in `font-family`. `html` is UTF-8 text: a `str` (encoded here; a lone surrogate raises
         UnicodeEncodeError) or bytes.
         """
-        data = html.encode("utf-8") if isinstance(html, str) else _buffer(html, "html")
+        data = _text_or_buffer(html, "html")
         with self._use() as h:
             _check(_n.doc_add_html(h, data, len(data), _n.HTML_BOOKMARKS if bookmarks else 0))
         return self

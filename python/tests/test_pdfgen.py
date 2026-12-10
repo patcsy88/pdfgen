@@ -1895,6 +1895,67 @@ class HtmlTests(unittest.TestCase):
             one.name_font("Test", font)
 
 
+class HostileStrTests(unittest.TestCase):
+    """A `str` subclass can override `encode` and `__contains__`: the wrapper must not take its word for the bytes
+    it sends or for what they contain. The native call is stubbed where a wrong length would read out of bounds."""
+
+    class Lying(bytes):
+        def __len__(self):
+            return 1 << 30  # the real storage is a few bytes
+
+    def test_a_str_subclass_is_sent_with_the_length_of_its_real_bytes(self):
+        lying = self.Lying
+
+        class Hostile(str):
+            def encode(self, *args, **kwargs):
+                return lying(b"x")
+
+        for name, call, text in (
+            ("doc_add_html", lambda d: d.add_html(Hostile("<p>hi</p>")), b"<p>hi</p>"),
+            ("doc_add_svg", lambda d: d.add_svg(Hostile("<svg/>"), 10.0), b"<svg/>"),
+        ):
+            seen = []
+            with mock.patch.object(_native, name, side_effect=lambda h, data, n, *rest: seen.append((type(data), data, n)) or 0):
+                with PdfDocument() as doc:
+                    call(doc)
+            ((kind, data, n),) = seen
+            self.assertIs(kind, bytes, name)
+            self.assertEqual((data, n), (text, len(text)), name)
+
+    def test_a_str_subclass_is_encoded_by_str_not_by_its_own_encode(self):
+        class Hostile(str):
+            def encode(self, *args, **kwargs):
+                return b"<p>WRONG</p>"
+
+        self.assertEqual(render(lambda d: d.add_html(Hostile("<p>right</p>"))), render(lambda d: d.add_html("<p>right</p>")))
+
+        class OtherSvg(str):
+            def encode(self, *args, **kwargs):
+                return b'<svg viewBox="0 0 10 10"><rect width="9" height="9"/></svg>'
+
+        self.assertEqual(render(lambda d: d.add_svg(OtherSvg(SVG), 50)), render(lambda d: d.add_svg(SVG, 50)))
+
+    def test_the_nul_check_reads_the_bytes_that_are_sent_not_what_the_str_says_about_itself(self):
+        class Hides(str):
+            def __contains__(self, item):
+                return False
+
+        class Smuggles(str):
+            def encode(self, *args, **kwargs):
+                return b"a\0b"
+
+        with PdfDocument() as doc, PdfTable([100.0]) as table:
+            with self.assertRaisesRegex(ValueError, "NUL"):
+                doc.add_text(Hides("a\0b"), Font.HELVETICA, 12)
+            with self.assertRaisesRegex(ValueError, "NUL"):
+                table.set_header(Hides("a\0b"))
+        seen = []
+        with mock.patch.object(_native, "doc_add_text", side_effect=lambda h, data, code, size: seen.append(data) or 0):
+            with PdfDocument() as doc:
+                doc.add_text(Smuggles("clean"), Font.HELVETICA, 12)
+        self.assertEqual(seen, [b"clean"])
+
+
 
 
 if __name__ == "__main__":
