@@ -726,7 +726,8 @@ public final class PdfDocument extends NativeHandle {
      * Adds an SVG as vector graphics, {@code widthPt} points wide; the height follows its aspect ratio. {@code svg}
      * is UTF-8 SVG text and is copied. It is parsed now: a document outside the supported subset (see the README),
      * malformed XML or one over the limits throws {@link PdfException} with code -4 whose message has the line and
-     * the feature, and the document is unchanged.
+     * the feature, and the document is unchanged. So does an SVG that would take all the SVGs of the document past
+     * a document-wide total (see the README), with the total in the message and no line.
      *
      * @throws NullPointerException if {@code svg} is null
      * @throws PdfException with code -3 if {@code widthPt} is not finite and above 0, with code -4 for a rejected SVG

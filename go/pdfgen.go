@@ -759,7 +759,9 @@ func (d *Document) AddPNG(data []byte, widthPt float32) error {
 // AddSvg adds an SVG as vector graphics, widthPt points wide; the height follows its aspect ratio. data is
 // UTF-8 SVG text and is copied. It is parsed now: a document outside the supported subset (see the README),
 // malformed XML or one over the limits is a *Error with code -4 whose message has the line and the feature,
-// and the document is unchanged. A widthPt that is not finite and above 0 is a *Error with code -3.
+// and the document is unchanged. So is an SVG that would take all the SVGs of the document past a document-wide
+// total (see the README), with the total in the message and no line. A widthPt that is not finite and above 0 is
+// a *Error with code -3.
 func (d *Document) AddSvg(data []byte, widthPt float32) error {
 	return d.use(func(h *C.PdfgenDoc) error {
 		return call(func() C.int32_t {

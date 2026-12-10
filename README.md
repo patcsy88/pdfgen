@@ -623,9 +623,12 @@ a `data:image/svg+xml` image and each `<hr>`, which is a two-element SVG), `Docu
 `pdfgen_doc_add_svg`, which every wrapper calls, refuse an SVG that would take the document's SVGs past any one of
 them, with `Error::BadSvg` (`Error::BadHtml` with the line from `add_html`; C error code `-4`), and the document is
 unchanged. They count each block, so one `Svg` added twice counts twice. A document of 100 000-element SVGs takes
-ten. At the totals the SVGs of a document hold at most about 230 MiB as elements and 110 MiB as clips, plus the path
-data, which the uses of it share and the text of the SVGs bounds. `Document::add_svg` does not check them, as
-`add_image` does not check an image: you hold that `Svg` already, though it counts for what is added after it.
+ten. What a document holds at the totals is bounded, not small: an element costs about 240 bytes (336 with a gradient
+fill and a gradient stroke), a clip segment and a path segment 56 bytes each, and the uses of a path do not repeat its
+segments. That is up to about 320 MiB of elements, 107 MiB of clips and, for 10 000 000 path segments (some 40 MB of
+SVG text), 534 MiB of path data: about 1 GiB at most, an estimate from those sizes, and the largest parts compete for
+the same segments. `Document::add_svg` does not check them, as `add_image` does not check an image: you hold that `Svg`
+already, though it counts for what is added after it.
 
 | Where | Parse and add |
 |---|---|

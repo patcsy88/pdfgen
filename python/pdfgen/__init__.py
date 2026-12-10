@@ -790,8 +790,9 @@ class PdfDocument(_Handle):
 
         `svg` is UTF-8 SVG text: a `str` (encoded here) or bytes. It is parsed now: a document outside the
         supported subset (see the README), malformed XML or one over the limits raises PdfError (code -4) with the
-        line and the feature in the message, and the document is unchanged. A `width_pt` that is not finite and
-        above 0 raises PdfError (code -3).
+        line and the feature in the message, and the document is unchanged. So does an SVG that would take all the
+        SVGs of the document past a document-wide total (see the README), with the total in the message and no line.
+        A `width_pt` that is not finite and above 0 raises PdfError (code -3).
         """
         data = _text_or_buffer(svg, "svg")
         with self._use() as h:

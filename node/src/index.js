@@ -805,7 +805,9 @@ export class PdfDocument {
    * text: a string (encoded here; one with a lone surrogate throws a `TypeError`), a `Buffer` or a `Uint8Array`.
    * The text is parsed now: a document outside the supported subset (see the README), malformed XML or one over
    * the limits throws a `PdfError` (code -4) whose message has the line and the feature, and the document is
-   * unchanged. A `widthPt` that is not finite and above 0 throws a `PdfError` with code -3.
+   * unchanged. So does an SVG that would take all the SVGs of the document past a document-wide total (see the
+   * README); its message names the total, not a line. A `widthPt` that is not finite and above 0 throws a
+   * `PdfError` with code -3.
    * @param {string | Uint8Array} svg
    * @param {number} widthPt
    */
