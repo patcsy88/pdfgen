@@ -791,7 +791,7 @@ fn unusual_passwords_open_in_qpdf_pdfcpu_and_ghostscript() {
     ];
     let (have_gs, have_pdfcpu) = (optional("gs", "--version", "PDFGEN_REQUIRE_GS"), optional("pdfcpu", "version", "PDFGEN_REQUIRE_PDFCPU"));
     let doc = text_and_tables();
-    let plain_png = have_gs.then(|| gs_page1(&pdf_file("unusual_plain", &doc.render().unwrap()), None, "unusual_plain").1.expect("gs renders the plain file"));
+    let plain_png = have_gs.then(|| gs_page1(&pdf_file("unusual_plain", &doc.render().unwrap()), None).1.expect("gs renders the plain file"));
     for (i, (user, owner)) in cases.into_iter().enumerate() {
         let mut d = doc.clone();
         d.set_encryption(Some(enc(user, owner, Permissions::PRINT))).unwrap();
@@ -800,7 +800,7 @@ fn unusual_passwords_open_in_qpdf_pdfcpu_and_ghostscript() {
             let o = qpdf_check(&path, Some(pw));
             ok(&o);
             if have_gs {
-                let (o, png) = gs_page1(&path, Some(pw), &format!("unusual_{i}"));
+                let (o, png) = gs_page1(&path, Some(pw));
                 assert!(png.as_deref() == plain_png.as_deref(), "case {i}: gs with {pw:?} did not draw the plain page: {}", text(&o));
             }
         }
@@ -819,19 +819,20 @@ fn unusual_passwords_open_in_qpdf_pdfcpu_and_ghostscript() {
 ///
 /// Ghostscript 10.00 exits 0 when it cannot open a file ("Couldn't initialise file ... Output may be incorrect") and
 /// can crash (exit 139) on a wrong password, also for a file qpdf encrypted, so the exit status says nothing: the
-/// answer is whether it wrote the PNG.
-fn gs_page1(pdf: &Path, password: Option<&str>, name: &str) -> (Output, Option<Vec<u8>>) {
-    let out = scratch(&format!("{name}_gs"), "out");
-    let _ = std::fs::remove_file(&out);
-    let output = format!("-sOutputFile={}", p(&out));
+/// answer is whether it wrote a PNG.
+///
+/// The PNG is read from Ghostscript's stdout (`-sOutputFile=-`), as `common/gs.rs` does, and not from a file:
+/// Ghostscript 10.06 on the CI runner could not open the output file it was given here.
+fn gs_page1(pdf: &Path, password: Option<&str>) -> (Output, Option<Vec<u8>>) {
     let pw = password.map(|pw| format!("-sPDFPassword={pw}"));
-    let mut args = vec!["-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=png16m", "-r20", "-dFirstPage=1", "-dLastPage=1", output.as_str()];
+    let mut args = vec!["-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=png16m", "-r20", "-dFirstPage=1", "-dLastPage=1", "-sOutputFile=-"];
     if let Some(pw) = &pw {
         args.push(pw);
     }
     args.push(p(pdf));
     let o = run("gs", &args);
-    (o, std::fs::read(&out).ok().filter(|b| !b.is_empty()))
+    let png = o.stdout.starts_with(b"\x89PNG").then(|| o.stdout.clone());
+    (o, png)
 }
 
 /// Ghostscript opens every kind of encrypted document with the user and the owner password and draws page 1 byte for
@@ -845,7 +846,7 @@ fn ghostscript_opens_the_encrypted_file_and_draws_the_same_page() {
     for (i, (name, doc)) in corpus().iter().enumerate() {
         let e = &configs()[i % 3];
         let plain = pdf_file(&format!("gs_{name}_plain"), &doc.render().unwrap());
-        let (o, want) = gs_page1(&plain, None, &format!("gs_{name}_plain"));
+        let (o, want) = gs_page1(&plain, None);
         let want = want.unwrap_or_else(|| panic!("{name}: gs does not draw the plain file: {}", text(&o)));
         assert!(want.starts_with(b"\x89PNG"), "{name}");
 
@@ -854,12 +855,12 @@ fn ghostscript_opens_the_encrypted_file_and_draws_the_same_page() {
         let enc_path = pdf_file(&format!("gs_{name}_enc"), &pinned(&d, 200 + i as u64));
         let owner = if e.owner_password.is_empty() { &e.user_password } else { &e.owner_password };
         for (who, pw) in [("user", e.user_password.as_str()), ("owner", owner.as_str())] {
-            let (o, got) = gs_page1(&enc_path, Some(pw), &format!("gs_{name}_enc"));
+            let (o, got) = gs_page1(&enc_path, Some(pw));
             assert!(got.is_some_and(|g| g == want), "{name}: gs with the {who} password does not draw the plain page: {}", text(&o));
         }
         // The user password may be empty: then no password opens it.
         if e.user_password.is_empty() {
-            let (o, got) = gs_page1(&enc_path, None, &format!("gs_{name}_enc"));
+            let (o, got) = gs_page1(&enc_path, None);
             assert!(got.is_some_and(|g| g == want), "{name}: gs without a password does not draw the plain page: {}", text(&o));
         }
     }
@@ -871,19 +872,19 @@ fn ghostscript_refuses_a_wrong_or_missing_password_and_draws_with_no_permissions
         return;
     }
     let doc = text_and_tables();
-    let (o, want) = gs_page1(&pdf_file("gs_pw_plain", &doc.render().unwrap()), None, "gs_pw_plain");
+    let (o, want) = gs_page1(&pdf_file("gs_pw_plain", &doc.render().unwrap()), None);
     let want = want.unwrap_or_else(|| panic!("gs does not draw the plain file: {}", text(&o)));
 
     let mut d = doc.clone();
     d.set_encryption(Some(enc("user pw", "owner pw", Permissions::NONE))).unwrap();
     let path = pdf_file("gs_pw_enc", &pinned(&d, 20));
     for pw in [None, Some("wrong"), Some("user"), Some("user pw "), Some("")] {
-        let (o, got) = gs_page1(&path, pw, "gs_pw_enc");
+        let (o, got) = gs_page1(&path, pw);
         assert!(got.is_none(), "gs drew a page with the password {pw:?}: {}", text(&o));
     }
     // No permission at all: Ghostscript still draws the page (it enforces none when it rasterises).
     for pw in ["user pw", "owner pw"] {
-        let (o, got) = gs_page1(&path, Some(pw), "gs_pw_enc");
+        let (o, got) = gs_page1(&path, Some(pw));
         assert!(got.is_some_and(|g| g == want), "gs with {pw:?}: {}", text(&o));
     }
 }

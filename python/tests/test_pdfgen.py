@@ -1450,8 +1450,13 @@ class LibraryPathTests(unittest.TestCase):
     def test_the_checkout_layout_still_selects_the_default_path(self):
         r, planted = self._import_in("python")
         self.assertNotEqual(r.returncode, 0)
-        # The layout matched, so the default path was used and CDLL's OSError names the planted file.
-        self.assertIn(planted, r.stderr)
+        # The layout matched, so the default path was used and the loader was handed the planted file, the only
+        # candidate. dlopen's OSError names that file; Windows reports a file that is not a library as WinError 193
+        # ("%1 is not a valid Win32 application") without naming it.
+        if sys.platform == "win32":
+            self.assertIn("WinError 193", r.stderr)
+        else:
+            self.assertIn(planted, r.stderr)
         self.assertNotIn("not in a source checkout", r.stderr)
 
 
