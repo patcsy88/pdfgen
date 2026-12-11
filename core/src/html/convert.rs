@@ -67,24 +67,20 @@ pub(crate) struct Output {
     pub language: Option<String>,
 }
 
-/// Converts `tree` for `target`. Reads only the font names and the last bookmark level of `target`.
+/// Converts `tree` for `target`. Reads only the font names and, for a heading that gets a bookmark, the last bookmark
+/// of `target`.
 pub(crate) fn convert(target: &Document, tree: &Tree, options: &HtmlOptions) -> R<Output> {
     let mut sheet = Sheet::default();
     sheet.add(css::UA_CSS, 1)?;
     sheet.add(UA_INLINE, 1)?;
-    let prev_level = target
-        .blocks
-        .iter()
-        .rev()
-        .find_map(|b| if let Block::Bookmark { level, .. } = b { Some(*level) } else { None })
-        .unwrap_or(0);
     let mut c = Conv {
         tree,
         names: &target.font_names,
         sheet,
         doc: Document::new(),
         bookmarks: options.bookmarks,
-        prev_level,
+        target_blocks: &target.blocks,
+        prev_level: None,
         ids: HashSet::new(),
         pending: Vec::new(),
         label_for: HashMap::new(),
@@ -626,8 +622,12 @@ struct Conv<'a> {
     sheet: Sheet,
     doc: Document,
     bookmarks: bool,
-    /// The level of the last bookmark of the document, for the level fix-up.
-    prev_level: u8,
+    /// The blocks the document already holds, searched for the level of its last bookmark at the first heading that
+    /// gets one. Not searched before: a call whose page has no such heading would otherwise read every block, and a
+    /// caller that adds a fragment per call would pay for all the blocks of the document each time.
+    target_blocks: &'a [Block],
+    /// The level of the last bookmark of the document, for the level fix-up; `None` until it is looked up.
+    prev_level: Option<u8>,
     ids: HashSet<&'a str>,
     /// Anchors waiting for the next block.
     pending: Vec<String>,
@@ -987,8 +987,11 @@ impl<'a> Conv<'a> {
         let size = st.font_size.unwrap_or(DEFAULT_SIZE);
         self.anchors();
         if let (Some(level), true) = (fl.heading, self.bookmarks) {
-            let lvl = level.min(self.prev_level.saturating_add(1));
-            self.prev_level = lvl;
+            let prev = *self.prev_level.get_or_insert_with(|| {
+                self.target_blocks.iter().rev().find_map(|b| if let Block::Bookmark { level, .. } = b { Some(*level) } else { None }).unwrap_or(0)
+            });
+            let lvl = level.min(prev.saturating_add(1));
+            self.prev_level = Some(lvl);
             self.doc.add_bookmark(&text.replace('\n', " "), lvl);
         }
         if self.depth > 0 {
