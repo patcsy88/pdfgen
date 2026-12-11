@@ -11,3 +11,10 @@ rust-version = "1.75"
 # Debug builds deflate at about 9 MB/s, which makes the content-cap test and the fuzz tests slow.
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+
+# The shipped library (`libpdfgen_ffi`) takes untrusted input. With overflow checks off, an arithmetic overflow wraps
+# and `render` writes a wrong document; with them on it is a panic, which `ffi` turns into `PDFGEN_ERR_PANIC`.
+# Measured on a 40-section HTML report: 37.4 ms against 39.7 ms (about 6%), the same bytes out. The profile applies to
+# this workspace's builds only; a crate that depends on `pdfgen-core` sets its own.
+[profile.release]
+overflow-checks = true
