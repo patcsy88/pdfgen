@@ -9,6 +9,7 @@ package pdfgen
 
 /*
 #cgo linux LDFLAGS: -L${SRCDIR}/../target/release -lpdfgen_ffi
+#cgo darwin LDFLAGS: -L${SRCDIR}/../target/release -lpdfgen_ffi
 #include <stdint.h>
 #include <stdlib.h>
 

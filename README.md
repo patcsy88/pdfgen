@@ -1293,8 +1293,9 @@ repository, because a module holds the contents of `go/` alone: without `CGO_LDF
 (`cannot find -lpdfgen_ffi`). Without the loader path the program builds but stops at start-up with
 `error while loading shared libraries: libpdfgen_ffi.so`. `go test` needs both as well. To fix the directory in
 the binary instead of setting `LD_LIBRARY_PATH`, add `-Wl,-rpath,$LIB` to `CGO_LDFLAGS`; that path is the one on the
-build machine. Tried on Linux with Go 1.27.4, the module from the Go proxy and a clone of `v0.8.0`; other platforms
-are untested (the cgo flags are declared for Linux only).
+build machine. Tried on Linux with Go 1.27.4, the module from the Go proxy and a clone of `v0.8.0`. The cgo flags are
+declared for Linux and macOS (the macOS line has not been run on a Mac by hand; the `platforms` CI job runs it); Windows
+is not declared.
 
 ### Use
 
@@ -1345,9 +1346,10 @@ read of its message run on one locked OS thread. The test
 The cgo link flags add `target/release/` of this repository to the linker search path
 only. They set no rpath, which would bake this build directory into every binary and let
 the loader pick it over system directories. `go test` and any binary built here need the
-library on the loader path at run time, e.g. `LD_LIBRARY_PATH=target/release`.
+library on the loader path at run time, e.g. `LD_LIBRARY_PATH=target/release` (`DYLD_LIBRARY_PATH` on macOS).
 The tests ran on Go 1.27.4 locally, also under `-race`; CI runs Go 1.24, the `go 1.24` directive's floor, and the
-current stable release. Only Linux is declared in the cgo flags.
+current stable release on Linux, and the current stable release on Linux arm64 and macOS. Only Linux and macOS are declared
+in the cgo flags.
 
 The Go tests write every PDF to `go/test-output/` (git-ignored) and require
 `qpdf --check` to pass on each. The Arlington and content-stream checks run

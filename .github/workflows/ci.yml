@@ -316,3 +316,5 @@ jobs:
         working-directory: go
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+          # macOS finds the library through this one; Linux ignores it.
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/release
