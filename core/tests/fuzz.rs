@@ -304,6 +304,7 @@ fn random_documents_render_to_valid_pdfs_or_documented_errors() {
                     Error::BadSvg(_) => "BadSvg",
                     Error::BadPdfa(_) => "BadPdfa",
                     Error::BadPdfUa(_) => "BadPdfUa",
+                    Error::BadEncryption(_) => "BadEncryption",
                 }).or_default() += 1;
             }
             Ok(Ok(bytes)) => {

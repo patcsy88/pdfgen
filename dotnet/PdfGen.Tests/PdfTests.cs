@@ -5,7 +5,7 @@ using Xunit;
 
 namespace PdfGen.Tests;
 
-public class PdfTests
+public partial class PdfTests
 {
     // Validity check, same as the Rust tests: `qpdf --check` must exit 0.
     // qpdf is not a PDF 2.0 conformance validator; see core/tests/pdf.rs for the

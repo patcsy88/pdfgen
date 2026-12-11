@@ -410,6 +410,89 @@ public sealed class PdfDocument : IDisposable
         return this;
     }
 
+    private const int EncryptOff = 0;
+    private const int EncryptAes256 = 1;
+
+    /// <summary>
+    /// Makes <see cref="Render"/> encrypt the file with AES-256 (the standard security handler of ISO 32000-2,
+    /// revision 6): every string and stream is encrypted, and each render draws a new key, new salts and new IVs
+    /// from the operating system, so two renders of one document differ. A document that never calls this, or
+    /// calls <see cref="ClearEncryption"/>, renders unencrypted exactly as before. The last call wins.
+    /// <paramref name="userPassword"/> opens the file with the rights of <paramref name="permissions"/>; <c>null</c>
+    /// and the empty string are the same, the empty password, which anyone can use (the restrictions still apply).
+    /// <paramref name="ownerPassword"/> opens the file with every right; <c>null</c> and the empty string are the
+    /// same, and mean the same password as the user password.
+    /// <para>
+    /// <paramref name="permissions"/> is a request: a reader may ignore it (some decrypt or draw the file whatever
+    /// it says), so the password is the protection, not the flags. <see cref="PdfPermissions.Accessibility"/> has no
+    /// effect: PDF 2.0 deprecates that right and requires a writer to grant it, so the file always does, with or
+    /// without the flag. The permissions are restricted when any of the other seven flags is missing.
+    /// </para>
+    /// <para>
+    /// A password is UTF-8 of at most 127 bytes (bytes, not characters), used as it is. SASLprep (RFC 4013, which
+    /// ISO 32000-2 asks for) is not implemented: a password that is not in NFC form, or that a reader maps
+    /// differently, will not open there. Use printable ASCII for a password that must open everywhere.
+    /// </para>
+    /// <para>
+    /// A configuration that would not protect the file throws <see cref="PdfException"/> (code -4): an empty user
+    /// password with unrestricted permissions (nothing is protected); restricted permissions when the owner password
+    /// is empty or equal to the user password (whoever can open the file could lift the restrictions, and a reader
+    /// that tries the owner password first gives whoever knows it every right); and a password with a control
+    /// character (C0, DEL or C1). An empty user password with a different owner password and restricted permissions
+    /// is valid: anyone can open the file, and only the owner password lifts the restrictions. A password over 127
+    /// bytes, or permissions outside <c>None</c> to <c>All</c> (a bit that is not a <see cref="PdfPermissions"/>
+    /// flag), throws <see cref="PdfException"/> (code -3). Each refusal keeps the settings the document had. A
+    /// password containing a NUL character, or an unpaired surrogate (which the UTF-8 conversion would turn into
+    /// another character), throws <see cref="ArgumentException"/> before anything reaches the native library: a NUL
+    /// would end the password early, and either would set a different password from the one given.
+    /// </para>
+    /// <para>
+    /// <see cref="Render"/> throws <see cref="PdfException"/> (code -4) for a document in PDF/A mode
+    /// (<see cref="SetPdfa"/>; PDF/A forbids encryption). PDF/UA mode (<see cref="SetPdfUa"/>) combines with
+    /// encryption.
+    /// </para>
+    /// </summary>
+    public PdfDocument SetEncryption(string? userPassword, string? ownerPassword, PdfPermissions permissions = PdfPermissions.All)
+    {
+        CheckPassword(userPassword, nameof(userPassword));
+        CheckPassword(ownerPassword, nameof(ownerPassword));
+        lock (_gate)
+        {
+            var h = Handle;
+            Interop.Check(Interop.WithOptionalUtf8(new[] { userPassword, ownerPassword },
+                p => Native.pdfgen_doc_set_encryption(h, EncryptAes256, p[0], p[1], (int)permissions)));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Switches encryption off again after <see cref="SetEncryption"/>: <see cref="Render"/> writes the file in the
+    /// clear, the same bytes as a document that never set it. It does nothing on a document that has none.
+    /// </summary>
+    public PdfDocument ClearEncryption()
+    {
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_set_encryption(Handle, EncryptOff, IntPtr.Zero, IntPtr.Zero, 0));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Rejects a password the C side would not read as given: a NUL ends a C string, and the UTF-8 conversion turns
+    /// an unpaired surrogate into U+FFFD, so either would set another password than the one the caller meant. The
+    /// message does not hold the password.
+    /// </summary>
+    private static void CheckPassword(string? password, string paramName)
+    {
+        if (password is null) return;
+        Interop.NoNul(password, paramName);
+        try { StrictUtf8.GetByteCount(password); }
+        catch (EncoderFallbackException e) { throw new ArgumentException("password must not contain an unpaired surrogate", paramName, e); }
+    }
+
     /// <summary>
     /// Sets the text of one header or footer slot, or clears it when <paramref name="text"/> is <c>null</c> or
     /// empty. A text is at most 1024 bytes of UTF-8, has no control character except TAB (drawn as a space), and

@@ -248,6 +248,52 @@ int32_t pdfgen_doc_link_last(PdfgenDoc *doc, int32_t kind, const char *target);
  * Errors: NULL doc (PDFGEN_ERR_NULL); a level other than 0 or 2 (PDFGEN_ERR_ARG; the level stays). */
 int32_t pdfgen_doc_set_pdfua(PdfgenDoc *doc, int32_t level);
 
+/* Encryption levels for pdfgen_doc_set_encryption(). */
+#define PDFGEN_ENCRYPT_OFF    0
+#define PDFGEN_ENCRYPT_AES256 1
+
+/* Permission flags for pdfgen_doc_set_encryption(), added together. Each is a bit of the /P entry of the file
+ * (the bit number counts from 1). They bind a reader that opened the file with the user password; the owner
+ * password opens it with every right. PDFGEN_PERM_ACCESSIBILITY is the exception: it has NO effect. PDF 2.0
+ * deprecates bit 10 and requires every file to set it, so it is always granted, and a permissions value with and
+ * without it gives the same file. The permissions are "restricted" when any of the other seven flags is missing. */
+#define PDFGEN_PERM_PRINT         1   /* P bit 3: print */
+#define PDFGEN_PERM_MODIFY        2   /* P bit 4: change the content */
+#define PDFGEN_PERM_COPY          4   /* P bit 5: copy or extract text and graphics */
+#define PDFGEN_PERM_ANNOTATE      8   /* P bit 6: add or change annotations */
+#define PDFGEN_PERM_FILL_FORMS    16  /* P bit 9: fill in form fields */
+#define PDFGEN_PERM_ACCESSIBILITY 32  /* P bit 10: always set whatever is passed; no effect */
+#define PDFGEN_PERM_ASSEMBLE      64  /* P bit 11: insert, rotate or delete pages */
+#define PDFGEN_PERM_PRINT_HQ      128 /* P bit 12: print a faithful copy (with PDFGEN_PERM_PRINT) */
+#define PDFGEN_PERM_ALL           255
+
+/* Encrypts the file pdfgen_doc_render() writes: PDFGEN_ENCRYPT_AES256 (AES-256 in CBC mode, the standard security
+ * handler of ISO 32000-2, revision 6; every string and stream is encrypted, with a fresh random IV each) or
+ * PDFGEN_ENCRYPT_OFF (the default; the file is not encrypted, and user_password, owner_password and permissions
+ * are ignored and not read). user_password opens the file with the rights of permissions; NULL is the empty
+ * password, which anyone can use (the restrictions still apply). owner_password opens it with every right; NULL
+ * means the same as the user password. permissions is a sum of the PDFGEN_PERM_* flags, 0 to 255. A password is
+ * UTF-8 of at most 127 bytes with no control character, and ends at its first NUL like every string of this ABI. It
+ * is used as its bytes: full SASLprep is not implemented, so use printable ASCII for a password that must open in
+ * every reader.
+ *
+ * A file that protects nothing is refused (PDFGEN_ERR_CORE, the reason in pdfgen_last_error(), never a password):
+ *  - the user password is empty and the permissions are not restricted: anyone could open the file with every right;
+ *  - the permissions are restricted and the owner password is empty (NULL) or equal to the user password: whoever
+ *    opens the file as the user is also the owner, so the restrictions bind nobody. This includes both empty.
+ * An empty user password with a different, non-empty owner password and restricted permissions is valid: anyone can
+ * open the file, only the owner can change or copy it.
+ *
+ * pdfgen_doc_render() fails with PDFGEN_ERR_CORE for a PDF/A document (PDF/A forbids encryption). A PDF/UA document
+ * is fine with any permissions. Each render draws a new key, new salts and new IVs from the operating system, so two
+ * renders of one document differ. A document that never calls this renders as before.
+ * Errors: NULL doc (PDFGEN_ERR_NULL); a password that is not UTF-8 (PDFGEN_ERR_UTF8); a level other than 0 or 1, a
+ * permissions value outside 0 to 255 or a password over 127 bytes (PDFGEN_ERR_ARG); a control character (C0, DEL or
+ * C1) in a password, or either refusal above (PDFGEN_ERR_CORE). On any error the document keeps its previous
+ * settings. */
+int32_t pdfgen_doc_set_encryption(PdfgenDoc *doc, int32_t level, const char *user_password, const char *owner_password,
+                                  int32_t permissions);
+
 /* Makes the most recently added text block a heading of level 1 to 6 (default: a paragraph).
  * Errors: NULL doc (PDFGEN_ERR_NULL); a level outside 1 to 6, no block, a last block that is not text, or one
  * that already has a role (PDFGEN_ERR_ARG; the document is unchanged and the message is in

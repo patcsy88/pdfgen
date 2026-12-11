@@ -159,6 +159,8 @@ FIELD_FLAG_REQUIRED = 1
 FIELD_FLAG_READONLY = 2
 FIELD_FLAG_MULTILINE = 4
 HTML_BOOKMARKS = 1
+ENCRYPT_OFF = 0
+ENCRYPT_AES256 = 1
 
 LINK_URI = 0
 LINK_ANCHOR = 1
@@ -170,6 +172,9 @@ table_add_row = _declare("pdfgen_table_add_row", C.c_int, _p, _p, C.c_size_t)
 doc_add_table = _declare("pdfgen_doc_add_table", C.c_int, _p, _p)
 doc_add_table_with_font = _declare("pdfgen_doc_add_table_with_font", C.c_int, _p, _p, C.c_int32)
 doc_set_pdfa = _declare("pdfgen_doc_set_pdfa", C.c_int32, _p, C.c_int32)
+doc_set_encryption = _declare(
+    "pdfgen_doc_set_encryption", C.c_int32, _p, C.c_int32, C.c_char_p, C.c_char_p, C.c_int32
+)
 
 doc_render = _declare(
     "pdfgen_doc_render", C.c_int, _p, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)

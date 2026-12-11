@@ -8,7 +8,10 @@
 //! - Strings are NUL-terminated UTF-8.
 //! - Panics never cross the boundary; they become `PDFGEN_ERR_PANIC`.
 
-use pdfgen_core::{AnnotKind, Block, Document, Error, Field, FieldKind, Font, FontId, FontRef, HeaderFooter, HtmlOptions, Image, Link, PdfaLevel, PdfuaLevel, Svg, Table, Timestamp, MAX_BOOKMARK_LEVEL};
+use pdfgen_core::{
+    AnnotKind, Block, Document, Encryption, Error, Field, FieldKind, Font, FontId, FontRef, HeaderFooter, HtmlOptions, Image, Link, PdfaLevel, PdfuaLevel, Permissions, Svg,
+    Table, Timestamp, MAX_BOOKMARK_LEVEL, MAX_PASSWORD_BYTES,
+};
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -62,6 +65,23 @@ pub const PDFGEN_PDFA_4: i32 = 4;
 pub const PDFGEN_PDFUA_OFF: i32 = 0;
 pub const PDFGEN_PDFUA_2: i32 = 2;
 
+/// Levels for `pdfgen_doc_set_encryption`.
+pub const PDFGEN_ENCRYPT_OFF: i32 = 0;
+pub const PDFGEN_ENCRYPT_AES256: i32 = 1;
+
+/// Permission flags for `pdfgen_doc_set_encryption`, added together. Each is a bit of the `/P` entry of the file,
+/// except `PDFGEN_PERM_ACCESSIBILITY`, which changes nothing: PDF 2.0 deprecates bit 10 and requires every file to
+/// set it, so it is always granted.
+pub const PDFGEN_PERM_PRINT: i32 = 1;
+pub const PDFGEN_PERM_MODIFY: i32 = 2;
+pub const PDFGEN_PERM_COPY: i32 = 4;
+pub const PDFGEN_PERM_ANNOTATE: i32 = 8;
+pub const PDFGEN_PERM_FILL_FORMS: i32 = 16;
+pub const PDFGEN_PERM_ACCESSIBILITY: i32 = 32;
+pub const PDFGEN_PERM_ASSEMBLE: i32 = 64;
+pub const PDFGEN_PERM_PRINT_HQ: i32 = 128;
+pub const PDFGEN_PERM_ALL: i32 = 255;
+
 /// Kinds for `pdfgen_doc_annotate_last`.
 pub const PDFGEN_ANNOT_HIGHLIGHT: i32 = 0;
 pub const PDFGEN_ANNOT_UNDERLINE: i32 = 1;
@@ -113,6 +133,15 @@ unsafe fn cstr<'a>(p: *const c_char) -> Result<&'a str, i32> {
     CStr::from_ptr(p)
         .to_str()
         .map_err(|_| fail(PDFGEN_ERR_UTF8, "string is not valid UTF-8"))
+}
+
+/// Like [`cstr`], but NULL is the empty string.
+unsafe fn cstr_or_empty<'a>(p: *const c_char) -> Result<&'a str, i32> {
+    if p.is_null() {
+        Ok("")
+    } else {
+        cstr(p)
+    }
 }
 
 /// The checks of `bytes` that do not touch the data: a NULL pointer with a length, and a length no slice can
@@ -778,6 +807,65 @@ pub unsafe extern "C" fn pdfgen_doc_set_pdfua(doc: *mut PdfgenDoc, level: i32) -
         };
         doc.0.set_pdfua(level);
         PDFGEN_OK
+    })
+}
+
+/// Turns encryption on or off for `pdfgen_doc_render`. `level` is `PDFGEN_ENCRYPT_OFF` (the default: the file is not
+/// encrypted; the passwords and `permissions` are ignored, and may be anything) or `PDFGEN_ENCRYPT_AES256` (AES-256,
+/// standard security handler revision 6). `user_password` NULL is the empty password: anyone can open the file, and
+/// the restrictions of `permissions` still apply. `owner_password` NULL means the same as the user password.
+/// `permissions` is a sum of the `PDFGEN_PERM_*` flags and must lie in 0 to 255. `PDFGEN_PERM_ACCESSIBILITY` has no
+/// effect (every file grants it), so a value with and without it gives the same file, and the permissions are
+/// *restricted* when any other flag is missing. A password is at most 127 bytes of UTF-8 with no control character
+/// and, like every string of this ABI, ends at its first NUL; it is used as its bytes (no SASLprep), so use printable
+/// ASCII for one that must open in every reader.
+///
+/// Fails with `PDFGEN_ERR_NULL` for a NULL doc, `PDFGEN_ERR_UTF8` for a password that is not UTF-8,
+/// `PDFGEN_ERR_ARG` for an unknown level, a `permissions` outside 0 to 255 or a password over 127 bytes, and
+/// `PDFGEN_ERR_CORE`, with the reason in `pdfgen_last_error` (never a password), for a configuration that protects
+/// nothing or a password the format cannot take: a control character (C0, DEL or C1) in a password; an empty user
+/// password with permissions that are not restricted (anyone could open the file with every right); restricted
+/// permissions with an owner password that is empty (NULL included) or equal to the user password (the owner is
+/// then the user, so the restrictions bind nobody). An empty user password with a different, non-empty owner
+/// password and restricted permissions is valid. On any failure the document keeps its previous settings.
+/// `pdfgen_doc_render` also fails with `PDFGEN_ERR_CORE` in PDF/A mode, which forbids encryption; PDF/UA mode is fine
+/// with any permissions.
+///
+/// # Safety
+/// `doc` valid handle; each password NULL or a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_set_encryption(
+    doc: *mut PdfgenDoc,
+    level: i32,
+    user_password: *const c_char,
+    owner_password: *const c_char,
+    permissions: i32,
+) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        match level {
+            PDFGEN_ENCRYPT_OFF => {
+                // Nothing else is read: the passwords and permissions are ignored, so they may be garbage.
+                doc.0.set_encryption(None).expect("clearing the encryption cannot fail");
+                return PDFGEN_OK;
+            }
+            PDFGEN_ENCRYPT_AES256 => {}
+            _ => return fail(PDFGEN_ERR_ARG, "unknown encryption level"),
+        }
+        let Ok(bits) = u8::try_from(permissions) else {
+            return fail(PDFGEN_ERR_ARG, "permissions must be a sum of the PDFGEN_PERM_* flags, 0 to 255");
+        };
+        let user = tri!(cstr_or_empty(user_password));
+        let owner = tri!(cstr_or_empty(owner_password));
+        for (what, pw) in [("user", user), ("owner", owner)] {
+            if pw.len() > MAX_PASSWORD_BYTES {
+                return fail(PDFGEN_ERR_ARG, &format!("the {what} password is {} bytes; the longest allowed is {MAX_PASSWORD_BYTES}", pw.len()));
+            }
+        }
+        match doc.0.set_encryption(Some(Encryption::new(user, owner, Permissions::from_bits(bits)))) {
+            Ok(()) => PDFGEN_OK,
+            Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+        }
     })
 }
 

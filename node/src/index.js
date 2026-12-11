@@ -78,6 +78,32 @@ export const PdfUaLevel = Object.freeze({
   Ua2: 2,
 });
 
+/**
+ * The permission flags for `PdfDocument.setEncryption`, added together with `|` (`Permission.Print | Permission.Copy`).
+ * Values match the C ABI `PDFGEN_PERM_*` ids; each is a bit of the `/P` entry of the file. They bind a reader that
+ * opened the file with the user password, and only if that reader honours them (see `setEncryption`).
+ */
+export const Permission = Object.freeze({
+  /** Print (at low resolution unless `PrintHq` is set too). */
+  Print: 1,
+  /** Change the content. */
+  Modify: 2,
+  /** Copy or extract text and graphics. */
+  Copy: 4,
+  /** Add or change annotations. */
+  Annotate: 8,
+  /** Fill in form fields. */
+  FillForms: 16,
+  /** Extract text for assistive technology. No effect: PDF 2.0 deprecates the bit and requires writers to set it, so it is always granted. */
+  Accessibility: 32,
+  /** Insert, rotate or delete pages. */
+  Assemble: 64,
+  /** Print a faithful copy (with `Print`). */
+  PrintHq: 128,
+  /** Every flag (the default of `setEncryption`). */
+  All: 255,
+});
+
 /** The annotation kinds for `PdfDocument.annotateLast`. Values match the C ABI `PDFGEN_ANNOT_*` ids. */
 export const AnnotKind = Object.freeze({
   /** A yellow highlight over each line of a text block. */
@@ -132,6 +158,20 @@ function requireCells(cells) {
 
 function optionalString(value, name) {
   return value === null || value === undefined ? null : requireString(value, name);
+}
+
+const ENCRYPT_OFF = 0;
+const ENCRYPT_AES256 = 1;
+
+/**
+ * A password: a string, or `null` or `undefined` for none (the same as ''). The library reads it as a C string, which
+ * ends at a NUL (refused by `requireString`: `ab\0cd` would become the weaker password `ab`), and as UTF-8, which has no
+ * form for a lone surrogate: it would become U+FFFD, a different password than the one the caller typed.
+ */
+function optionalPassword(value, name) {
+  const text = optionalString(value, name);
+  if (text !== null && !text.isWellFormed()) throw new TypeError(`${name} must not contain a lone surrogate`);
+  return text;
 }
 
 /** The flags and tooltip of a field options object. `multiline` is passed on: the library refuses it outside a text field. */
@@ -465,6 +505,57 @@ export class PdfDocument {
     const h = this.#h;
     requireInt32(level, 'level');
     check(n.pdfgen_doc_set_pdfua(h, level));
+    return this;
+  }
+
+  /**
+   * Encrypts the file `render` writes with AES-256 (ISO 32000-2 section 7.6, standard security handler revision 6).
+   * The user password opens the file with the rights of `permissions` (a sum of `Permission` flags, default
+   * `Permission.All`); the owner password opens it with every right. `null`, `undefined` and the empty string are the
+   * same password: an empty user password lets anyone open the file (the restrictions still apply), and an empty owner
+   * password means the same as the user password. A password is at most 127 bytes of UTF-8. Every `render` draws a new
+   * key and new random values, so two renders of one document differ. A document that never calls this, or calls
+   * `clearEncryption`, renders as before.
+   *
+   * `permissions` are a request that readers may ignore, not enforcement: a reader that opened the file with the user
+   * password can drop them (qpdf decrypts such a file to a plain one), and some readers never honour them. The password
+   * is the protection. `Permission.Accessibility` has no effect: PDF 2.0 deprecates that bit and requires writers to
+   * set it, so text extraction for assistive technology is always allowed, and a `permissions` with and without it
+   * gives the same file. The permissions are restricted when any of the other seven flags is missing.
+   *
+   * `render` throws a `PdfError` (code -4) for a PDF/A document, which forbids encryption. A PDF/UA document can be
+   * encrypted.
+   *
+   * The password is used as the UTF-8 bytes of the string. SASLprep (RFC 4013), which ISO 32000-2 asks for, is not
+   * implemented: no normalisation and no mapping, so a password that is not in NFC form, or that a reader maps
+   * differently (a non-breaking space, say), will not open in a reader that does it. Use printable ASCII for a password
+   * that must open everywhere.
+   *
+   * A password that is not a string (and not `null` or `undefined`), or one with a NUL or a lone surrogate, throws a
+   * `TypeError`, and a `permissions` that is not an int32 integer throws a `RangeError`, both before any native call. A
+   * password over 127 bytes, or a `permissions` outside 0 to 255, throws a `PdfError` with code -3. The library refuses
+   * with a `PdfError` of code -4, whose message says why: both passwords empty; an empty user password with
+   * unrestricted permissions (nothing would be protected); restricted permissions when the owner password is empty
+   * or equal to the user password (whoever can open the file could lift the restrictions); and a password with a
+   * control character (C0, DEL or C1). Whatever is refused, the document keeps its previous settings. An empty user
+   * password with a different, non-empty owner password and restricted permissions is accepted: anyone can open the
+   * file, and only the owner password lifts the restrictions.
+   * @param {string | null | undefined} userPassword
+   * @param {string | null | undefined} ownerPassword
+   * @param {number} [permissions] a sum of `Permission` flags, default `Permission.All`
+   */
+  setEncryption(userPassword, ownerPassword, permissions = Permission.All) {
+    const h = this.#h;
+    const user = optionalPassword(userPassword, 'userPassword');
+    const owner = optionalPassword(ownerPassword, 'ownerPassword');
+    requireInt32(permissions, 'permissions');
+    check(n.pdfgen_doc_set_encryption(h, ENCRYPT_AES256, user, owner, permissions));
+    return this;
+  }
+
+  /** Switches encryption off again: `render` then writes a plain file, as for a document that never set it. */
+  clearEncryption() {
+    check(n.pdfgen_doc_set_encryption(this.#h, ENCRYPT_OFF, null, null, 0));
     return this;
   }
 

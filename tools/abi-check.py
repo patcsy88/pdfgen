@@ -243,8 +243,10 @@ def constant_problems(root):
 
 
 # --- Wrapper constants -----------------------------------------------------------------------------------
-CONST_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT", "LINK", "FIELD_FLAG", "HTML"]
-ENUM_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT"]
+CONST_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT", "LINK", "FIELD_FLAG", "HTML", "PERM", "ENCRYPT"]
+ENUM_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT", "PERM"]
+# Families of bit flags: a wrapper may declare a zero member (`None`), which the header has no constant for.
+FLAG_GROUPS = {"PERM"}
 # The enum (or class, Object.freeze or typed const block) each wrapper names for a header family.
 ENUM_BLOCKS = {
     "Font": "FONT", "PdfFont": "FONT",
@@ -255,10 +257,11 @@ ENUM_BLOCKS = {
     "PdfaLevel": "PDFA",
     "PdfUaLevel": "PDFUA",
     "AnnotKind": "ANNOT", "PdfAnnotKind": "ANNOT",
+    "Permission": "PERM", "PdfPermissions": "PERM",
 }
 # Families a wrapper declares as separate named integers, besides its enums.
-NAMED_GROUPS = {"c#": [], "node": ["FIELD_FLAG"], "python": ["LINK", "FIELD_FLAG", "HTML"], "java": ["LINK", "HTML"],
-                "go": ["FIELD_FLAG", "HTML"]}
+NAMED_GROUPS = {"c#": [], "node": ["FIELD_FLAG", "ENCRYPT"], "python": ["LINK", "FIELD_FLAG", "HTML", "ENCRYPT"],
+                "java": ["LINK", "HTML", "ENCRYPT"], "go": ["FIELD_FLAG", "HTML"]}
 
 
 def strip_comments(src):
@@ -270,7 +273,7 @@ def python_blocks(root):
     for rel in ("python/pdfgen/__init__.py", "python/pdfgen/_native.py"):
         named = {}
         for node in ast.parse((root / rel).read_text()).body:
-            if isinstance(node, ast.ClassDef) and any(ast.unparse(b).endswith("IntEnum") for b in node.bases):
+            if isinstance(node, ast.ClassDef) and any(ast.unparse(b).endswith(("IntEnum", "IntFlag")) for b in node.bases):
                 if node.name in ENUM_BLOCKS:
                     items = [(s.targets[0].id, s.value.value) for s in node.body
                              if isinstance(s, ast.Assign) and isinstance(s.targets[0], ast.Name)
@@ -278,7 +281,7 @@ def python_blocks(root):
                     out.append((ENUM_BLOCKS[node.name], f"{rel} {node.name}", items))
             elif (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                   and isinstance(node.value, ast.Constant) and type(node.value.value) is int):
-                m = re.match(r"(LINK|FIELD_FLAG|HTML|ANNOT)_(\w+)$", node.targets[0].id)
+                m = re.match(r"(LINK|FIELD_FLAG|HTML|ANNOT|ENCRYPT)_(\w+)$", node.targets[0].id)
                 if m:
                     named.setdefault(m.group(1), []).append((m.group(2), node.value.value))
         out += [(g, f"{rel} {g}_*", items) for g, items in named.items()]
@@ -295,6 +298,9 @@ def node_blocks(root):
     flags = [(k, int(v)) for k, v in re.findall(r"^const FIELD_(\w+) = (\d+);", src, re.M)]
     if flags:
         out.append(("FIELD_FLAG", "node/src/index.js FIELD_*", flags))
+    levels = [(k, int(v)) for k, v in re.findall(r"^const ENCRYPT_(\w+) = (\d+);", src, re.M)]
+    if levels:
+        out.append(("ENCRYPT", "node/src/index.js ENCRYPT_*", levels))
     return out
 
 
@@ -330,21 +336,23 @@ def java_blocks(root):
         for m in re.finditer(r"\benum\s+(\w+)[^{]*\{(.*?)^\}", src, re.S | re.M):
             if m.group(1) in ENUM_BLOCKS:
                 items = [(k, int(v)) for k, v in re.findall(r"\b([A-Z][A-Z0-9_]*)\((\d+)\)\s*[,;]", strip_comments(m.group(2)))]
+                # `ALL`, the union of the flags, is a constant beside the enum members.
+                items += [(k, int(v)) for k, v in re.findall(r"\bstatic final int (ALL)\s*=\s*(\d+)\s*;", strip_comments(m.group(2)))]
                 out.append((ENUM_BLOCKS[m.group(1)], f"{rel} {m.group(1)}", items))
         named = {}
-        for g, k, v in re.findall(r"static final int (LINK|HTML)_(\w+)\s*=\s*(\d+);", src):
+        for g, k, v in re.findall(r"static final int (LINK|HTML|ENCRYPT)_(\w+)\s*=\s*(\d+);", src):
             named.setdefault(g, []).append((k, int(v)))
         out += [(g, f"{rel} {g}_*", items) for g, items in named.items()]
     return out
 
 
 def csharp_blocks(root):
-    src = (root / "dotnet/PdfGen/PdfDocument.cs").read_text()
     out = []
+    src = "\n".join(p.read_text() for p in sorted((root / "dotnet/PdfGen").glob("*.cs")))
     for m in re.finditer(r"\bpublic enum (\w+)\s*\{(.*?)^\}", src, re.S | re.M):
         if m.group(1) in ENUM_BLOCKS:
             items = [(k, int(v)) for k, v in re.findall(r"^\s*(\w+)\s*=\s*(\d+)\s*,?\s*$", strip_comments(m.group(2)), re.M)]
-            out.append((ENUM_BLOCKS[m.group(1)], f"dotnet/PdfGen/PdfDocument.cs {m.group(1)}", items))
+            out.append((ENUM_BLOCKS[m.group(1)], f"dotnet/PdfGen/*.cs {m.group(1)}", items))
     return out
 
 
@@ -367,6 +375,8 @@ def wrapper_constant_problems(root):
             want = {norm(k): (k, v) for k, v in family[g].items()}
             claimed = set()
             for ident, value in items:
+                if g in FLAG_GROUPS and value == 0:
+                    continue
                 hits = [k for k in want if norm(ident).endswith(k)]
                 if not hits:
                     problems.append(f"{label}: {where}: {ident} = {value} matches no PDFGEN_{g}_* constant")

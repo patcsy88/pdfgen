@@ -12,10 +12,24 @@ package pdfgen
 #include <stdint.h>
 #include <stdlib.h>
 
-// The repository has no generated header; these mirror ffi/src/lib.rs. Pointer parameters are declared
-// without const because cgo converts Go pointer types to the non-const C type.
+// The repository has no generated header; these mirror ffi/include/pdfgen.h. Pointer parameters are declared
+// without const because cgo converts Go pointer types to the non-const C type; only the passwords of
+// pdfgen_doc_set_encryption keep the const of the header, which cgo accepts for a *C.char.
 typedef struct PdfgenDoc PdfgenDoc;
 typedef struct PdfgenTable PdfgenTable;
+
+// Levels and permission flags of pdfgen_doc_set_encryption.
+#define PDFGEN_ENCRYPT_OFF    0
+#define PDFGEN_ENCRYPT_AES256 1
+#define PDFGEN_PERM_PRINT         1
+#define PDFGEN_PERM_MODIFY        2
+#define PDFGEN_PERM_COPY          4
+#define PDFGEN_PERM_ANNOTATE      8
+#define PDFGEN_PERM_FILL_FORMS    16
+#define PDFGEN_PERM_ACCESSIBILITY 32
+#define PDFGEN_PERM_ASSEMBLE      64
+#define PDFGEN_PERM_PRINT_HQ      128
+#define PDFGEN_PERM_ALL           255
 
 const char* pdfgen_last_error(void);
 const char* pdfgen_version(void);
@@ -47,6 +61,8 @@ int32_t pdfgen_doc_add_table(PdfgenDoc* doc, PdfgenTable* t);
 int32_t pdfgen_doc_add_table_with_font(PdfgenDoc* doc, PdfgenTable* t, int32_t font);
 int32_t pdfgen_doc_set_pdfa(PdfgenDoc* doc, int32_t level);
 int32_t pdfgen_doc_set_pdfua(PdfgenDoc* doc, int32_t level);
+int32_t pdfgen_doc_set_encryption(PdfgenDoc *doc, int32_t level, const char *user_password, const char *owner_password,
+	int32_t permissions);
 int32_t pdfgen_doc_heading_last(PdfgenDoc* doc, int32_t level);
 int32_t pdfgen_doc_alt_last(PdfgenDoc* doc, char* text);
 int32_t pdfgen_doc_artifact_last(PdfgenDoc* doc);
@@ -185,6 +201,37 @@ const (
 	PdfUaOff PdfUaLevel = 0
 	// PdfUa2 writes PDF/UA-2 (ISO 14289-2), a tagged file.
 	PdfUa2 PdfUaLevel = 2
+)
+
+// Permission is one right of an encrypted file that the user password grants: SetEncryption takes them as
+// flags to add together with |, or as several arguments. The values match the C ABI PDFGEN_PERM_* ids, each
+// a bit of the /P entry of the file. Permission(0) asks for none of them. A value outside 0 to 255 is refused
+// by SetEncryption with a *Error with code -3. Permissions are restricted when any of the flags other than
+// PermAccessibility is missing.
+type Permission int32
+
+const (
+	// PermPrint allows printing, at low resolution unless PermPrintHQ is set too.
+	PermPrint Permission = 1
+	// PermModify allows changing the content.
+	PermModify Permission = 2
+	// PermCopy allows copying or extracting text and graphics.
+	PermCopy Permission = 4
+	// PermAnnotate allows adding or changing annotations.
+	PermAnnotate Permission = 8
+	// PermFillForms allows filling in form fields.
+	PermFillForms Permission = 16
+	// PermAccessibility is the right to extract text for assistive technology. PDF 2.0 deprecates the bit and
+	// requires a writer to set it, so the file always grants it: the flag has no effect, a value with and
+	// without it gives the same file, and it does not count towards "restricted".
+	PermAccessibility Permission = 32
+	// PermAssemble allows inserting, rotating and deleting pages.
+	PermAssemble Permission = 64
+	// PermPrintHQ allows printing a faithful copy (together with PermPrint).
+	PermPrintHQ Permission = 128
+	// PermAll is every permission above: the file is not restricted. It is what SetEncryption grants when it
+	// is given none.
+	PermAll Permission = 255
 )
 
 // AnnotKind selects the kind of annotation for Document.AnnotateLast. The values match the C ABI
@@ -595,6 +642,69 @@ func (d *Document) SetPdfa(level PdfaLevel) error {
 func (d *Document) SetPdfUa(level PdfUaLevel) error {
 	return d.use(func(h *C.PdfgenDoc) error {
 		return call(func() C.int32_t { return C.pdfgen_doc_set_pdfua(h, C.int32_t(level)) })
+	})
+}
+
+// SetEncryption encrypts the file Render writes with AES-256 (AES in CBC mode, the standard security handler
+// of ISO 32000-2, revision 6). userPassword opens the file with the rights of permissions; the empty string is
+// the empty password, which anyone can use (the restrictions still apply). ownerPassword opens it with every
+// right; the empty string means the same as userPassword. The native library takes an absent password and an
+// empty one to be the same, so strings reach every input it can tell apart.
+//
+// permissions are added together (PermPrint, PermCopy allows printing and copying and nothing else); with none
+// given the file allows everything (PermAll), and Permission(0) asks for nothing. They are a request: a
+// reader that honours them binds whoever opened the file with the user password, and one that does not
+// ignores them. The password is the protection, not the permissions. PermAccessibility has no effect: PDF 2.0
+// requires the file to grant it, so it is always granted.
+//
+// A password is UTF-8 of at most 127 bytes without control characters, and is used as it is: full SASLprep
+// (RFC 4013) is not implemented, so use printable ASCII for a password that must open in every reader. Each
+// Render draws a new key, so two renders of one document differ. A document that never calls SetEncryption
+// renders exactly as before.
+//
+// SetEncryption refuses, with a *Error with code -4 and the reason in Message: both passwords empty; an empty
+// userPassword with permissions that are not restricted (anyone could open the file and do everything);
+// restricted permissions with an ownerPassword that is empty or equal to userPassword (a reader cannot tell
+// the two apart, so the restrictions would bind nobody; use two different passwords); and
+// a password with a control character (C0, DEL or C1). An empty userPassword with a different, non-empty
+// ownerPassword and restricted permissions is accepted: it is a file anyone can open but only the owner can
+// change. A password over 127 bytes or permissions outside 0 to 255 is a *Error with code -3, and a password
+// that is not valid UTF-8 is a *Error with code -2. A password that contains a NUL character is rejected
+// before any native call with a plain error (not a *Error), like the other argument checks made in Go: a C
+// string ends at the NUL, so it would silently become a shorter, weaker password. After any of these the
+// earlier encryption settings stay. Render fails with a *Error with code -4 for a PDF/A document (see SetPdfa;
+// PDF/A forbids encryption); PDF/UA (see SetPdfUa) combines with encryption. ClearEncryption switches it off
+// again.
+func (d *Document) SetEncryption(userPassword, ownerPassword string, permissions ...Permission) error {
+	perms := PermAll
+	if len(permissions) > 0 {
+		perms = 0
+		for _, p := range permissions {
+			perms |= p
+		}
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		user, err := optCString(userPassword, "user password")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(user))
+		owner, err := optCString(ownerPassword, "owner password")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(owner))
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_set_encryption(h, C.PDFGEN_ENCRYPT_AES256, user, owner, C.int32_t(perms))
+		})
+	})
+}
+
+// ClearEncryption switches encryption off: Render writes a file that is not encrypted again, whatever
+// SetEncryption set. It is also what a document that never called SetEncryption does.
+func (d *Document) ClearEncryption() error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_set_encryption(h, C.PDFGEN_ENCRYPT_OFF, nil, nil, 0) })
 	})
 }
 

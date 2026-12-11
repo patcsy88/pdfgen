@@ -81,6 +81,9 @@ final class Native {
     private final MethodHandle docAddTable;
     private final MethodHandle docAddTableWithFont;
     private final MethodHandle docSetPdfa;
+    static final int ENCRYPT_OFF = 0;
+    static final int ENCRYPT_AES256 = 1;
+    private final MethodHandle docSetEncryption;
     private final MethodHandle docSetPdfua;
     private final MethodHandle docHeadingLast;
     private final MethodHandle docAltLast;
@@ -149,6 +152,8 @@ final class Native {
         docAddTableWithFont = handle("pdfgen_doc_add_table_with_font",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
         docSetPdfa = handle("pdfgen_doc_set_pdfa", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        docSetEncryption = handle("pdfgen_doc_set_encryption",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
         docSetPdfua = handle("pdfgen_doc_set_pdfua", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
         docHeadingLast = handle("pdfgen_doc_heading_last", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
         docAltLast = handle("pdfgen_doc_alt_last", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
@@ -426,6 +431,14 @@ final class Native {
     int docSetPdfa(MemorySegment doc, int level) {
         try {
             return (int) docSetPdfa.invokeExact(doc, level);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docSetEncryption(MemorySegment doc, int level, MemorySegment user, MemorySegment owner, int permissions) {
+        try {
+            return (int) docSetEncryption.invokeExact(doc, level, user, owner, permissions);
         } catch (Throwable t) {
             throw rethrow(t);
         }

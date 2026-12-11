@@ -10,7 +10,8 @@ import { dirname, join } from 'node:path';
 import { before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { AnnotKind, Band, Font, Limit, MetadataField, PageSlot, PdfaLevel, PdfDocument, PdfError, PdfTable, PdfUaLevel } from '../src/index.js';
+import { AnnotKind, Band, Font, Limit, MetadataField, PageSlot, PdfaLevel, PdfDocument, PdfError, PdfTable, PdfUaLevel, Permission } from '../src/index.js';
+import { n } from '../src/native.js';
 import { ITERATIONS, WORKERS, buildDocument } from './stress-worker.js';
 
 const outDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'test-output');
@@ -1493,6 +1494,357 @@ describe('PDF/UA', () => {
     assert.throws(() => doc.headingLast(1), /disposed/);
     assert.throws(() => doc.altLast('a'), /disposed/);
     assert.throws(() => doc.artifactLast(), /disposed/);
+  });
+});
+
+describe('encryption', () => {
+  const argError = (e) => e instanceof PdfError && e.code === -3;
+  const coreError = (e) => e instanceof PdfError && e.code === -4;
+  const TEXT = 'Confidential quarterly figures';
+
+  /** A one-page document of `TEXT` that `setup` then configures; returns the rendered bytes. */
+  const secured = (setup) =>
+    render((d) => {
+      d.addText(TEXT, Font.Helvetica, 14);
+      setup(d);
+    });
+
+  // Encrypted files stay out of test-output/: the Arlington check that runs over it cannot read them. They go to a
+  // temp dir with a .pdf name (qpdf under AppArmor refuses other extensions) that is removed afterwards.
+  function withFile(pdf, f) {
+    const dir = mkdtempSync(join(tmpdir(), 'pdfgen-enc-'));
+    try {
+      const path = join(dir, 'file.pdf');
+      writeFileSync(path, pdf);
+      return f(path, dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const pwArgs = (password) => (password === undefined ? [] : [`--password=${password}`]);
+  /** `qpdf --check` with `password` (none when undefined, which qpdf takes as the empty password). */
+  const check = (pdf, password) => withFile(pdf, (path) => qpdf('--check', ...pwArgs(password), path));
+  const show = (pdf, password) => withFile(pdf, (path) => qpdf('--show-encryption', ...pwArgs(password), path));
+  const opens = (pdf, password) => {
+    const r = check(pdf, password);
+    assert.equal(r.status, 0, `the password ${JSON.stringify(password)} does not open the file:\n${r.output}`);
+  };
+  const refused = (pdf, password) => {
+    const r = check(pdf, password);
+    assert.equal(r.status, 2, `the password ${JSON.stringify(password)} opened the file:\n${r.output}`);
+    assert.match(r.output, /invalid password/);
+  };
+  /** What `qpdf --show-encryption` says is allowed, by its own names. */
+  const rights = (output) =>
+    Object.fromEntries([...output.matchAll(/^(.+): (allowed|not allowed)$/gm)].map(([, k, v]) => [k, v === 'allowed']));
+  // `extract for accessibility` is always allowed: PDF 2.0 deprecates that bit and requires writers to set it.
+  const BASE_RIGHTS = {
+    'extract for accessibility': true,
+    'extract for any purpose': false,
+    'print low resolution': false,
+    'print high resolution': false,
+    'modify document assembly': false,
+    'modify forms': false,
+    'modify annotations': false,
+    'modify other': false,
+    'modify anything': false,
+  };
+  const only = (...allowed) => ({ ...BASE_RIGHTS, ...Object.fromEntries(allowed.map((k) => [k, true])) });
+  /** The QDF of `pdf` decrypted with `password` (read as it is when undefined), without the `/ID` and `/Encrypt` lines, which differ by design. */
+  const qdfOf = (pdf, password) =>
+    withFile(pdf, (path, dir) => {
+      const out = join(dir, 'file.qdf');
+      const decrypt = password === undefined ? [] : ['--decrypt', `--password=${password}`];
+      const r = qpdf('--qdf', '--object-streams=disable', ...decrypt, path, out);
+      assert.equal(r.status, 0, r.output);
+      return readFileSync(out, 'latin1')
+        .split('\n')
+        .filter((line) => !/^\s*\/(ID|Encrypt) /.test(line))
+        .join('\n');
+    });
+
+  /** How many times the library's set_encryption is called while `f` runs. */
+  function nativeCalls(f) {
+    const real = n.pdfgen_doc_set_encryption;
+    let calls = 0;
+    n.pdfgen_doc_set_encryption = (...args) => {
+      calls++;
+      return real(...args);
+    };
+    try {
+      f();
+    } finally {
+      n.pdfgen_doc_set_encryption = real;
+    }
+    return calls;
+  }
+
+  it('opens with the user password as AES-256 revision 6, and the owner password is the owner', () => {
+    const pdf = secured((d) => assert.equal(d.setEncryption('user pw', 'owner pw'), d));
+    assert.equal(pdf.subarray(0, 8).toString('latin1'), '%PDF-2.0');
+    const asUser = show(pdf, 'user pw');
+    assert.equal(asUser.status, 0, asUser.output);
+    assert.match(asUser.output, /^R = 6$/m);
+    assert.match(asUser.output, /^Supplied password is user password$/m);
+    for (const what of ['stream', 'string', 'file']) assert.match(asUser.output, new RegExp(`^${what} encryption method: AESv3$`, 'm'));
+    assert.match(show(pdf, 'owner pw').output, /^Supplied password is owner password$/m);
+    opens(pdf, 'user pw');
+    opens(pdf, 'owner pw');
+    // Nothing else opens it: no password, a prefix, another case, a trailing space, the other password's neighbour.
+    for (const bad of [undefined, '', 'user', 'USER PW', 'user pw ', 'owner', 'owner pw!']) refused(pdf, bad);
+    // The text is not in the clear: the title is in the XMP stream, which an unencrypted file holds as it is.
+    const titled = secured((d) => d.setMetadata(MetadataField.Title, 'Quarterly figures').setEncryption('u', 'o'));
+    assert.ok(!titled.includes('Quarterly figures'));
+    assert.ok(render((d) => d.setMetadata(MetadataField.Title, 'Quarterly figures')).includes('Quarterly figures'));
+  });
+
+  it('allows every permission by default, and an absent password is the empty one', () => {
+    for (const args of [['u', 'o'], ['u', 'o', undefined], ['u', 'o', Permission.All]]) {
+      const pdf = secured((d) => d.setEncryption(...args));
+      const r = show(pdf, 'u');
+      assert.match(r.output, /^P = -4$/m);
+      assert.deepEqual(rights(r.output), only(...Object.keys(BASE_RIGHTS)));
+    }
+    // No owner password is the user password; no user password lets anyone open the file.
+    for (const owner of [null, undefined, '']) {
+      const pdf = secured((d) => d.setEncryption('u', owner));
+      opens(pdf, 'u');
+      refused(pdf, undefined);
+    }
+    for (const user of [null, undefined, '']) {
+      const pdf = secured((d) => d.setEncryption(user, 'o', Permission.Print));
+      opens(pdf, undefined);
+      opens(pdf, 'o');
+      assert.deepEqual(rights(check(pdf).output), only('print low resolution'));
+    }
+    opens(secured((d) => d.setEncryption('u')), 'u');
+    // With nothing restricted the owner may be the user password: whoever opens the file has every right anyway.
+    const same = secured((d) => d.setEncryption('same', 'same'));
+    opens(same, 'same');
+    assert.deepEqual(rights(show(same, 'same').output), only(...Object.keys(BASE_RIGHTS)));
+  });
+
+  it('writes the permissions it is given: a subset shows as allowed and the rest as not allowed', () => {
+    const pdf = secured((d) => d.setEncryption('u', 'o', Permission.Print | Permission.Copy));
+    assert.deepEqual(rights(show(pdf, 'u').output), only('print low resolution', 'extract for any purpose'));
+    // Each flag controls its own right and no other.
+    const lines = [
+      [Permission.Print, ['print low resolution']],
+      [Permission.Print | Permission.PrintHq, ['print low resolution', 'print high resolution']],
+      [Permission.Modify, ['modify other']],
+      [Permission.Copy, ['extract for any purpose']],
+      [Permission.Annotate, ['modify annotations']],
+      [Permission.FillForms, ['modify forms']],
+      [Permission.Assemble, ['modify document assembly']],
+      [
+        Permission.Modify | Permission.Annotate | Permission.FillForms | Permission.Assemble,
+        ['modify other', 'modify annotations', 'modify forms', 'modify document assembly', 'modify anything'],
+      ],
+      [0, []],
+    ];
+    for (const [flags, allowed] of lines) {
+      const out = show(secured((d) => d.setEncryption('u', 'o', flags)), 'u').output;
+      assert.deepEqual(rights(out), only(...allowed), `permissions ${flags}`);
+    }
+  });
+
+  it('ignores the accessibility flag: it is always granted', () => {
+    const p = (flags) => show(secured((d) => d.setEncryption('u', 'o', flags)), 'u').output.match(/^P = (-?\d+)$/m)[1];
+    for (const flags of [0, Permission.Print, Permission.Print | Permission.Copy, Permission.All & ~Permission.Accessibility]) {
+      assert.equal(p(flags | Permission.Accessibility), p(flags), `permissions ${flags}`);
+    }
+    // Every other flag set is unrestricted, so no owner password is needed, and the flag decides nothing.
+    opens(secured((d) => d.setEncryption('u', null, Permission.All & ~Permission.Accessibility)), 'u');
+  });
+
+  it('refuses a configuration the library refuses, as a PdfError', () => {
+    const d = new PdfDocument();
+    try {
+      const refuses = (args, reason) =>
+        assert.throws(() => d.setEncryption(...args), (e) => coreError(e) && reason.test(e.message), JSON.stringify(args));
+      // No password at all, and an empty user password with nothing restricted: nothing is protected.
+      for (const args of [['', ''], [null, undefined], [], [null, 'owner'], ['', 'owner'], [undefined, 'owner', Permission.All & ~Permission.Accessibility]]) {
+        refuses(args, /password/);
+      }
+      // Restricted permissions need an owner password of their own: empty, null or the user password is none.
+      for (const args of [['u', '', Permission.Print], ['u', null, 0], ['u', undefined, Permission.All & ~Permission.Copy], ['same', 'same', Permission.Print], ['same', 'same', 0]]) {
+        refuses(args, /owner password/);
+      }
+      // A control character (the wrapper stops only the NUL): C0, DEL and C1, in either password.
+      for (const bad of ['a\tb', 'a\nb', 'a\x7fb', 'a\u0085b', '\u009f']) {
+        refuses([bad, 'owner'], /control/);
+        refuses(['user', bad], /control/);
+      }
+      for (const bad of [256, -1, 0x7fffffff]) {
+        assert.throws(() => d.setEncryption('u', 'o', bad), (e) => argError(e) && /0 to 255/.test(e.message), String(bad));
+      }
+      assert.throws(() => d.setEncryption('a'.repeat(128), 'o'), (e) => argError(e) && /user password is 128 bytes/.test(e.message));
+      assert.throws(() => d.setEncryption('u', 'b'.repeat(128)), (e) => argError(e) && /owner password is 128 bytes/.test(e.message));
+      // The limit is in bytes of UTF-8, not in characters: 64 two-byte characters are 128 bytes.
+      assert.throws(() => d.setEncryption('\u00e9'.repeat(64), 'o'), (e) => argError(e) && /128 bytes/.test(e.message));
+      assert.ok(!d.render().includes('/Encrypt'), 'a refused call left the document encrypted');
+    } finally {
+      d.dispose();
+    }
+  });
+
+  it('accepts passwords of 127 bytes', () => {
+    for (const password of ['a'.repeat(127), '\u00e9'.repeat(63) + 'a']) {
+      const pdf = secured((d) => d.setEncryption(password, 'owner'));
+      opens(pdf, password);
+      refused(pdf, password.slice(0, -1));
+      assert.equal(Buffer.byteLength(password), 127);
+    }
+  });
+
+  it('checks the types before calling native, and a NUL cannot cut a password short', () => {
+    const d = new PdfDocument();
+    try {
+      d.addText(TEXT);
+      const calls = nativeCalls(() => {
+        // `ab\0cd` read as a C string is `ab`: a weaker password than the one given.
+        for (const args of [['ab\0cd', 'owner'], ['user', 'ab\0cd'], ['\0', 'owner'], ['user', '\0']]) {
+          assert.throws(() => d.setEncryption(...args), (e) => e instanceof TypeError && /NUL/.test(e.message), JSON.stringify(args));
+        }
+        // A lone surrogate has no UTF-8 form: it would become U+FFFD, and `\ud800` and `\ud801` the same password.
+        for (const args of [['\ud800', 'owner'], ['user', 'x\udc00y'], ['ab\ud83d', 'owner']]) {
+          assert.throws(() => d.setEncryption(...args), (e) => e instanceof TypeError && /lone surrogate/.test(e.message), JSON.stringify(args));
+        }
+        for (const bad of [1, true, {}, ['a'], 1n]) {
+          assert.throws(() => d.setEncryption(bad, 'owner'), TypeError, String(bad));
+          assert.throws(() => d.setEncryption('user', bad), TypeError, String(bad));
+        }
+        for (const bad of [1.5, Number.NaN, '255', 2 ** 31, 1n, null, Infinity]) {
+          assert.throws(() => d.setEncryption('user', 'owner', bad), RangeError, String(bad));
+        }
+      });
+      assert.equal(calls, 0, 'the library was called with a rejected argument');
+      assert.ok(!d.render().includes('/Encrypt'), 'a rejected call encrypted the document');
+      // A surrogate pair is a character, and is no lone surrogate.
+      const pdf = secured((x) => x.setEncryption('pw\ud83d\ude00', 'owner'));
+      opens(pdf, 'pw\ud83d\ude00');
+      refused(pdf, 'pw');
+    } finally {
+      d.dispose();
+    }
+  });
+
+  it('keeps the earlier setting when a later call is refused', () => {
+    const d = new PdfDocument();
+    try {
+      d.addText(TEXT).setEncryption('first', 'owner', Permission.Print | Permission.Copy);
+      const later = [
+        () => d.setEncryption('', ''),
+        () => d.setEncryption(null, 'owner2'),
+        () => d.setEncryption('second', '', Permission.All & ~Permission.Print),
+        () => d.setEncryption('second', 'second', Permission.Print),
+        () => d.setEncryption('sec\tond', 'owner2'),
+        () => d.setEncryption('second', 'owner2', 256),
+        () => d.setEncryption('a'.repeat(128), 'owner2'),
+        () => d.setEncryption('sec\0ond', 'owner2'),
+        () => d.setEncryption('\ud800', 'owner2'),
+        () => d.setEncryption('second', 'owner2', 1.5),
+      ];
+      for (const call of later) assert.throws(call);
+      const pdf = d.render();
+      opens(pdf, 'first');
+      opens(pdf, 'owner');
+      refused(pdf, 'second');
+      refused(pdf, 'owner2');
+      assert.deepEqual(rights(show(pdf, 'first').output), only('print low resolution', 'extract for any purpose'));
+    } finally {
+      d.dispose();
+    }
+  });
+
+  it('makes render fail for a PDF/A document, and succeed again once encryption is cleared', () => {
+    const d = new PdfDocument();
+    try {
+      d.setPdfa(PdfaLevel.A4).setMetadata(MetadataField.Language, 'en-GB').setMetadata(MetadataField.Title, 'PDF/A, encrypted');
+      d.addText('ABC', d.addFont(loadFixtureFont()), 12);
+      d.setEncryption('u', 'o'); // accepted: the conflict shows at render
+      assert.throws(() => d.render(), (e) => coreError(e) && /PDF\/A/.test(e.message) && /encrypt/.test(e.message));
+      assert.equal(d.clearEncryption(), d);
+      assert.match(d.render().toString('latin1'), /pdfaid/);
+    } finally {
+      d.dispose();
+    }
+  });
+
+  it('encrypts a PDF/UA document, whatever the permissions', () => {
+    const d = new PdfDocument();
+    try {
+      d.setPdfUa(PdfUaLevel.Ua2).setMetadata(MetadataField.Language, 'en-GB').setMetadata(MetadataField.Title, 'PDF/UA, encrypted');
+      d.addText('ABC DEA', d.addFont(loadFixtureFont()), 12);
+      d.setEncryption('u', 'o', Permission.Print | Permission.Copy);
+      const pdf = d.render();
+      opens(pdf, 'u');
+      assert.deepEqual(rights(show(pdf, 'u').output), only('print low resolution', 'extract for any purpose'));
+      const text = qdfOf(pdf, 'u');
+      assert.match(text, /<pdfuaid:part>2<\/pdfuaid:part>/);
+      assert.match(text, /\/StructTreeRoot/);
+      d.setEncryption('u', 'o'); // all permissions
+      opens(d.render(), 'o');
+    } finally {
+      d.dispose();
+    }
+  });
+
+  it('switches encryption off again, to the bytes of a document that never set it', () => {
+    const never = secured(() => {});
+    const off = secured((d) => {
+      d.setEncryption('u', 'o', Permission.Print);
+      assert.equal(d.clearEncryption(), d);
+    });
+    assert.deepEqual(off, never);
+    const r = show(off);
+    assert.equal(r.status, 0, r.output);
+    assert.match(r.output, /File is not encrypted/);
+    assert.ok(!off.includes('/Encrypt'));
+    opens(off);
+    // Switching off when it was never on does nothing, and it can be switched on again.
+    assert.deepEqual(secured((d) => d.clearEncryption()), never);
+    const again = secured((d) => d.setEncryption('u', 'o').clearEncryption().setEncryption('second', 'o'));
+    opens(again, 'second');
+    refused(again, 'u');
+  });
+
+  it('takes a non-ASCII password as UTF-8', () => {
+    const pdf = secured((d) => d.setEncryption('caf\u00e9', '\u00f6wner \u4e2d\u6587'));
+    opens(pdf, 'caf\u00e9');
+    opens(pdf, '\u00f6wner \u4e2d\u6587');
+    refused(pdf, 'cafe');
+    refused(pdf, 'caf\u00e9 ');
+  });
+
+  it('decrypts to the plain file: every string and stream is the document it was', () => {
+    const build = (d) => {
+      d.setMetadata(MetadataField.Title, 'Quarterly figures').setMetadata(MetadataField.Author, '\u00dcn\u00ef Author');
+      d.setPageText(PageSlot.FooterCenter, 'Page {page} of {pages}');
+      d.addText(TEXT, Font.Helvetica, 14).linkLastToUri('https://example.com/q').addBookmark('Figures (final)', 1);
+      const t = new PdfTable([120, 80], 10);
+      t.setHeader('Item', 'Qty').addRow('Widget', '4');
+      d.addTable(t);
+      t.dispose();
+      d.addPageBreak().addText('Second page, with (parentheses) and a backslash \\ in it', Font.Courier, 10);
+    };
+    const plain = render(build);
+    const want = qdfOf(plain);
+    assert.ok(want.includes(`(${TEXT}) Tj`) && want.includes('>Quarterly figures<'), 'the plain file lacks its text');
+    const encrypted = render((d) => {
+      build(d);
+      d.setEncryption('user pw', 'owner pw', Permission.Print | Permission.Accessibility);
+    });
+    assert.ok(!encrypted.includes('Quarterly figures'), 'a string was left in the clear');
+    assert.ok(qdfOf(encrypted, 'user pw') === want, 'decrypted with the user password it differs from the plain file');
+    assert.ok(qdfOf(encrypted, 'owner pw') === want, 'decrypted with the owner password it differs from the plain file');
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    doc.dispose();
+    assert.throws(() => doc.setEncryption('u', 'o'), /disposed/);
+    assert.throws(() => doc.clearEncryption(), /disposed/);
   });
 });
 

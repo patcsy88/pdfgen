@@ -14,6 +14,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /** A document being built. Close it when done. Not thread-safe: use one instance per thread. */
 public final class PdfDocument extends NativeHandle {
@@ -150,6 +151,117 @@ public final class PdfDocument extends NativeHandle {
             PdfException.check(Native.get().docSetPdfua(h.handle, level.id));
         }
         return this;
+    }
+
+    /**
+     * Encrypts the file {@link #render()} writes with AES-256 (the standard security handler of ISO 32000-2, revision
+     * 6): every string and stream is encrypted, with a new random key, salts and IVs at each render, so two renders of
+     * one document differ. A document that never calls this, or that calls {@link #clearEncryption()} last, renders
+     * in the clear.
+     *
+     * <p>{@code userPassword} opens the file with the rights of {@code permissions}; {@code ownerPassword} opens it
+     * with every right. {@code null} and an empty string both mean the empty password: an empty user password lets
+     * anyone open the file (the restrictions still apply), and an empty owner password means the same as the user
+     * password. A password is UTF-8 of at most 127 bytes with no control character (C0, DEL or C1) and is used as its
+     * bytes. SASLprep (RFC 4013, which ISO 32000-2 asks for) is not implemented: nothing is normalised or mapped, so
+     * use printable ASCII for a password that must open in every reader.
+     *
+     * <p>{@code permissions} is a request, not enforcement: a reader may ignore it, and anyone who has the user
+     * password can read the content. The password is the protection. {@link Permission#ACCESSIBILITY} has no effect:
+     * PDF 2.0 deprecates the bit and requires every file to set it, so it is always granted, and a set with it and a
+     * set without it give the same file. The permissions are <em>restricted</em> when any of the other seven is
+     * missing (all but {@code ACCESSIBILITY} is not restricted).
+     *
+     * <p>A file that protects nothing is refused, and the earlier setting is kept:
+     * <ul>
+     *   <li>the user password is empty and the permissions are not restricted: anyone could open the file with every
+     *       right;
+     *   <li>the permissions are restricted and the owner password is empty, {@code null} or equal to the user
+     *       password: whoever opens the file as the user is also the owner, so the restrictions bind nobody (this
+     *       includes both passwords empty);
+     *   <li>a password has a control character.
+     * </ul>
+     * An empty or {@code null} user password with a different, non-empty owner password and restricted permissions is
+     * valid: anyone can open the file, and only the owner can change or copy it.
+     *
+     * <p>{@link #render()} then throws {@link PdfException} with code -4 in PDF/A mode ({@link #setPdfa(PdfaLevel)};
+     * PDF/A forbids encryption). PDF/UA mode ({@link #setPdfUa(PdfUaLevel)}) is fine with any permissions.
+     *
+     * @param userPassword the user password, or {@code null} for the empty one
+     * @param ownerPassword the owner password, or {@code null} for the empty one
+     * @param permissions what the user password allows, for example {@code EnumSet.of(Permission.PRINT)}
+     * @throws NullPointerException if {@code permissions} is null or contains null
+     * @throws IllegalArgumentException if a password contains a NUL character (a C string would end there and set a
+     *     shorter password) or an unpaired surrogate
+     * @throws PdfException with code -3 if a password is over 127 bytes of UTF-8, with code -4 for one of the three
+     *     refusals above (a control character other than NUL is one); the earlier setting is kept
+     */
+    public PdfDocument setEncryption(String userPassword, String ownerPassword, Set<Permission> permissions) {
+        if (permissions == null) {
+            throw new NullPointerException("permissions must not be null");
+        }
+        int mask = 0;
+        for (Permission p : permissions) {
+            if (p == null) {
+                throw new NullPointerException("permissions must not contain null");
+            }
+            mask |= p.id;
+        }
+        return encrypt(userPassword, ownerPassword, mask);
+    }
+
+    /**
+     * As {@link #setEncryption(String, String, Set)} with every permission ({@link Permission#all()}). The
+     * permissions are not restricted, so the user password must not be empty ({@link PdfException} with code -4
+     * otherwise: with an empty one anyone could open the file with every right), and both passwords open the file with
+     * every right; the password is all that protects it. The owner password may be {@code null}, empty or equal to the
+     * user password. Other errors are those of that method.
+     */
+    public PdfDocument setEncryption(String userPassword, String ownerPassword) {
+        return encrypt(userPassword, ownerPassword, Permission.ALL);
+    }
+
+    /**
+     * Turns encryption off again: {@link #render()} writes the file in the clear, as for a document that never set it.
+     * It never fails for a document that is open.
+     */
+    public PdfDocument clearEncryption() {
+        try (Hold h = hold()) {
+            PdfException.check(Native.get().docSetEncryption(h.handle, Native.ENCRYPT_OFF, MemorySegment.NULL,
+                    MemorySegment.NULL, 0));
+        }
+        return this;
+    }
+
+    private PdfDocument encrypt(String userPassword, String ownerPassword, int permissions) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment user = password(arena, userPassword, "userPassword");
+            MemorySegment owner = password(arena, ownerPassword, "ownerPassword");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docSetEncryption(h.handle, Native.ENCRYPT_AES256, user, owner,
+                        permissions));
+            }
+        }
+        return this;
+    }
+
+    /**
+     * NULL for null, else the NUL-terminated UTF-8 of {@code s}. A NUL is refused, because a C string ends there and
+     * the native side would set the password before it. An unpaired surrogate is refused too: {@link #utf8} would
+     * turn it into {@code ?}, and a different password would be set.
+     */
+    private static MemorySegment password(Arena arena, String s, String name) {
+        if (s == null) {
+            return MemorySegment.NULL;
+        }
+        if (s.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException(name + " must not contain NUL characters");
+        }
+        byte[] bytes = strictUtf8(s, name);
+        MemorySegment c = arena.allocate(bytes.length + 1L);
+        MemorySegment.copy(bytes, 0, c, ValueLayout.JAVA_BYTE, 0, bytes.length);
+        c.set(ValueLayout.JAVA_BYTE, bytes.length, (byte) 0);
+        return c;
     }
 
     /**

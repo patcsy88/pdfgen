@@ -84,6 +84,9 @@ export const n = {
   pdfgen_doc_add_table_with_font: lib.func('int pdfgen_doc_add_table_with_font(void *doc, const void *table, int font)'),
   pdfgen_doc_set_pdfa: lib.func('int pdfgen_doc_set_pdfa(void *doc, int level)'),
   pdfgen_doc_set_pdfua: lib.func('int pdfgen_doc_set_pdfua(void *doc, int level)'),
+  pdfgen_doc_set_encryption: lib.func(
+    'int pdfgen_doc_set_encryption(void *doc, int level, const char *user_password, const char *owner_password, int permissions)',
+  ),
   pdfgen_doc_heading_last: lib.func('int pdfgen_doc_heading_last(void *doc, int level)'),
   pdfgen_doc_alt_last: lib.func('int pdfgen_doc_alt_last(void *doc, const char *text)'),
   pdfgen_doc_artifact_last: lib.func('int pdfgen_doc_artifact_last(void *doc)'),

@@ -33,6 +33,7 @@ from pdfgen import (
     PdfTable,
     PdfaLevel,
     PdfUaLevel,
+    Permission,
     native_version,
 )
 from pdfgen import _native
@@ -67,10 +68,11 @@ def page_count(path: Path) -> int:
     return int(output.strip())
 
 
-def qdf(path: Path) -> str:
-    """The PDF with all streams and object streams decompressed, as text."""
+def qdf(path: Path, password: str | None = None) -> str:
+    """The PDF with all streams and object streams decompressed, as text (decrypted with `password` if given)."""
     out = path.with_suffix(".qdf")
-    status, output = qpdf("--qdf", "--object-streams=disable", str(path), str(out))
+    decrypt = [] if password is None else ["--decrypt", f"--password={password}"]
+    status, output = qpdf("--qdf", "--object-streams=disable", *decrypt, str(path), str(out))
     assert status in (0, 3), output
     text = out.read_text("latin-1")
     out.unlink()
@@ -1956,6 +1958,360 @@ class HostileStrTests(unittest.TestCase):
         self.assertEqual(seen, [b"clean"])
 
 
+def confidential(doc: PdfDocument) -> PdfDocument:
+    return doc.add_text("Quarterly figures: café", Font.HELVETICA, 12).add_text("Second paragraph", Font.COURIER, 10)
+
+
+# The line of `qpdf --show-encryption` for each right a flag controls. Not in the table: "print high resolution"
+# (needs PRINT and PRINT_HQ), "modify anything" (needs the four modify flags) and "extract for accessibility", which
+# every file allows because PDF 2.0 requires bit 10, whatever ACCESSIBILITY says.
+QPDF_RIGHTS = {
+    Permission.PRINT: "print low resolution",
+    Permission.MODIFY: "modify other",
+    Permission.COPY: "extract for any purpose",
+    Permission.ANNOTATE: "modify annotations",
+    Permission.FILL_FORMS: "modify forms",
+    Permission.ASSEMBLE: "modify document assembly",
+}
+SINGLE_FLAGS = (*QPDF_RIGHTS, Permission.ACCESSIBILITY, Permission.PRINT_HQ)
+
+
+def qpdf_allows(flags: int) -> set[str]:
+    """The permission lines of `qpdf --show-encryption` that read "allowed" for these flags."""
+    flags = Permission(flags)
+    allowed = {line for flag, line in QPDF_RIGHTS.items() if flag in flags}
+    allowed.add("extract for accessibility")
+    if Permission.PRINT in flags and Permission.PRINT_HQ in flags:  # qpdf's "high resolution" needs both bits
+        allowed.add("print high resolution")
+    if all(f in flags for f in (Permission.MODIFY, Permission.ANNOTATE, Permission.FILL_FORMS, Permission.ASSEMBLE)):
+        allowed.add("modify anything")
+    return allowed
+
+
+class EncryptionTests(unittest.TestCase):
+    """Encrypted files go to a scratch directory, not test-output/: the checks run over that directory have no
+    password to give. What `render` writes once encryption is switched off again does go there."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.scratch = Path(tmp.name)
+
+    def render_to(self, name: str, doc: PdfDocument) -> Path:
+        path = self.scratch / f"{name}.pdf"
+        path.write_bytes(doc.render())
+        return path
+
+    def encrypted(self, name: str, *args, **kwargs) -> Path:
+        """The file of a document with `set_encryption(*args, **kwargs)`."""
+        with PdfDocument() as doc:
+            confidential(doc).set_encryption(*args, **kwargs)
+            return self.render_to(name, doc)
+
+    def opens(self, path: Path, password: str | None = None) -> bool:
+        """Whether `qpdf --check` opens the file; any other failure than a refused password fails the test."""
+        given = [] if password is None else [f"--password={password}"]
+        status, output = qpdf("--check", *given, str(path))
+        if status != 0:
+            self.assertIn("invalid password", output)
+        return status == 0
+
+    def show(self, path: Path, password: str | None = None) -> tuple[str, dict[str, str]]:
+        """`qpdf --show-encryption`: its text, and its `key: value` and `key = value` lines as a dict."""
+        given = [] if password is None else [f"--password={password}"]
+        status, output = qpdf("--show-encryption", *given, str(path))
+        self.assertEqual(status, 0, output)
+        info = {}
+        for line in output.splitlines():
+            for separator in (": ", " = "):
+                if separator in line:
+                    key, value = line.split(separator, 1)
+                    info[key] = value
+                    break
+        return output, info
+
+    def allowed(self, path: Path, password: str | None = None) -> set[str]:
+        _, info = self.show(path, password)
+        return {key for key, value in info.items() if value == "allowed"}
+
+    def test_the_user_and_the_owner_password_open_the_file_and_nothing_else_does(self):
+        path = self.encrypted("both", "user pw", "owner pw")
+        self.assertTrue(self.opens(path, "user pw"))
+        self.assertTrue(self.opens(path, "owner pw"))
+        for wrong in (None, "", "wrong", "user", "user pw ", "User pw", "owner", "owner pw!"):
+            self.assertFalse(self.opens(path, wrong), repr(wrong))
+        for password, who in (("user pw", "user"), ("owner pw", "owner")):
+            text, info = self.show(path, password)
+            self.assertIn(f"Supplied password is {who} password", text)
+            self.assertEqual(info["R"], "6", text)
+            for kind in ("stream", "string", "file"):
+                self.assertEqual(info[f"{kind} encryption method"], "AESv3", text)
+
+    def test_the_defaults_encrypt_with_the_user_password_alone_and_grant_every_right(self):
+        with PdfDocument() as doc:
+            self.assertIs(doc.set_encryption("only pw"), doc)
+        path = self.encrypted("user_only", "only pw")
+        self.assertTrue(self.opens(path, "only pw"))
+        self.assertFalse(self.opens(path))
+        self.assertFalse(self.opens(path, "other pw"))
+        self.assertEqual(self.allowed(path, "only pw"), qpdf_allows(Permission.ALL))
+
+    def test_none_and_the_empty_string_are_the_same_absent_password(self):
+        for user in (None, ""):
+            path = self.encrypted("empty_user", user, "owner pw", Permission.PRINT)
+            self.assertTrue(self.opens(path), repr(user))
+            self.assertTrue(self.opens(path, ""), repr(user))
+            self.assertTrue(self.opens(path, "owner pw"), repr(user))
+            self.assertFalse(self.opens(path, "wrong"), repr(user))
+            text, _ = self.show(path)
+            self.assertIn("Supplied password is user password", text)
+            # The restrictions bind the reader who gave no password.
+            self.assertEqual(self.allowed(path), qpdf_allows(Permission.PRINT))
+        for owner in (None, ""):
+            path = self.encrypted("empty_owner", "user pw", owner)
+            self.assertTrue(self.opens(path, "user pw"), repr(owner))
+            self.assertFalse(self.opens(path), repr(owner))
+            self.assertFalse(self.opens(path, "wrong"), repr(owner))
+
+    def test_a_subset_of_the_permissions_is_allowed_and_the_rest_is_not(self):
+        path = self.encrypted("print_copy", "user pw", "owner pw", Permission.PRINT | Permission.COPY)
+        # ACCESSIBILITY was not passed and is allowed all the same: PDF 2.0 requires its bit.
+        self.assertEqual(
+            self.allowed(path, "user pw"), {"print low resolution", "extract for any purpose", "extract for accessibility"}
+        )
+
+    def test_each_flag_controls_its_own_right_and_no_other(self):
+        cases = [(f"{flag.name} alone", int(flag)) for flag in SINGLE_FLAGS]
+        cases += [(f"all but {flag.name}", Permission.ALL ^ flag) for flag in SINGLE_FLAGS]
+        cases += [("none", Permission(0)), ("print both ways", Permission.PRINT | Permission.PRINT_HQ)]
+        for label, flags in cases:
+            with self.subTest(label):
+                path = self.encrypted("flags", "user pw", "owner pw", flags)
+                self.assertEqual(self.allowed(path, "user pw"), qpdf_allows(flags))
+
+    def test_the_accessibility_flag_changes_nothing(self):
+        for bits in (0, 5, 90, 192, 223):
+            seen = []
+            for flags in (bits & ~32, bits | 32):
+                path = self.encrypted("accessibility", "user pw", "owner pw", flags)
+                _, info = self.show(path, "user pw")
+                self.assertEqual(info["extract for accessibility"], "allowed", flags)
+                seen.append((info["P"], {key for key, value in info.items() if value == "allowed"}))
+            self.assertEqual(seen[0], seen[1], bits)
+
+    def test_an_empty_user_password_with_unrestricted_permissions_is_refused(self):
+        with PdfDocument() as doc:
+            for user, owner in ((None, None), ("", ""), (None, ""), ("", None), (None, "owner pw"), ("", "owner pw")):
+                # 223 is every right but ACCESSIBILITY, which no file can withhold: not restricted either.
+                for permissions in (Permission.ALL, 255, Permission.ALL ^ Permission.ACCESSIBILITY):
+                    with self.assertRaises(PdfError, msg=repr((user, owner, permissions))) as cm:
+                        doc.set_encryption(user, owner, permissions)
+                    self.assertEqual(cm.exception.code, -4)
+                    self.assertIn("user password is empty", str(cm.exception))
+            with self.assertRaises(PdfError) as cm:  # the defaults protect nothing
+                doc.set_encryption()
+            self.assertEqual(cm.exception.code, -4)
+            self.assertNotIn(b"/Encrypt", doc.render())
+
+    def test_restricted_permissions_need_an_owner_password_that_differs_from_the_user_password(self):
+        restricted = (Permission.PRINT, Permission(0), 0, 254, Permission.ALL ^ Permission.COPY, Permission.ACCESSIBILITY)
+        with PdfDocument() as doc:
+            for user, owner in (("user pw", None), ("user pw", ""), ("user pw", "user pw"), (None, None), ("", ""), (None, ""), ("", None)):
+                for permissions in restricted:
+                    with self.assertRaises(PdfError, msg=repr((user, owner, permissions))) as cm:
+                        doc.set_encryption(user, owner, permissions)
+                    self.assertEqual(cm.exception.code, -4)
+                    self.assertIn("owner password", str(cm.exception))
+            self.assertNotIn(b"/Encrypt", doc.render())
+            # Nothing is restricted, so there is nothing for an equal or missing owner password to defeat.
+            for owner in (None, "", "user pw"):
+                doc.set_encryption("user pw", owner, Permission.ALL)
+                doc.set_encryption("user pw", owner, Permission.ALL ^ Permission.ACCESSIBILITY)
+            self.assertIn(b"/Encrypt", doc.render())
+            # An empty user password is valid with a different, non-empty owner password and restricted permissions.
+            for user in (None, ""):
+                for permissions in restricted:
+                    doc.set_encryption(user, "owner pw", permissions)
+            self.assertIn(b"/Encrypt", doc.render())
+
+    def test_a_password_with_a_control_character_is_refused_by_the_native_layer(self):
+        with PdfDocument() as doc:
+            confidential(doc)
+            for char in ("\t", "\n", "\x01", "\x1f", "\x7f", "\x80", "\x9f"):
+                for user, owner in ((f"ab{char}cd", "owner pw"), ("user pw", f"ab{char}cd")):
+                    with self.assertRaises(PdfError, msg=repr((user, owner))) as cm:
+                        doc.set_encryption(user, owner)
+                    self.assertEqual(cm.exception.code, -4)
+                    self.assertIn("control character", str(cm.exception))
+            self.assertNotIn(b"/Encrypt", doc.render())
+
+    def test_a_lone_surrogate_in_a_password_is_rejected_before_the_native_call(self):
+        with mock.patch.object(_native, "doc_set_encryption") as native:
+            with PdfDocument() as doc:
+                for user, owner in (("ab\ud800cd", "owner pw"), ("user pw", "ab\udfffcd"), ("\udc00", None)):
+                    with self.assertRaises(UnicodeEncodeError, msg=repr((user, owner))):
+                        doc.set_encryption(user, owner)
+        native.assert_not_called()
+        with PdfDocument() as doc:
+            confidential(doc)
+            with self.assertRaises(ValueError):  # UnicodeEncodeError is one, like the NUL error
+                doc.set_encryption("ab\ud800cd", "owner pw")
+            self.assertNotIn(b"/Encrypt", doc.render())
+
+    def test_a_password_is_at_most_127_bytes_not_characters(self):
+        with PdfDocument() as doc:
+            for user, owner in (("a" * 128, "owner pw"), ("user pw", "a" * 128), ("é" * 64, "owner pw"), ("user pw", "é" * 64)):
+                with self.assertRaises(PdfError, msg=repr((len(user), len(owner)))) as cm:
+                    doc.set_encryption(user, owner)
+                self.assertEqual(cm.exception.code, -3)
+                self.assertIn("127", str(cm.exception))
+        # 127 bytes open: 126 bytes in 63 characters and one more byte, and 127 characters.
+        user, owner = "é" * 63 + "a", "b" * 127
+        path = self.encrypted("longest", user, owner)
+        self.assertTrue(self.opens(path, user))
+        self.assertTrue(self.opens(path, owner))
+        self.assertFalse(self.opens(path, user[:-1]))
+
+    def test_permissions_outside_0_to_255_are_refused_by_the_native_layer(self):
+        with PdfDocument() as doc:
+            for bad in (256, -1, 1000, 2**31 - 1):
+                with self.assertRaises(PdfError, msg=repr(bad)) as cm:
+                    doc.set_encryption("user pw", "owner pw", bad)
+                self.assertEqual(cm.exception.code, -3)
+                self.assertIn("0 to 255", str(cm.exception))
+            for bad in (1.5, "5", None, True, 2**31):
+                with self.assertRaises((ValueError, TypeError), msg=repr(bad)):
+                    doc.set_encryption("user pw", "owner pw", bad)
+            self.assertNotIn(b"/Encrypt", doc.render())
+
+    def test_a_password_that_is_not_text_is_a_type_error(self):
+        with PdfDocument() as doc:
+            for bad in (b"secret", bytearray(b"secret"), memoryview(b"secret"), 123, ["secret"]):
+                with self.assertRaises(TypeError, msg=repr(bad)):
+                    doc.set_encryption(bad, "owner pw")
+                with self.assertRaises(TypeError, msg=repr(bad)):
+                    doc.set_encryption("user pw", bad)
+
+    def test_a_password_with_a_nul_is_rejected_before_the_native_call(self):
+        with mock.patch.object(_native, "doc_set_encryption") as native:
+            with PdfDocument() as doc:
+                for user, owner in (("ab\0cd", "owner pw"), ("user pw", "ab\0cd"), ("\0", "owner pw"), ("user pw", "ab\0"), ("\0ab", None)):
+                    with self.assertRaisesRegex(ValueError, "NUL", msg=repr((user, owner))):
+                        doc.set_encryption(user, owner)
+        native.assert_not_called()
+        # The C string would have ended at the NUL and the file would open with "ab": nothing was applied.
+        with PdfDocument() as doc:
+            confidential(doc)
+            with self.assertRaises(ValueError):
+                doc.set_encryption("ab\0cd", "owner pw")
+            self.assertNotIn(b"/Encrypt", doc.render())
+
+    def test_a_refused_call_keeps_the_earlier_setting(self):
+        refused = (
+            (PdfError, lambda d: d.set_encryption("", "")),
+            (PdfError, lambda d: d.set_encryption(None, "new owner")),  # empty user password, nothing restricted
+            (PdfError, lambda d: d.set_encryption("new pw", "", Permission.COPY)),
+            (PdfError, lambda d: d.set_encryption("new pw", "new pw", Permission.COPY)),  # owner equals user
+            (PdfError, lambda d: d.set_encryption("a" * 128, "new owner")),
+            (PdfError, lambda d: d.set_encryption("new pw", "new owner", 256)),
+            (PdfError, lambda d: d.set_encryption("new\tpw", "new owner")),
+            (ValueError, lambda d: d.set_encryption("new\0pw", "new owner")),
+            (UnicodeEncodeError, lambda d: d.set_encryption("new\ud800pw", "new owner")),
+            (TypeError, lambda d: d.set_encryption(b"new pw", "new owner")),
+            (ValueError, lambda d: d.set_encryption("new pw", "new owner", 1.5)),
+        )
+        for i, (error, call) in enumerate(refused):
+            with self.subTest(i), PdfDocument() as doc:
+                confidential(doc).set_encryption("first pw", "first owner", Permission.PRINT)
+                with self.assertRaises(error):
+                    call(doc)
+                path = self.render_to("kept", doc)
+                self.assertTrue(self.opens(path, "first pw"))
+                self.assertTrue(self.opens(path, "first owner"))
+                self.assertFalse(self.opens(path, "new pw"))
+                self.assertEqual(self.allowed(path, "first pw"), qpdf_allows(Permission.PRINT))
+
+    def test_render_refuses_encryption_for_a_pdfa_document(self):
+        with PdfDocument() as doc:
+            font = doc.add_font(font_bytes())
+            doc.set_pdfa(PdfaLevel.A4).set_metadata(MetadataField.LANGUAGE, "en-GB")
+            doc.set_metadata(MetadataField.TITLE, "PDF/A from Python")
+            doc.set_metadata(MetadataField.CREATED, "2026-11-29T14:45:26+08:00")
+            doc.add_text("ABC", font, 12)
+            self.assertNotIn(b"/Encrypt", doc.render())  # valid before: the refusal below is the encryption's
+            doc.set_encryption("user pw", "owner pw")  # accepted here, refused at render
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
+            self.assertIn("PDF/A", str(cm.exception))
+            doc.clear_encryption()
+            self.assertIn(b"pdfaid", doc.render())
+
+    def test_a_pdfua_document_is_encrypted_with_any_permissions(self):
+        with PdfDocument() as doc:
+            font = doc.add_font(font_bytes())
+            doc.set_pdfua(PdfUaLevel.UA2).set_metadata(MetadataField.LANGUAGE, "en-GB")
+            doc.set_metadata(MetadataField.TITLE, "PDF/UA from Python")
+            doc.add_text("ABC", font, 20).heading_last(1)
+            for permissions in (Permission.ALL, Permission.ALL ^ Permission.ACCESSIBILITY, Permission.PRINT | Permission.COPY, Permission(0)):
+                doc.set_encryption("user pw", "owner pw", permissions)
+                path = self.render_to("ua", doc)
+                self.assertTrue(self.opens(path, "user pw"), repr(permissions))
+                self.assertTrue(self.opens(path, "owner pw"), repr(permissions))
+                self.assertEqual(self.allowed(path, "user pw"), qpdf_allows(permissions), repr(permissions))
+                self.assertIn("/StructTreeRoot", qdf(path, "user pw"), repr(permissions))  # still a tagged file
+
+    def test_clear_encryption_switches_it_off_again(self):
+        plain = render(confidential)
+        with PdfDocument() as doc:
+            confidential(doc).set_encryption("user pw", "owner pw", Permission.PRINT)
+            self.assertIn(b"/Encrypt", doc.render())
+            self.assertIs(doc.clear_encryption(), doc)
+            off = doc.render()
+            self.assertIs(doc.clear_encryption(), doc)  # again: nothing to switch off
+            self.assertEqual(doc.render(), off)
+            # It can be switched on again.
+            doc.set_encryption("second pw")
+            self.assertTrue(self.opens(self.render_to("again", doc), "second pw"))
+        self.assertNotIn(b"/Encrypt", off)
+        self.assertEqual(off, plain)  # exactly what a document that never set it renders
+        path = checked("encryption_cleared.pdf", off)
+        status, output = qpdf("--show-encryption", str(path))
+        self.assertEqual(status, 0, output)
+        self.assertIn("File is not encrypted", output)
+        with PdfDocument() as never:
+            self.assertIs(never.clear_encryption(), never)
+            self.assertEqual(confidential(never).render(), plain)
+
+    def test_a_non_ascii_password_opens_in_qpdf(self):
+        path = self.encrypted("non_ascii", "café", "bürö")
+        self.assertTrue(self.opens(path, "café"))
+        self.assertTrue(self.opens(path, "bürö"))
+        self.assertFalse(self.opens(path, "cafe"))
+        self.assertFalse(self.opens(path, "CAFÉ"))
+        self.assertFalse(self.opens(path, "buro"))
+
+    def test_the_decrypted_file_has_the_page_text_of_the_plain_document(self):
+        plain_path = self.scratch / "plain.pdf"
+        plain_path.write_bytes(render(confidential))
+        plain = qdf(plain_path)
+        shown = lambda text: re.findall(r"\((.*)\) Tj", text)
+        without_id = lambda text: "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("/ID "))
+        self.assertEqual(shown(plain), ["Quarterly figures: café", "Second paragraph"])
+        path = self.encrypted("roundtrip", "user pw", "owner pw", Permission.PRINT)
+        for password in ("user pw", "owner pw"):
+            decrypted = qdf(path, password)
+            self.assertEqual(shown(decrypted), shown(plain), password)
+            # Every string and stream comes back, not only the page text: the files differ in the /ID alone.
+            self.assertEqual(without_id(decrypted), without_id(plain), password)
+
+    def test_closed_document_raises(self):
+        doc = PdfDocument()
+        doc.close()
+        for call in (lambda: doc.set_encryption("user pw"), doc.clear_encryption):
+            with self.assertRaisesRegex(ValueError, "closed"):
+                call()
 
 
 if __name__ == "__main__":

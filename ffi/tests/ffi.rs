@@ -1363,3 +1363,283 @@ fn lengths_no_array_can_have_are_refused_before_any_read() {
         pdfgen_doc_free(reference);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Encryption
+// ---------------------------------------------------------------------------------------------------------
+
+/// `qpdf` with `args` on the file `name` holding `bytes`.
+fn qpdf_on(name: &str, bytes: &[u8], args: &[&str]) -> std::process::Output {
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&p, bytes).unwrap();
+    Command::new("qpdf").args(args).arg(p.to_str().unwrap()).output().expect("qpdf installed")
+}
+
+/// Whether `qpdf --check --password=<password>` finds nothing wrong: the password opens the file.
+fn opens(name: &str, bytes: &[u8], password: Option<&str>) -> bool {
+    let pw = password.map(|p| format!("--password={p}"));
+    let mut args = vec!["--check"];
+    args.extend(pw.as_deref());
+    qpdf_on(name, bytes, &args).status.success()
+}
+
+/// What `qpdf --show-encryption` prints with `password`.
+fn encryption_of(name: &str, bytes: &[u8], password: &str) -> String {
+    let pw = format!("--password={password}");
+    let o = qpdf_on(name, bytes, &["--show-encryption", &pw]);
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// The QDF text of `bytes` (decrypted with `password` if given), without the `/ID` and `/Encrypt` lines that differ by
+/// design.
+fn qdf_without_ids(name: &str, bytes: &[u8], password: Option<&str>) -> String {
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.qdf"));
+    let pw = password.map(|p| format!("--password={p}"));
+    let mut args = vec!["--qdf", "--object-streams=disable"];
+    if let Some(pw) = &pw {
+        args.extend(["--decrypt", pw.as_str()]);
+    }
+    let input = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&input, bytes).unwrap();
+    args.extend([input.to_str().unwrap(), out.to_str().unwrap()]);
+    let o = Command::new("qpdf").args(&args).output().expect("qpdf installed");
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&std::fs::read(&out).unwrap())
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("/ID ") && !l.trim_start().starts_with("/Encrypt "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+unsafe fn set_encryption(doc: *mut PdfgenDoc, level: i32, user: Option<&str>, owner: Option<&str>, permissions: i32) -> i32 {
+    let (user, owner) = (user.map(cs), owner.map(cs));
+    let ptr_of = |c: &Option<CString>| c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    pdfgen_doc_set_encryption(doc, level, ptr_of(&user), ptr_of(&owner), permissions)
+}
+
+#[test]
+fn encryption_through_the_c_abi() {
+    unsafe {
+        // The values the wrappers copy.
+        assert_eq!([PDFGEN_ENCRYPT_OFF, PDFGEN_ENCRYPT_AES256], [0, 1]);
+        let flags = [
+            PDFGEN_PERM_PRINT,
+            PDFGEN_PERM_MODIFY,
+            PDFGEN_PERM_COPY,
+            PDFGEN_PERM_ANNOTATE,
+            PDFGEN_PERM_FILL_FORMS,
+            PDFGEN_PERM_ACCESSIBILITY,
+            PDFGEN_PERM_ASSEMBLE,
+            PDFGEN_PERM_PRINT_HQ,
+        ];
+        assert_eq!(flags, [1, 2, 4, 8, 16, 32, 64, 128]);
+        assert_eq!(PDFGEN_PERM_ALL, 255);
+
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_text(doc, cs("Confidential (draft) \\ report").as_ptr(), 1, 16.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, cs("A (secret) title").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_CREATED, cs("2026-12-11T09:30:00Z").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_bookmark(doc, cs("Chapter (1)").as_ptr(), 1), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(doc, cs("second").as_ptr(), 0, 11.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_annotate_last(doc, PDFGEN_ANNOT_NOTE, cs("a (note)").as_ptr()), PDFGEN_OK);
+        let plain = render(doc);
+        assert!(!contains(&plain, "/Encrypt"));
+        let plain_qdf = qdf_without_ids("ffi_enc_plain.pdf", &plain, None);
+
+        // A user and an owner password, with two permissions.
+        let perms = PDFGEN_PERM_PRINT | PDFGEN_PERM_ACCESSIBILITY;
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("user pw"), Some("owner pw"), perms), PDFGEN_OK, "{}", last_error());
+        let (first, second) = (render(doc), render(doc));
+        assert_ne!(first, second, "every render draws new randomness");
+        for bytes in [&first, &second] {
+            assert!(!contains(bytes, "Confidential") && !contains(bytes, "secret"));
+            assert!(opens("ffi_enc.pdf", bytes, Some("user pw")) && opens("ffi_enc.pdf", bytes, Some("owner pw")));
+            for wrong in [None, Some("wrong"), Some("user"), Some("owner pw ")] {
+                assert!(!opens("ffi_enc.pdf", bytes, wrong), "{wrong:?} opened the file");
+            }
+            assert_eq!(qdf_without_ids("ffi_enc.pdf", bytes, Some("owner pw")), plain_qdf, "the decrypted file is not the plain one");
+        }
+        let shown = encryption_of("ffi_enc.pdf", &first, "user pw");
+        for want in [
+            "R = 6",
+            "stream encryption method: AESv3",
+            "string encryption method: AESv3",
+            "print low resolution: allowed",
+            "extract for accessibility: allowed",
+            "print high resolution: not allowed",
+            "extract for any purpose: not allowed",
+            "modify other: not allowed",
+            "modify annotations: not allowed",
+            "modify forms: not allowed",
+            "modify document assembly: not allowed",
+        ] {
+            assert!(shown.contains(want), "no {want:?} in {shown}");
+        }
+
+        // NULL user password: the empty password, which opens the file for anyone; the restrictions still apply.
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, None, Some("owner pw"), PDFGEN_PERM_PRINT), PDFGEN_OK, "{}", last_error());
+        let anyone = render(doc);
+        assert!(opens("ffi_enc_anyone.pdf", &anyone, None) && opens("ffi_enc_anyone.pdf", &anyone, Some("owner pw")));
+        assert!(!opens("ffi_enc_anyone.pdf", &anyone, Some("wrong")));
+        assert!(encryption_of("ffi_enc_anyone.pdf", &anyone, "").contains("extract for any purpose: not allowed"));
+
+        // NULL owner password: the same as the user password.
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("same pw"), None, PDFGEN_PERM_ALL), PDFGEN_OK, "{}", last_error());
+        let same = render(doc);
+        assert!(opens("ffi_enc_same.pdf", &same, Some("same pw")) && !opens("ffi_enc_same.pdf", &same, None));
+        assert!(encryption_of("ffi_enc_same.pdf", &same, "same pw").contains("P = -4"));
+        // The document now holds `same pw`, ALL. Whatever fails below leaves it so.
+        let still_same = |what: &str| {
+            let again = render(doc);
+            assert!(opens("ffi_enc_still.pdf", &again, Some("same pw")), "{what}: the settings changed");
+            assert!(encryption_of("ffi_enc_still.pdf", &again, "same pw").contains("P = -4"), "{what}: the permissions changed");
+        };
+
+        // NULL doc, whatever else is passed.
+        for level in [PDFGEN_ENCRYPT_OFF, PDFGEN_ENCRYPT_AES256, 7] {
+            assert_eq!(set_encryption(ptr::null_mut(), level, Some("u"), Some("o"), PDFGEN_PERM_ALL), PDFGEN_ERR_NULL, "level {level}");
+            assert_eq!(set_encryption(ptr::null_mut(), level, None, None, 0), PDFGEN_ERR_NULL, "level {level}");
+        }
+
+        // A password that is not UTF-8.
+        let invalid = [0xffu8, 0xfe, 0];
+        let ok_pw = cs("fine");
+        assert_eq!(pdfgen_doc_set_encryption(doc, PDFGEN_ENCRYPT_AES256, invalid.as_ptr().cast(), ok_pw.as_ptr(), PDFGEN_PERM_ALL), PDFGEN_ERR_UTF8);
+        assert_eq!(pdfgen_doc_set_encryption(doc, PDFGEN_ENCRYPT_AES256, ok_pw.as_ptr(), invalid.as_ptr().cast(), PDFGEN_PERM_ALL), PDFGEN_ERR_UTF8);
+        assert!(last_error().contains("UTF-8"), "{}", last_error());
+        still_same("invalid UTF-8");
+
+        // An unknown level, and permissions that are not a sum of the flags.
+        for level in [2, -1, 99, i32::MIN, i32::MAX] {
+            assert_eq!(set_encryption(doc, level, Some("u"), Some("o"), PDFGEN_PERM_ALL), PDFGEN_ERR_ARG, "level {level}");
+            assert!(last_error().contains("encryption level"), "{}", last_error());
+        }
+        for permissions in [256, 511, 1000, -1, i32::MIN, i32::MAX] {
+            assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("u"), Some("o"), permissions), PDFGEN_ERR_ARG, "permissions {permissions}");
+            assert!(last_error().contains("0 to 255"), "{}", last_error());
+        }
+        still_same("a bad level or permissions");
+
+        // Passwords: 127 bytes at most (bytes, not characters).
+        let (long, wide) = ("a".repeat(128), "\u{e9}".repeat(64));
+        for (user, owner) in [(Some(long.as_str()), Some("o")), (Some("u"), Some(long.as_str())), (Some(wide.as_str()), None), (None, Some(wide.as_str()))] {
+            assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, user, owner, PDFGEN_PERM_ALL), PDFGEN_ERR_ARG, "{user:?} {owner:?}");
+            assert!(last_error().contains("128 bytes"), "{}", last_error());
+        }
+        still_same("a password over 127 bytes");
+        let (max_user, max_owner) = ("a".repeat(127), format!("{}a", "\u{e9}".repeat(63)));
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some(&max_user), Some(&max_owner), PDFGEN_PERM_PRINT), PDFGEN_OK, "{}", last_error());
+        let longest = render(doc);
+        assert!(opens("ffi_enc_longest.pdf", &longest, Some(&max_user)) && opens("ffi_enc_longest.pdf", &longest, Some(&max_owner)));
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("same pw"), None, PDFGEN_PERM_ALL), PDFGEN_OK);
+
+        // What the core refuses. (a) An empty user password with nothing withheld: anyone could open the file with
+        // every right. The accessibility flag is always granted, so ALL without it is nothing withheld too.
+        let not_acc = PDFGEN_PERM_ALL & !PDFGEN_PERM_ACCESSIBILITY;
+        for (user, owner, permissions) in [
+            (None, None, PDFGEN_PERM_ALL),
+            (Some(""), Some(""), PDFGEN_PERM_ALL),
+            (None, Some("o"), PDFGEN_PERM_ALL),
+            (Some(""), Some("o"), not_acc),
+            (None, None, not_acc),
+        ] {
+            assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, user, owner, permissions), PDFGEN_ERR_CORE, "{user:?} {owner:?} {permissions}");
+            let e = last_error();
+            assert!(e.contains("user password is empty") && e.contains("not restricted") && e.contains("protect nothing"), "{e}");
+        }
+        still_same("an empty user password with every right");
+
+        // (b) Restrictions with the user as the owner: the owner NULL, empty or equal to the user, or both empty.
+        for permissions in [0, PDFGEN_PERM_PRINT, 254, PDFGEN_PERM_ACCESSIBILITY] {
+            for (user, owner, why) in [
+                (Some("u"), None, "empty, so it is the user password"),
+                (Some("u"), Some(""), "empty, so it is the user password"),
+                (Some("same pw"), Some("same pw"), "the same as the user password"),
+                (None, None, "empty, so it is the user password"),
+                (Some(""), Some(""), "empty, so it is the user password"),
+            ] {
+                assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, user, owner, permissions), PDFGEN_ERR_CORE, "{user:?} {owner:?} {permissions}");
+                let e = last_error();
+                assert!(e.contains("restricted") && e.contains(why) && e.contains("bind nobody"), "{e}");
+            }
+        }
+        still_same("restrictions with the user as the owner");
+
+        // (c) A control character (C0, DEL, C1) in either password. NUL cannot be passed: it ends the string.
+        for (user, owner) in [(Some("sw0rdfish\u{1}"), Some("o")), (Some("u"), Some("\u{7f}sw0rdfish")), (Some("u"), Some("o\u{85}")), (Some("a\nb"), None)] {
+            assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, user, owner, PDFGEN_PERM_ALL), PDFGEN_ERR_CORE, "{user:?} {owner:?}");
+            let e = last_error();
+            assert!(e.contains("control character") && e.contains("SASLprep") && !e.contains("sw0rdfish"), "{e}");
+        }
+        still_same("a control character");
+
+        // Accepted: nothing withheld with a user password alone (or an equal owner), and restricted with an empty
+        // user password and a different owner (a permissions-only file).
+        for (user, owner, permissions) in [(Some("u"), None, not_acc), (Some("u"), Some("u"), PDFGEN_PERM_ALL), (None, Some("o"), 0), (None, Some("o"), PDFGEN_PERM_PRINT)] {
+            assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, user, owner, permissions), PDFGEN_OK, "{user:?} {owner:?} {permissions}: {}", last_error());
+        }
+        // Every sum of the flags is accepted when there is an owner password.
+        for permissions in 0..=PDFGEN_PERM_ALL {
+            assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("u"), Some("o"), permissions), PDFGEN_OK, "permissions {permissions}");
+        }
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("same pw"), None, PDFGEN_PERM_ALL), PDFGEN_OK);
+
+        // A string ends at its first NUL, as everywhere in this ABI: a password cannot hold one.
+        let with_nul = b"ab\0cd\0";
+        assert_eq!(pdfgen_doc_set_encryption(doc, PDFGEN_ENCRYPT_AES256, with_nul.as_ptr().cast(), ptr::null(), PDFGEN_PERM_ALL), PDFGEN_OK);
+        let cut = render(doc);
+        assert!(opens("ffi_enc_nul.pdf", &cut, Some("ab")) && !opens("ffi_enc_nul.pdf", &cut, Some("abcd")));
+
+        // OFF clears the encryption and reads nothing else: garbage in the other arguments is fine. The file is
+        // then the plain one, byte for byte.
+        assert_eq!(pdfgen_doc_set_encryption(doc, PDFGEN_ENCRYPT_OFF, invalid.as_ptr().cast(), invalid.as_ptr().cast(), 99_999), PDFGEN_OK);
+        assert_eq!(render(doc), plain);
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_OFF, None, None, -1), PDFGEN_OK);
+        // With no encryption set, failures leave it off.
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, None, None, PDFGEN_PERM_ALL), PDFGEN_ERR_CORE);
+        assert_eq!(set_encryption(doc, 5, Some("u"), None, PDFGEN_PERM_ALL), PDFGEN_ERR_ARG);
+        assert_eq!(render(doc), plain);
+        pdfgen_doc_free(doc);
+    }
+}
+
+/// PDF/A forbids encryption: `pdfgen_doc_set_encryption` takes the settings and `pdfgen_doc_render` fails with the
+/// core's message. PDF/UA renders encrypted with any permissions.
+#[test]
+fn encryption_with_pdfa_and_pdfua_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let mut font = -1;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut font), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(doc, cs("ABC DEA").as_ptr(), font, 12.0), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_pdfa(doc, PDFGEN_PDFA_4), PDFGEN_OK);
+        let plain = render(doc);
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("u"), Some("o"), PDFGEN_PERM_ALL), PDFGEN_OK, "{}", last_error());
+        let (mut data, mut len) = (0xdead as *mut u8, 7usize);
+        assert_eq!(pdfgen_doc_render(doc, &mut data, &mut len), PDFGEN_ERR_CORE);
+        assert!(data.is_null() && len == 0);
+        let e = last_error();
+        assert!(e.contains("bad pdfa") && e.contains("encrypted") && e.contains("PDF/A forbids"), "{e}");
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_OFF, None, None, 0), PDFGEN_OK);
+        assert_eq!(render(doc), plain);
+        pdfgen_doc_free(doc);
+
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut font), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, cs("ABC report").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_LANGUAGE, cs("en-GB").as_ptr()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_pdfua(doc, PDFGEN_PDFUA_2), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_text(doc, cs("ABC DEA").as_ptr(), font, 12.0), PDFGEN_OK);
+        let plain = render(doc);
+        // PDF/UA is fine with any permissions: bit 10 is always granted, so assistive technology can read the file.
+        for permissions in [0, PDFGEN_PERM_ACCESSIBILITY, PDFGEN_PERM_ALL & !PDFGEN_PERM_ACCESSIBILITY, PDFGEN_PERM_PRINT | PDFGEN_PERM_COPY, PDFGEN_PERM_ALL] {
+            assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("u"), Some("o"), permissions), PDFGEN_OK, "{}", last_error());
+            let enc = render(doc);
+            assert!(opens("ffi_enc_ua.pdf", &enc, Some("u")), "permissions {permissions}");
+            assert!(encryption_of("ffi_enc_ua.pdf", &enc, "u").contains("extract for accessibility: allowed"), "permissions {permissions}");
+            assert_eq!(qdf_without_ids("ffi_enc_ua.pdf", &enc, Some("o")), qdf_without_ids("ffi_enc_ua_plain.pdf", &plain, None), "permissions {permissions}");
+        }
+        pdfgen_doc_free(doc);
+    }
+}

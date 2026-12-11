@@ -18,6 +18,12 @@ name = "pdfgen_core"
 
 [dependencies]
 miniz_oxide = "0.8"
+# Encryption (docs/design/encryption.md): the RustCrypto AES, CBC mode and SHA-2 crates, and the OS random source.
+# These lines build on Rust 1.63 or newer (this crate's MSRV is 1.75); getrandom 0.4 needs 1.85.
+aes = "0.8"
+cbc = "0.1"
+sha2 = { version = "0.10", default-features = false }
+getrandom = "0.3"
 
 [dev-dependencies]
 lopdf = { version = "0.42", default-features = false }

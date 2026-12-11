@@ -26,6 +26,7 @@ __all__ = [
     "PdfTable",
     "PdfaLevel",
     "PdfUaLevel",
+    "Permission",
     "native_version",
 ]
 
@@ -76,6 +77,27 @@ class PdfUaLevel(enum.IntEnum):
 
     OFF = 0  # an ordinary PDF 2.0 file (the default)
     UA2 = 2  # PDF/UA-2 (ISO 14289-2), a tagged file
+
+
+class Permission(enum.IntFlag):
+    """Rights for `PdfDocument.set_encryption`, combined with `|`. Values match the C ABI `PDFGEN_PERM_*` ids.
+
+    Each is a bit of the `/P` entry of the file: what a reader grants whoever opened it with the user password
+    (the owner password opens it with every right). They are a request that readers may honour or ignore, not
+    enforcement: the password is the protection. `ACCESSIBILITY` has NO effect: PDF 2.0 deprecates its bit and
+    requires writers to set it, so the file always grants it, and a value with and without it gives the same
+    file. Permissions are "restricted" when any of the other seven flags is missing.
+    """
+
+    PRINT = 1  # print (P bit 3)
+    MODIFY = 2  # change the content (P bit 4)
+    COPY = 4  # copy or extract text and graphics (P bit 5)
+    ANNOTATE = 8  # add or change annotations (P bit 6)
+    FILL_FORMS = 16  # fill in form fields (P bit 9)
+    ACCESSIBILITY = 32  # P bit 10: always set whatever is passed; no effect
+    ASSEMBLE = 64  # insert, rotate or delete pages (P bit 11)
+    PRINT_HQ = 128  # print a faithful copy, with PRINT (P bit 12)
+    ALL = 255  # every right (the default of `set_encryption`)
 
 
 class AnnotKind(enum.IntEnum):
@@ -590,6 +612,69 @@ class PdfDocument(_Handle):
         level_id = _enum_id(level, "PdfUaLevel", "level")
         with self._use() as h:
             _check(_n.doc_set_pdfua(h, level_id))
+        return self
+
+    def set_encryption(
+        self,
+        user_password: str | None = None,
+        owner_password: str | None = None,
+        permissions: Permission | int = Permission.ALL,
+    ) -> PdfDocument:
+        """Encrypts the file `render` writes with AES-256 (the standard security handler of ISO 32000-2,
+        revision 6): every string and stream, with a fresh random key and IVs on each render, so two renders of
+        one document differ. A document that never calls this renders as before.
+
+        `user_password` opens the file with the rights in `permissions`; `owner_password` opens it with every
+        right. A password is UTF-8 of at most 127 bytes with no control character (C0, DEL or C1). None and ""
+        are the same, no password; an empty owner password means the same as the user password. `permissions`
+        is a `Permission` set (or an int of those flags, 0 to 255) and defaults to `Permission.ALL`.
+        `Permission.ACCESSIBILITY` has no effect: PDF 2.0 requires that right, so the file always grants it, and
+        a value with and without it gives the same file. The permissions are "restricted" when any of the other
+        seven flags is missing (every flag but ACCESSIBILITY, 223, is not restricted).
+
+        A file that protects nothing is refused, with PdfError (code -4) and the reason in the message:
+
+        - the user password is empty and the permissions are not restricted: anyone could open the file with
+          every right;
+        - the permissions are restricted and the owner password is empty or equal to the user password (this
+          includes both empty): whoever opens the file as the user is also the owner, so the restrictions bind
+          nobody;
+        - a password has a control character (C0, DEL or C1): SASLprep forbids them, so a strict reader could
+          never reproduce the password. NUL is rejected here, before the call (see below).
+
+        An empty user password with a different, non-empty owner password and restricted permissions is valid:
+        anyone can open the file, only the owner can change or copy it. The same password for both with
+        unrestricted permissions is accepted too, as there is nothing to defeat.
+
+        The permissions are a request that readers may ignore: some readers and tools do not honour them, and
+        the password is the protection.
+
+        SASLprep (RFC 4013, which ISO 32000-2 asks for) is not implemented: a password is used as its UTF-8
+        bytes, so one that is not in NFC form, or that a reader maps differently, will not open there. Use
+        printable ASCII for a password that must open everywhere.
+
+        PDF/A forbids encryption: `render` raises PdfError (code -4) for a PDF/A document. A PDF/UA document is
+        encrypted with any permissions.
+
+        A password over 127 bytes, or `permissions` outside 0 to 255, raises PdfError (code -3). A refused call
+        keeps the earlier setting. A password that is neither str nor None (bytes included) raises TypeError.
+        One that contains NUL raises ValueError (a C string ends at the NUL, so the file would silently open
+        with a shorter password), and a lone surrogate raises UnicodeEncodeError, a ValueError, as for every
+        string; neither reaches the native library. `permissions` that is not an int or does not fit a C int
+        raises ValueError. `clear_encryption` switches encryption off again.
+        """
+        user = None if user_password is None else _utf8(user_password, "user_password")
+        owner = None if owner_password is None else _utf8(owner_password, "owner_password")
+        permission_bits = _enum_id(permissions, "Permission", "permissions")
+        with self._use() as h:
+            _check(_n.doc_set_encryption(h, _n.ENCRYPT_AES256, user, owner, permission_bits))
+        return self
+
+    def clear_encryption(self) -> PdfDocument:
+        """Switches encryption off: `render` writes an unencrypted file again (the default). Harmless when
+        `set_encryption` was never called."""
+        with self._use() as h:
+            _check(_n.doc_set_encryption(h, _n.ENCRYPT_OFF, None, None, 0))
         return self
 
     def heading_last(self, level: int) -> PdfDocument:

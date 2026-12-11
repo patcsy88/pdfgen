@@ -112,6 +112,9 @@ internal static partial class Native
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_set_pdfua(IntPtr doc, int level);
 
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_set_encryption(IntPtr doc, int level, IntPtr utf8UserPassword, IntPtr utf8OwnerPassword, int permissions);
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_heading_last(IntPtr doc, int level);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_alt_last(IntPtr doc, IntPtr utf8Text);

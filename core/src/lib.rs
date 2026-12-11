@@ -8,7 +8,11 @@
 //! files vendored in `core/afm/`. An added font is subset to the glyphs used and embedded, and any character
 //! it has a glyph for is written as that glyph and mapped back to Unicode for copying and searching.
 //! There is no text shaping: no kerning, ligatures, bidirectional text or complex-script support.
+//!
+//! A document can be encrypted with passwords and permissions (`Document::set_encryption`): AES-256, standard security
+//! handler revision 6. An encrypted file is different on every render, since its key, salts and IVs are random.
 
+mod crypt;
 mod fontdata;
 mod forms;
 mod html;
@@ -29,7 +33,9 @@ pub use forms::{
     AnnotKind, Field, FieldKind, MAX_ANNOTS_PER_BLOCK, MAX_ANNOT_CONTENTS_BYTES, MAX_DROPDOWN_OPTIONS, MAX_FIELD_EXPORT_BYTES, MAX_FIELD_NAME_BYTES,
     MAX_FIELD_VALUE_BYTES, MAX_OPTION_BYTES, MAX_RADIO_BUTTONS, MAX_TOOLTIP_BYTES,
 };
+pub use crypt::{Encryption, EncryptionLevel, Permissions, MAX_PASSWORD_BYTES};
 
+use crypt::Crypt;
 use fontdata::Metrics;
 use tagged::{Rec, Sk, NONE};
 use std::collections::{BTreeMap, BTreeSet};
@@ -331,6 +337,13 @@ pub enum Error {
     /// is not valid. The message starts with the line of the page (`line 12: ...`) and names the feature. The
     /// document is unchanged.
     BadHtml(String),
+    /// The passwords or permissions passed to `Document::set_encryption` would leave the file unprotected, or a
+    /// password is not usable: a password over [`MAX_PASSWORD_BYTES`] bytes or with a control character (C0, DEL
+    /// or C1, NUL included); an empty user password with permissions that are not restricted; restricted
+    /// permissions with an owner password that is empty or equal to the user password (see [`Encryption`]). The
+    /// message says which rule and why, and holds no password. `render` returns it too if the operating system
+    /// gives no random bytes for the key. (Encryption in PDF/A mode is [`Error::BadPdfa`].)
+    BadEncryption(String),
 }
 
 impl fmt::Display for Error {
@@ -355,6 +368,7 @@ impl fmt::Display for Error {
             Error::BadAnnotation(m) => write!(f, "bad annotation: {m}"),
             Error::BadField(m) => write!(f, "bad field: {m}"),
             Error::BadHtml(m) => write!(f, "bad html: {m}"),
+            Error::BadEncryption(m) => write!(f, "bad encryption: {m}"),
         }
     }
 }
@@ -1362,6 +1376,8 @@ pub struct Document {
     annots: Vec<(usize, AnnotKind, String)>,
     /// `(normalised name, font)` of [`Document::name_font`], for the CSS `font-family` of [`Document::add_html`].
     font_names: Vec<(String, FontId)>,
+    /// Set by [`Document::set_encryption`]; `render` encrypts the file with it.
+    encryption: Option<Encryption>,
 }
 
 impl Document {
@@ -1578,6 +1594,28 @@ impl Document {
     /// they fail `render` with [`Error::BadPdfUa`].
     pub fn set_pdfua(&mut self, level: Option<PdfuaLevel>) {
         self.pdfua = level;
+    }
+
+    /// The encryption `render` applies; `None` (the default) writes the file in the clear.
+    pub fn encryption(&self) -> Option<&Encryption> {
+        self.encryption.as_ref()
+    }
+
+    /// Makes `render` encrypt the file (`Some`: AES-256, standard security handler revision 6, see [`Encryption`]) or
+    /// write it in the clear (`None`, the default; a document that never calls this renders as before). Fails with
+    /// [`Error::BadEncryption`], leaving the settings as they were, for a password that is too long or has a control
+    /// character, an empty user password with unrestricted [`Permissions`], and restricted permissions whose owner
+    /// password is empty or equal to the user password (the owner is then the user, so nothing is restricted).
+    ///
+    /// `render` refuses PDF/A mode ([`Document::set_pdfa`]) with [`Error::BadPdfa`], since PDF/A forbids encryption.
+    /// PDF/UA mode ([`Document::set_pdfua`]) is fine with any permissions: [`Permissions::ACCESSIBILITY`] is always
+    /// granted, so assistive technology can always read the file. A clone keeps the encryption.
+    pub fn set_encryption(&mut self, encryption: Option<Encryption>) -> Result<(), Error> {
+        if let Some(e) = &encryption {
+            e.check()?;
+        }
+        self.encryption = encryption;
+        Ok(())
     }
 
     /// The index of the last block if it satisfies `ok`, for a role. Fails with [`Error::BadPdfUa`] if there is
@@ -1826,6 +1864,9 @@ impl Document {
     /// costs none. Everything else PDF/A-4 requires is written by `render` for every document it writes.
     fn check_pdfa(&self) -> Result<(), Error> {
         let bad = |m: String| Err(Error::BadPdfa(m));
+        if self.encryption.is_some() {
+            return bad("the document is encrypted, which PDF/A forbids (the trailer may not have an Encrypt entry); remove the encryption with set_encryption(None) or turn PDF/A off".into());
+        }
         for (i, b) in self.blocks.iter().enumerate() {
             match b {
                 Block::Text { .. } => {
@@ -1979,7 +2020,31 @@ impl Document {
     ///
     /// Fails with [`Error::BadField`] before any layout for a field that breaks a rule (see [`Field`] and
     /// [`Document::add_field`]); in PDF/A mode with [`Error::BadPdfa`] for any field.
+    ///
+    /// With [`Document::set_encryption`] the strings and streams are encrypted as they are written, so two renders of
+    /// one document differ (a fresh file key, salts and IVs each time; an unencrypted document is the same bytes
+    /// every time). Fails with [`Error::BadEncryption`] if the operating system gives no random bytes, and with
+    /// [`Error::BadPdfa`] in PDF/A mode, which forbids encryption.
     pub fn render(&self) -> Result<Vec<u8>, Error> {
+        let mut failure = None;
+        let out = self.render_with_entropy(&mut |bytes: &mut [u8]| {
+            if let Err(e) = getrandom::fill(bytes) {
+                failure.get_or_insert(e);
+                bytes.fill(0);
+            }
+        });
+        match failure {
+            Some(e) => Err(Error::BadEncryption(format!("the operating system gave no random bytes: {e}"))),
+            None => out,
+        }
+    }
+
+    /// `render` with the random bytes of an encrypted file (its key, salts and IVs) taken from `entropy`, which fills
+    /// the slice it is given. For tests that pin the randomness: a fixed source makes the output repeatable. **A
+    /// source that is not random gives a file that is not secure**, so never use this for a file that matters.
+    /// `entropy` is never called for an unencrypted document.
+    #[doc(hidden)]
+    pub fn render_with_entropy(&self, entropy: &mut dyn FnMut(&mut [u8])) -> Result<Vec<u8>, Error> {
         self.check_nav()?;
         forms::check_fields(&self.blocks, self.page.text_w(), self.page.text_h())?;
         if self.pdfa.is_some() {
@@ -2092,7 +2157,7 @@ impl Document {
             };
             lay.decorate(hf, [face(&hf.header)?, face(&hf.footer)?])?;
         }
-        lay.finish()
+        lay.finish(self.encryption.as_ref().map(|e| Crypt::new(e, entropy)))
     }
 }
 
@@ -2981,7 +3046,7 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<u8>, Error> {
+    fn finish(mut self, crypt: Option<Crypt<'_>>) -> Result<Vec<u8>, Error> {
         // Object ids: 1 catalog, 2 pages, 3..=6 fonts, 7..=10 font descriptors (PDF/A mode writes none of
         // these four faces and starts the images at 3), then images, then five objects per added font that text
         // used (Type0, CIDFont, descriptor, FontFile2, ToUnicode), then (content, page) pairs.
@@ -2999,7 +3064,7 @@ impl<'a> Layout<'a> {
             .collect();
         let first_font = first_image + self.images.iter().map(|i| 1 + i.alpha.is_some() as usize).sum::<usize>();
         let first_page = first_font + 5 * self.fonts.iter().filter(|f| f.referenced).count();
-        let mut w = Writer::new();
+        let mut w = Writer::new(crypt);
 
         let next_id = first_page + 2 * self.pages.len();
         let has_dates = !self.pdfa && self.metadata.is_some_and(|m| m.created.is_some() || m.modified.is_some());
@@ -3438,36 +3503,72 @@ fn wrap(text: &str, size: f32, max_w: f32, max_lines: usize, mut width_of: impl 
     out
 }
 
-struct Writer {
+struct Writer<'e> {
     buf: Vec<u8>,
     offsets: Vec<(usize, usize)>, // (id, offset)
+    /// Set for an encrypted file: encrypts the strings of every object and the data of every stream as it is written.
+    crypt: Option<Crypt<'e>>,
 }
 
-impl Writer {
-    fn new() -> Self {
-        Writer { buf: b"%PDF-2.0\n%\xE2\xE3\xCF\xD3\n".to_vec(), offsets: Vec::new() }
+impl<'e> Writer<'e> {
+    fn new(crypt: Option<Crypt<'e>>) -> Self {
+        Writer { buf: b"%PDF-2.0\n%\xE2\xE3\xCF\xD3\n".to_vec(), offsets: Vec::new(), crypt }
     }
 
+    /// Writes object `id`, whose text is `body`. In an encrypted file every string in `body` (literal or hex) is
+    /// written as an encrypted hex string.
     fn obj(&mut self, id: usize, body: Vec<u8>) {
+        let body = match self.crypt.as_mut() {
+            Some(c) => c.strings(body, None),
+            None => body,
+        };
+        self.put_obj(id, &body);
+    }
+
+    /// Writes object `id` as it is.
+    fn put_obj(&mut self, id: usize, body: &[u8]) {
         self.offsets.push((id, self.buf.len()));
         self.buf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
-        self.buf.extend_from_slice(&body);
+        self.buf.extend_from_slice(body);
         self.buf.extend_from_slice(b"\nendobj\n");
     }
 
+    /// Writes stream object `id`: `dict` (which holds the `/Length` of `data`) and then `data`. In an encrypted file
+    /// the strings of `dict` and the data are encrypted, and `/Length` is the length of the encrypted data.
     fn stream(&mut self, id: usize, dict: String, data: Vec<u8>) {
-        let mut body = dict.into_bytes();
-        body.extend_from_slice(b"\nstream\n");
-        body.extend_from_slice(&data);
-        body.extend_from_slice(b"\nendstream");
-        self.obj(id, body);
+        match self.crypt.as_mut() {
+            None => {
+                let mut body = dict.into_bytes();
+                body.extend_from_slice(b"\nstream\n");
+                body.extend_from_slice(&data);
+                body.extend_from_slice(b"\nendstream");
+                self.put_obj(id, &body);
+            }
+            Some(c) => {
+                let dict = c.strings(dict.into_bytes(), Some(crypt::encrypted_len(data.len())));
+                self.offsets.push((id, self.buf.len()));
+                self.buf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+                self.buf.extend_from_slice(&dict);
+                self.buf.extend_from_slice(b"\nstream\n");
+                c.encrypt_into(&mut self.buf, &data);
+                self.buf.extend_from_slice(b"\nendstream\nendobj\n");
+            }
+        }
     }
 
     /// Fails with [`Error::TooLarge`] when the objects take 10^10 bytes or more: the xref could not write their offsets.
     fn finish(mut self, info_id: Option<usize>) -> Result<Vec<u8>, Error> {
         check_file_len(self.buf.len())?;
         self.offsets.sort_unstable();
-        let n = self.offsets.last().map(|o| o.0).unwrap_or(0) + 1;
+        let mut n = self.offsets.last().map(|o| o.0).unwrap_or(0) + 1;
+        // The encryption dictionary is the object after the last one. It is written as it is: its strings are the
+        // keys and are not encrypted, and the trailer names it.
+        let mut encrypt = String::new();
+        if let Some(c) = self.crypt.take() {
+            self.put_obj(n, c.dictionary());
+            encrypt = format!(" /Encrypt {n} 0 R");
+            n += 1;
+        }
         let xref = self.buf.len();
         self.buf.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
         for (i, (id, off)) in self.offsets.iter().enumerate() {
@@ -3476,15 +3577,16 @@ impl Writer {
             self.buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
         }
         // ISO 32000-2 14.4: /ID is required in PDF 2.0, two byte strings of at least
-        // 16 bytes. Derived from the body so output stays deterministic; both halves
-        // are equal because every file is a new, unmodified document.
+        // 16 bytes. Derived from the body so output stays deterministic (an encrypted file's body holds random
+        // IVs, so its ID differs on every render); both halves are equal because every file is a new, unmodified
+        // document. The ID is never encrypted.
         let id: String = [0xcbf2_9ce4_8422_2325u64, 0x6c62_272e_07bb_0142]
             .iter()
             .map(|&seed| format!("{:016X}", fnv1a64(seed, &self.buf)))
             .collect();
         let info = info_id.map(|i| format!(" /Info {i} 0 R")).unwrap_or_default();
         self.buf.extend_from_slice(
-            format!("trailer\n<< /Size {n} /Root 1 0 R{info} /ID [<{id}> <{id}>] >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+            format!("trailer\n<< /Size {n} /Root 1 0 R{info}{encrypt} /ID [<{id}> <{id}>] >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
         );
         Ok(self.buf)
     }
@@ -3515,7 +3617,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "contiguous")]
     fn a_gap_in_the_object_ids_is_not_written_as_an_xref() {
-        let mut w = Writer::new();
+        let mut w = Writer::new(None);
         w.obj(1, b"<< >>".to_vec());
         w.obj(3, b"<< >>".to_vec());
         let _ = w.finish(None);

@@ -25,7 +25,7 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 
 - **Layout:** wrapped text, tables whose header row repeats across pages, RGB, gray, JPEG and PNG images, SVG vector
   graphics, and explicit page breaks, on A4 pages with 50 pt margins unless the page is set. The output is PDF 2.0 and byte-identical for
-  identical input.
+  identical input (an [encrypted](#encryption) file differs on every render).
 - **Fonts:** Helvetica, Helvetica-Bold, Courier and Courier-Bold in WinAnsi (ASCII and Latin-1; any other
   character is written as `?`; nothing is embedded; widths come from Adobe's AFM files), or a TrueType font
   you add: subset to the glyphs used, embedded, any Unicode character the font has is written and copyable.
@@ -44,6 +44,9 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 - **HTML and CSS** (v0.7.1): `Document::add_html` turns a strict, documented subset of HTML and CSS into the blocks
   above and rejects everything else by name and line. Images come only from `data:` URIs and nothing reads a file or
   the network. In the Rust core, the C ABI and all five wrappers (see [HTML and CSS](#html-and-css)).
+- **Encryption** (unreleased): AES-256 (PDF 2.0, standard security handler revision 6) with a user password, an owner
+  password and permission flags, in the Rust core and the C ABI; the five wrappers do not have it yet (see
+  [Encryption](#encryption)).
 - **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
   `go get github.com/patcsy88/pdfgen/go@v0.8.3` and build the native library from the same tag (see
   [Use from Go](#use-from-go)).
@@ -342,6 +345,7 @@ Other input is checked whatever the limits are:
 | Image and SVG width | finite and positive; one wider than the text area is scaled down | `Error::BadDimension` at `render` |
 | Table row | a row and the table's header must fit one page together | `Error::RowTooTall` at `render` |
 | JPEG | 8-bit baseline or progressive Huffman, gray or RGB, at most 100 Mpx, one frame header whose length matches its components, an SOS marker, no truncated segment | `Error::BadJpeg` when the JPEG is added |
+| Password (encryption) | at most 127 bytes of UTF-8 (a longer one is refused, not cut), no control character (NUL included) | `Error::BadEncryption` at `set_encryption`; C error code `-3` for the length, `-4` for a control character |
 
 ### Metadata
 
@@ -1040,6 +1044,76 @@ backgrounds, borders, margins and padding, alignment, floats, positioning, flex 
 units other than `px`, `pt`, `pc`, `mm`, `cm` and `in`, cell spans, nested tables, scripts, external resources, and
 right-to-left text or shaping.
 
+### Encryption
+
+A document can be encrypted with AES-256: the standard security handler of PDF 2.0, revision 6 (`/V 5 /R 6`, crypt
+filter `AESV3`). It is in the Rust core and the C ABI; the five wrappers do not have it yet. Design and the list of what is not
+supported: `docs/design/encryption.md`.
+
+```rust
+use pdfgen_core::{Document, Encryption, Font, Permissions};
+
+let mut doc = Document::new();
+doc.add_text("Confidential", Font::Helvetica, 12.0);
+doc.set_encryption(Some(Encryption::new("open sesame", "owner secret", Permissions::PRINT)))?;
+let pdf = doc.render()?; // another file every time: the key, salts and IVs are random
+```
+
+| Where | Set | Read |
+|---|---|---|
+| Rust | `Document::set_encryption(Option<Encryption>)` | `Document::encryption()` |
+| C ABI | `pdfgen_doc_set_encryption(doc, level, user_password, owner_password, permissions)`; `level` is `PDFGEN_ENCRYPT_OFF` (0) or `PDFGEN_ENCRYPT_AES256` (1) | none |
+
+**Passwords.** The *user password* opens the file with the permissions below; the *owner password* opens it with every
+right. An empty user password lets anyone open the file (the restrictions still apply); an empty owner password means
+the same as the user password (in C, a NULL pointer is the empty password). A password is UTF-8 of at most 127 bytes
+with no control character (C0, DEL or C1, NUL included): a longer one is an error, not cut. **Full SASLprep, which
+ISO 32000-2 asks for, is not implemented:** the bytes are used as they are, so use printable ASCII for a password that
+must open in every reader. qpdf 11.3, Ghostscript 10.00 and pdfcpu 0.16.4 open files with `café`, `中文pw`, 127-byte
+passwords and `#`, `%`, `\`, `(`, `)` and spaces; a reader that normalises a password differently from how it was
+typed would not.
+
+**Permissions** are a sum of flags, `Permissions` in Rust and `PDFGEN_PERM_*` in C (`PERM_ALL` is 255). Each is a bit of
+the `/P` entry (counted from 1); bits 1 and 2 are clear and bits 7, 8, 10 and 13 to 32 are set as ISO 32000-2 Table 22
+says. Bit 10 is set whatever is asked: PDF 2.0 deprecates it and requires a writer to set it, so `PERM_ACCESSIBILITY` has
+no effect (a value with and without it gives the same file) and 128 of the 256 values differ. The permissions are
+*restricted* when any other flag is missing.
+
+| Flag | Value | `/P` bit | Lets a reader that has the user password |
+|---|---|---|---|
+| `PERM_PRINT` | 1 | 3 | print |
+| `PERM_MODIFY` | 2 | 4 | change the content |
+| `PERM_COPY` | 4 | 5 | copy or extract text and graphics |
+| `PERM_ANNOTATE` | 8 | 6 | add or change annotations |
+| `PERM_FILL_FORMS` | 16 | 9 | fill in form fields |
+| `PERM_ACCESSIBILITY` | 32 | 10 | extract text for assistive technology: always granted, the flag changes nothing |
+| `PERM_ASSEMBLE` | 64 | 11 | insert, rotate or delete pages |
+| `PERM_PRINT_HQ` | 128 | 12 | print a faithful copy (with `PERM_PRINT`) |
+
+**Rules.** Let the *effective owner* be the owner password, or the user password if that is empty (in C, NULL).
+`set_encryption` refuses, with `Error::BadEncryption` (C: `PDFGEN_ERR_CORE`, the reason in `pdfgen_last_error()` and
+never a password; the old settings kept): an empty user password with permissions that are not restricted (anyone opens
+the file with every right, so encryption adds nothing; this includes both passwords empty with all permissions);
+restricted permissions with an effective owner equal to the user password (whoever opens the file as the user is also
+the owner, so the restrictions bind nobody; this includes both empty); a password with a control character. An empty
+user password with a different, non-empty owner password and restricted permissions is valid: anyone can open the file,
+only the owner can change or copy it. In C a level other than 0 or 1, a `permissions` outside 0 to 255 and a password over
+127 bytes are `PDFGEN_ERR_ARG`, and a password that is not UTF-8 is `PDFGEN_ERR_UTF8`. A C string ends at its first NUL, so
+a C password cannot hold one. `render` fails with `Error::BadPdfa` in PDF/A mode (PDF/A forbids encryption); PDF/UA mode
+works with any permissions, since assistive technology can always read the file. `Error::BadEncryption` is a new variant,
+so a `match` on `Error` that lists every variant needs a new arm.
+
+**Randomness.** The file key (32 bytes), the salts and the IV of every string and stream come from the operating system
+(`getrandom`) at each `render`, so two renders of one document differ and both open with the same passwords; that is the
+only non-determinism, and `render` fails with `Error::BadEncryption` if the system gives no random bytes. An unencrypted
+document renders to the same bytes as before. `Document::render_with_entropy` (hidden from the docs) takes the source as a
+closure, for tests.
+
+**What this is not.** The permissions are a request to the reader, not enforcement: qpdf 11.3 decrypts a file with the user
+password whatever they say, and Ghostscript draws a page with none. AES-CBC does not detect a changed file. The key and the
+passwords are not wiped from memory. Not supported: RC4 and AES-128, the public-key handler, an unencrypted `/Metadata`, and
+encrypting a PDF you already have.
+
 
 ## Use from .NET
 
@@ -1055,6 +1129,16 @@ doc.AddTable(table);          // copies the table; you still dispose it
 
 doc.Save("report.pdf");       // or: byte[] pdf = doc.Render();
 ```
+
+Encryption (AES-256; see [Encryption](#encryption) for what the permissions are and are not):
+
+```csharp
+doc.SetEncryption("user pw", "owner pw", PdfPermissions.Print | PdfPermissions.Copy);
+byte[] pdf = doc.Render();    // doc.ClearEncryption() switches it off again
+```
+
+`null` and `""` are the same (no password). A NUL or an unpaired surrogate in a password throws `ArgumentException`
+before the call; the refusals of the Rust API come back as `PdfException` (code -3 or -4).
 
 Failures throw `PdfException` with the native message and the C error code in
 `Code`. `PdfDocument` is not thread-safe for concurrent builds; use one per thread. `Dispose` and the
@@ -1080,6 +1164,18 @@ with PdfDocument() as doc:
 
     doc.save("report.pdf")            # or: pdf_bytes = doc.render()
 ```
+
+Encryption (AES-256; see [Encryption](#encryption) for what the permissions are and are not):
+
+```python
+from pdfgen import Permission
+
+doc.set_encryption("user pw", "owner pw", Permission.PRINT | Permission.COPY)
+pdf = doc.render()                # doc.clear_encryption() switches it off again
+```
+
+`None` and `""` are the same (no password). A NUL or a lone surrogate in a password raises `ValueError`, and `bytes`
+raises `TypeError`, before the call; the refusals of the Rust API come back as `PdfError` (code -3 or -4).
 
 Failures raise `PdfError` with the native message and the C error code in `code`.
 Arguments ctypes would silently mangle (NUL in a string, an out-of-range unsigned
@@ -1120,6 +1216,18 @@ try (PdfDocument doc = new PdfDocument()) {
 }
 ```
 
+Encryption (AES-256; see [Encryption](#encryption) for what the permissions are and are not):
+
+```java
+doc.setEncryption("user pw", "owner pw", EnumSet.of(Permission.PRINT, Permission.COPY));
+doc.setEncryption("user pw", "owner pw");                          // every permission: the user password may not be empty
+doc.setEncryption(null, "owner pw", EnumSet.of(Permission.PRINT)); // anyone opens it, only the owner may copy or change it
+doc.clearEncryption();                                             // render in the clear again
+```
+
+`null` and `""` are the same (no password). A NUL or an unpaired surrogate in a password throws
+`IllegalArgumentException` before the call; the refusals of the Rust API throw `PdfException` (code -3 or -4).
+
 Failures throw `PdfException` with the native message and the C error code in
 `code()`. Arguments the C layer would mangle (a NUL in a string, a negative value for
 an unsigned parameter) throw `IllegalArgumentException` before the call, and null
@@ -1138,7 +1246,7 @@ that flag was not tested. The build sets `maven.compiler.release` to 25, and the
 ran on JDK 25 only (Temurin in CI, Microsoft build 25.0.5.1 locally); the API is final from Java 22, but 22 to 24 are untested. On
 Debian with Microsoft's package feed: `sudo apt install msopenjdk-25 maven`.
 
-The Java tests (27) write every PDF to `java/test-output/` (git-ignored) and require
+The Java tests write every PDF to `java/test-output/` (git-ignored) and require
 `qpdf --check` to pass on each. The Arlington and content-stream checks run
 separately over that directory with the `external_pdfs` test shown under Build and
 test. `license-check.py` reads each resolved package's license from its POM and
@@ -1212,6 +1320,16 @@ if err := doc.Save("report.pdf"); err != nil { // or: pdf, err := doc.Render()
 }
 ```
 
+Encryption (AES-256; see [Encryption](#encryption) for what the permissions are and are not):
+
+```go
+err := doc.SetEncryption("user pw", "owner pw", pdfgen.PermPrint, pdfgen.PermCopy) // no permissions given means PermAll
+err = doc.ClearEncryption()                                                         // render in the clear again
+```
+
+An empty string is no password. A NUL in a password is rejected before the call; the refusals of the Rust API are
+`*pdfgen.Error` with code -3 or -4.
+
 Every method that can fail returns an `error`; check it (the example drops some for
 brevity). Native failures are `*pdfgen.Error` with the native message and the C error
 code in `Code`. A NUL in a string is rejected before the call, and a closed object
@@ -1231,7 +1349,7 @@ library on the loader path at run time, e.g. `LD_LIBRARY_PATH=target/release`.
 The tests ran on Go 1.27.4 locally, also under `-race`; CI runs Go 1.24, the `go 1.24` directive's floor, and the
 current stable release. Only Linux is declared in the cgo flags.
 
-The Go tests (28) write every PDF to `go/test-output/` (git-ignored) and require
+The Go tests write every PDF to `go/test-output/` (git-ignored) and require
 `qpdf --check` to pass on each. The Arlington and content-stream checks run
 separately over that directory with the `external_pdfs` test shown under Build and
 test.
@@ -1254,6 +1372,18 @@ doc.addTable(table);              // copies the table; you still dispose it
 
 writeFileSync('report.pdf', doc.render());   // render() returns a Buffer
 ```
+
+Encryption (AES-256; see [Encryption](#encryption) for what the permissions are and are not):
+
+```js
+import { Permission } from './node/src/index.js';
+
+doc.setEncryption('user pw', 'owner pw', Permission.Print | Permission.Copy);
+writeFileSync('secret.pdf', doc.render());   // doc.clearEncryption() switches it off again
+```
+
+`null`, `undefined` and `''` are the same (no password). A NUL, a lone surrogate or a non-string password throws
+`TypeError` before the call; the refusals of the Rust API throw `PdfError` (code -3 or -4).
 
 Failures throw `PdfError` with the native message and the C error code in `code`.
 A non-string argument, or a string containing a NUL (which the C layer would
@@ -1363,6 +1493,7 @@ pointee types are not compared.
 | `pdfgen_doc_set_limit(doc, id, value)` / `pdfgen_doc_get_limit(doc, id, &value)` | lower or read one per-document limit (`PDFGEN_LIMIT_*`) |
 | `pdfgen_doc_set_page(doc, width, height, margin_top, margin_right, margin_bottom, margin_left)` | set the page size and margins of every page, in points |
 | `pdfgen_doc_set_pdfua(doc, level)` | PDF/UA level of `render` (`PDFGEN_PDFUA_OFF`, `PDFGEN_PDFUA_2`) |
+| `pdfgen_doc_set_encryption(doc, level, user_password, owner_password, permissions)` | AES-256 encryption of `render` (`PDFGEN_ENCRYPT_OFF`, `PDFGEN_ENCRYPT_AES256`); NULL user password is the empty one, NULL owner password means the user's; `permissions` is a sum of `PDFGEN_PERM_*` (0 to 255) |
 | `pdfgen_doc_heading_last(doc, level)` / `pdfgen_doc_alt_last(doc, text)` / `pdfgen_doc_artifact_last(doc)` | role of the last block: heading 1 to 6, alternative text, decorative |
 | `pdfgen_doc_set_metadata(doc, field, value)` | set or clear (NULL or `""`) one metadata field (`PDFGEN_META_*`); the dates are ISO 8601 strings |
 | `pdfgen_doc_add_anchor(doc, name)` / `pdfgen_doc_add_bookmark(doc, title, level)` | name a place; add an outline entry for the place of the next content |
@@ -1430,6 +1561,15 @@ also a field with its field model (decision 53). Their tests read the fields bac
 values) and, where `pdfcpu` is installed, compare `pdfcpu form list`; they skip the pdfcpu step with a notice when it is
 missing. The annotation documents pass veraPDF's `ua2` profile, PDF/A-4 and both together; forms of check boxes and
 radio buttons pass `ua2` (text fields and drop-downs are refused in PDF/UA mode, see above).
+
+Encrypted files (`core/tests/encryption.rs`, `ffi/tests/ffi.rs`): qpdf decrypts each file of a corpus (every block type, every
+field and annotation kind, metadata, PDF/UA) with the user and the owner password to the same QDF as the unencrypted file,
+so every string and stream is proved to decrypt, and `qpdf --check` passes. qpdf reports revision 6, AESv3 and each of the
+128 different permission combinations as set (the accessibility flag has no effect), and pdfcpu the same bits; a wrong or missing password fails; Ghostscript opens the file
+with each password and draws page 1 to the same PNG as the unencrypted file. Ghostscript exits 0 when it cannot open a
+file and crashes (exit 139) on some wrong passwords, also for files qpdf made, so that test checks for the PNG and not the exit
+code. It skips with a notice when `gs` or `pdfcpu` is missing, and fails instead when `PDFGEN_REQUIRE_GS=1` or
+`PDFGEN_REQUIRE_PDFCPU=1`. No other reader, and no PDF viewer, was tried; veraPDF is not run on encrypted files.
 
 ### Randomised input tests
 
@@ -1510,6 +1650,7 @@ pdfcpu version
 | pdfgen (this repository) | MIT OR Apache-2.0 |
 | `miniz_oxide` 0.8.9 (Flate compression) | MIT OR Zlib OR Apache-2.0 |
 | `adler2` 2.0.1 (via `miniz_oxide`) | 0BSD OR MIT OR Apache-2.0 |
+| `aes` 0.8.4, `cbc` 0.1.2, `sha2` 0.10.9 and `getrandom` 0.3.4 (encryption), with `cipher`, `crypto-common`, `digest`, `block-buffer`, `block-padding`, `inout`, `generic-array`, `typenum`, `cpufeatures`, `cfg-if` and `libc` | MIT OR Apache-2.0 (`generic-array`: MIT); `getrandom` also needs `r-efi` (UEFI only, not built elsewhere), MIT OR Apache-2.0 OR LGPL-2.1-or-later; checked by `cargo deny` |
 | `lopdf` 0.42.0 (tests only, dev-dependency) | MIT |
 | `lopdf`'s dependencies (tests only), including `miniz_oxide` 0.9.1 | mostly MIT and/or Apache-2.0; `encoding_rs` also BSD-3-Clause and the `unicode-*` crates also Unicode-3.0; checked by `cargo deny` |
 | Arlington PDF Model TSV subset (`core/tests/arlington/`, tests only) | Apache-2.0, `LICENSE` and `NOTICE.txt` kept beside the files, source commit in `SOURCE.txt` |
