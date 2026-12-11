@@ -12,7 +12,7 @@
 
 mod common;
 
-use pdfgen_core::{AnnotKind, Block, Document, Error, Field, FieldKind, Font, Image, Link, Svg, Table};
+use pdfgen_core::{AnnotKind, Block, Document, Error, Field, FieldKind, Font, HtmlOptions, Image, Link, PdfaLevel, Svg, Table};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
 
@@ -1041,4 +1041,452 @@ fn mutated_svgs_never_panic_and_success_is_valid() {
     assert!(failures.is_empty(), "{} of {iters} inputs failed:\n{}", failures.len(), failures.join("\n"));
     assert!(accepted > iters / 10, "the mutations are too destructive: only {accepted} of {iters} were accepted");
     assert!(rejected > iters / 10, "the mutations are too gentle: only {rejected} of {iters} were rejected");
+}
+
+// ---- TrueType fonts -----------------------------------------------------------------------------------------
+
+/// The synthetic font of `tests/fonts.rs` (1152 bytes, ten tables): Latin, Cyrillic, CJK, an astral character and a
+/// composite glyph.
+const FONT: &[u8] = include_bytes!("../../ffi/tests/fixtures/pdfgen-test.ttf");
+/// Characters the fixture font maps, so an accepted mutant has to subset every glyph it kept.
+const FONT_TEXT: &str = "ABC DEA BCD ECA \u{416}\u{4E2D}\u{1F600}\u{C4}";
+
+/// `(offset, length)` of each table of the fixture, from its directory.
+fn font_tables() -> Vec<(usize, usize)> {
+    let u32_at = |p: usize| u32::from_be_bytes([FONT[p], FONT[p + 1], FONT[p + 2], FONT[p + 3]]) as usize;
+    let n = u16::from_be_bytes([FONT[4], FONT[5]]) as usize;
+    (0..n).map(|i| (u32_at(12 + 16 * i + 8), u32_at(12 + 16 * i + 12))).collect()
+}
+
+const EDGE16: [u16; 10] = [0, 1, 2, 3, 0x100, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF, 0x0A00];
+const EDGE32: [u32; 8] = [0, 1, 0x7FFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0xFFFF_FFF0, 1152];
+
+fn put(b: &mut [u8], at: usize, v: &[u8]) {
+    for (k, x) in v.iter().enumerate() {
+        if let Some(slot) = b.get_mut(at + k) {
+            *slot = *x;
+        }
+    }
+}
+
+/// One to three changes. Most set a field inside a table to an edge value, so the directory stays valid and the
+/// parser reaches the table; the rest damage the directory, flip bytes, cut the file or add junk.
+fn mutate_font(r: &mut Rng, b: &mut Vec<u8>, tables: &[(usize, usize)]) {
+    for _ in 0..1 + r.below(3) {
+        match r.below(10) {
+            0..=5 => {
+                let &(off, len) = r.pick(tables);
+                let at = off + r.below(len.max(1) as u64) as usize;
+                if r.chance(60) {
+                    let v = if r.chance(70) { *r.pick(&EDGE16) } else { r.below(65536) as u16 };
+                    put(b, at, &v.to_be_bytes());
+                } else {
+                    let v = if r.chance(70) { *r.pick(&EDGE32) } else { r.next() as u32 };
+                    put(b, at, &v.to_be_bytes());
+                }
+            }
+            6 => {
+                let rec = 12 + 16 * r.below(tables.len() as u64) as usize;
+                let v = if r.chance(50) { *r.pick(&EDGE32) } else { r.below(1300) as u32 };
+                put(b, rec + 8 + 4 * r.below(2) as usize, &v.to_be_bytes());
+            }
+            7 => {
+                for _ in 0..1 + r.below(4) {
+                    let at = r.below(b.len() as u64) as usize;
+                    b[at] = r.below(256) as u8;
+                }
+            }
+            8 => {
+                let at = r.below(b.len() as u64) as usize;
+                b.truncate(at.max(1));
+            }
+            _ => {
+                let at = r.below(b.len() as u64 + 1) as usize;
+                let junk: Vec<u8> = (0..1 + r.below(8)).map(|_| r.below(256) as u8).collect();
+                b.splice(at..at, junk);
+            }
+        }
+    }
+}
+
+/// Where `b` differs from the fixture, for a failure message: the length and up to 16 `offset:old->new`.
+fn font_diff(b: &[u8]) -> String {
+    let diffs: Vec<String> =
+        b.iter().zip(FONT).enumerate().filter(|(_, (x, y))| x != y).take(16).map(|(i, (x, y))| format!("{i}:{y:02x}->{x:02x}")).collect();
+    format!("len={} diffs=[{}]", b.len(), diffs.join(" "))
+}
+
+#[test]
+fn mutated_fonts_never_panic_and_subset_validly() {
+    let seed = env_u64("PDFGEN_FUZZ_SEED", 1);
+    let iters = env_u64("PDFGEN_FUZZ_ITERS", 300) * 10;
+    let tables = font_tables();
+    let (mut accepted, mut rejected, mut rendered) = (0u64, 0u64, 0u64);
+    let mut failures: Vec<String> = Vec::new();
+    for i in 0..iters {
+        let mut r = Rng(seed ^ 0xF047_0000_0000_0000u64.wrapping_add(i.wrapping_mul(0x9E37_79B9)));
+        let mut b = FONT.to_vec();
+        mutate_font(&mut r, &mut b, &tables);
+        let ctx = format!("seed={seed} iter={i} {}", font_diff(&b));
+        let mut d = Document::new();
+        let id = match catch_unwind(AssertUnwindSafe(|| d.add_font(b.clone()))) {
+            Err(_) => {
+                failures.push(format!("{ctx}: add_font panicked"));
+                continue;
+            }
+            Ok(Err(Error::BadFont(_))) => {
+                rejected += 1;
+                continue;
+            }
+            Ok(Err(e)) => {
+                failures.push(format!("{ctx}: undocumented error {e:?}"));
+                continue;
+            }
+            Ok(Ok(id)) => id,
+        };
+        accepted += 1;
+        d.add_text(FONT_TEXT, id, 12.0);
+        if r.chance(30) {
+            let row = vec![FONT_TEXT.to_string(), "\u{416}".to_string()];
+            let t = Table { column_widths: vec![90.0, 60.0], header: Some(vec!["AB".into(), "C".into()]), rows: vec![row; 3], font_size: 10.0 };
+            d.add_table_with_font(t, id);
+        }
+        let pdfa = r.chance(25);
+        if pdfa {
+            d.set_pdfa(Some(PdfaLevel::A4));
+        }
+        match catch_unwind(AssertUnwindSafe(|| d.render())) {
+            Err(_) => failures.push(format!("{ctx}: render panicked")),
+            // A font that parsed but whose glyphs cannot be subset, or PDF/A text it cannot draw, is refused here.
+            Ok(Err(Error::BadFont(_) | Error::BadPdfa(_) | Error::TooLarge(_) | Error::BadTable(_) | Error::RowTooTall | Error::BadDimension(_))) => {}
+            Ok(Err(e)) => failures.push(format!("{ctx}: undocumented render error {e:?}")),
+            Ok(Ok(bytes)) => {
+                rendered += 1;
+                if rendered % 4 == 1 {
+                    let mut errs = check_rendered(&bytes, rendered, &format!("font{seed}"));
+                    // The vendored Arlington model has no `ArrayOfOutputIntents`, which every PDF/A file links to, so
+                    // the profile it points at is never reached.
+                    if pdfa {
+                        errs.retain(|e| !e.contains("ArrayOfOutputIntents") && !e.contains("is not reachable from the trailer"));
+                    }
+                    if !errs.is_empty() {
+                        failures.push(format!("{ctx}: {} violation(s), first: {}", errs.len(), errs[0]));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("fuzz fonts: seed={seed} iters={iters} accepted={accepted} rejected={rejected} rendered={rendered} failed={}", failures.len());
+    assert!(failures.is_empty(), "{} of {iters} fonts failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(accepted > iters / 10, "the mutations are too destructive: only {accepted} of {iters} fonts were accepted");
+    assert!(rejected > iters / 10, "the mutations are too gentle: only {rejected} of {iters} fonts were rejected");
+    assert!(rendered > 0, "no accepted font rendered");
+}
+
+// ---- HTML, CSS and data: URIs ---------------------------------------------------------------------------------
+
+/// Pages that between them use every element and CSS property the adapter has: what the mutations start from.
+const HTML_SEEDS: [&str; 11] = [
+    "<h1>Title</h1><p>One two three</p><p><b>bold paragraph</b></p><h2>Sub</h2><p><i>italic</i></p>",
+    "<ul><li>a</li><li>b</li></ul><ol><li>1</li><li>2</li><li>3</li></ol>",
+    "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></tbody></table>",
+    "<style>.x{font-size:20px} #i{font-weight:bold} h1,h2{page-break-before:always} td{width:50px}</style><div><p class=\"x\">a</p><p id=\"i\">b</p></div><h1>c</h1><table><tr><td>t</td></tr></table>",
+    "<p><a href=\"https://example.com/a?b=c&amp;d=e\">x</a></p><p><a href=\"#t\">y</a></p><h2 id=\"t\">target</h2>",
+    "<pre>  keep\n\tspaces</pre><blockquote><p>quoted</p></blockquote><hr><p>line<br>break</p>",
+    "<p><input type=\"text\" name=\"n\" value=\"v\"></p><p><input type=\"checkbox\" name=\"c\" checked></p><p><select name=\"s\"><option value=\"One\" selected>One</option><option>Two</option></select></p><p><textarea name=\"t\">x</textarea></p>",
+    "<svg viewBox=\"0 0 20 20\" style=\"width:100px\"><circle cx=\"10\" cy=\"10\" r=\"8\" fill=\"blue\"/><path d=\"M0 0L20 20\" stroke=\"red\"/></svg>",
+    "<html lang=\"en\"><head><title>T</title><meta charset=\"utf-8\"></head><body><h1>x</h1><p>y</p></body></html>",
+    "<p style=\"page-break-before:always\">a</p><p style=\"break-after:page\">b</p><p style=\"font-size:14pt;font-weight:bold;display:block\">s</p><p style=\"display:none\">h</p>",
+    "<h1>a</h1><h2>b</h2><h3>c</h3><p style=\"font-family:sans-serif\">m</p><p style=\"font-family:monospace;font-size:8pt\">m</p>",
+];
+
+const HTML_JUNK: [&str; 56] = [
+    "<", ">", "</", "/>", "&", "&#", "&#x", "&#0;", "&#x110000;", "&#xD800;", "&amp", "\"", "'", "=", "{", "}", ";", ":", "!important", "/*", "*/", "<!--",
+    "-->", "<![CDATA[", "\0", "\u{ffff}", "\u{202e}", "\u{1f600}", "\r", "\u{c}", "1e999", "-0", "99999999999999999999", "0.0000001", "100%", "calc(1px+1px)",
+    "url(x)", "@import", "@media print{p{}}", "\\", "\\0 ", "*", "p,p,p", "a b c d e f g h", ":not(p)", "[a]", "[a=b]", "+", "~", "<br/>", "</p>",
+    "</table>", "<tr>", "<svg>", "\u{a0}", "\t",
+];
+
+/// Edge values for a number in a page.
+const HTML_NUMBERS: [&str; 9] = ["0", "1e999", "-1", "99999999999999999999", "0.00001", "4294967296", "65536", "255", "256"];
+
+/// Text that is safe between any two tags.
+const HTML_TEXT_JUNK: [&str; 11] = ["\u{ffff}", "\u{202e}", "\u{1f600}", "\r", "\u{c}", "\t", "\u{a0}", "&amp;", "&#x1F600;", "&#65;", "  \n  "];
+
+/// Keyword swaps for the CSS of the seeds.
+const HTML_SWAPS: [(&str, &str); 10] = [
+    ("bold", "normal"),
+    ("bold", "900"),
+    ("bold", "BOLD"),
+    ("sans-serif", "monospace"),
+    ("sans-serif", "Arial"),
+    ("monospace", "'nope'"),
+    ("always", "avoid"),
+    ("always", "left"),
+    ("block", "none"),
+    ("pt", "px"),
+];
+
+/// One to three changes to `s`. Half the pages get changes that keep them well-formed (a number, text between tags,
+/// a keyword, the page repeated), so most of them reach layout; the rest get any damage: junk spliced in, a slice cut
+/// or repeated (which can nest past the depth cap), a byte replaced, or the page cut off.
+fn mutate_html(r: &mut Rng, s: &str) -> String {
+    let mut b = s.as_bytes().to_vec();
+    let gentle = r.chance(50);
+    let mut repeated = false;
+    for _ in 0..1 + r.below(3) {
+        let at = if b.is_empty() { 0 } else { r.below(b.len() as u64) as usize };
+        if gentle {
+            match r.below(5) {
+                0 | 1 => {
+                    if let Some(p) = (0..b.len()).map(|k| (at + k) % b.len()).find(|&p| b[p].is_ascii_digit()) {
+                        let end = (p..b.len()).find(|&q| !b[q].is_ascii_digit()).unwrap_or(b.len());
+                        b.splice(p..end, r.pick(&HTML_NUMBERS).bytes());
+                    }
+                }
+                2 => {
+                    let after: Vec<usize> = (0..b.len()).filter(|&p| b[p] == b'>').map(|p| p + 1).collect();
+                    if !after.is_empty() {
+                        let p = *r.pick(&after);
+                        b.splice(p..p, r.pick(&HTML_TEXT_JUNK).bytes());
+                    }
+                }
+                3 => {
+                    let (from, to) = *r.pick(&HTML_SWAPS);
+                    b = String::from_utf8_lossy(&b).replacen(from, to, 1).into_bytes();
+                }
+                _ => {
+                    if !repeated && b.len() < 4096 {
+                        b = b.repeat(2 + r.below(40) as usize);
+                        repeated = true;
+                    }
+                }
+            }
+            continue;
+        }
+        match r.below(9) {
+            0..=2 => {
+                let junk = r.pick(&HTML_JUNK).as_bytes().to_vec();
+                b.splice(at..at, junk);
+            }
+            3 => {
+                if let Some(p) = (0..b.len()).map(|k| (at + k) % b.len()).find(|&p| b[p].is_ascii_digit()) {
+                    let end = (p..b.len()).find(|&q| !b[q].is_ascii_digit()).unwrap_or(b.len());
+                    b.splice(p..end, r.pick(&HTML_NUMBERS).bytes());
+                }
+            }
+            4 => {
+                let end = (at + 1 + r.below(40) as usize).min(b.len());
+                b.drain(at..end);
+            }
+            5 => {
+                let end = (at + 1 + r.below(120) as usize).min(b.len());
+                let piece = b[at..end].to_vec();
+                let copies = if r.chance(20) { 2 + r.below(90) as usize } else { 1 };
+                let to = r.below(b.len() as u64 + 1) as usize;
+                let all: Vec<u8> = (0..copies).flat_map(|_| piece.iter().copied()).collect();
+                b.splice(to..to, all);
+            }
+            6 => b.truncate(at),
+            7 => {
+                if !b.is_empty() {
+                    b[at] = 0x20 + r.below(95) as u8;
+                }
+            }
+            _ => {
+                let n = 1 + r.below(80) as usize;
+                let open: Vec<u8> = "<div>".repeat(n).into_bytes();
+                let close: Vec<u8> = "</div>".repeat(n).into_bytes();
+                let end = (at + r.below(200) as usize).min(b.len());
+                b.splice(end..end, close);
+                b.splice(at..at, open);
+            }
+        }
+    }
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        s.push(A[(n >> 18) as usize & 63] as char);
+        s.push(A[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+enum Html {
+    Accepted,
+    Rejected(String),
+    RenderError,
+}
+
+/// Adds `html` to a copy of `base` and checks what the documentation promises. `add_html` fails only with `BadHtml`,
+/// whose message names a line, and a refused page leaves the document as it was. An accepted page renders to a file
+/// that passes the Arlington and content-stream checks (every 4th) and `qpdf --check` (every 20th, when `qpdf` is
+/// true), or fails with an `Error`; it never panics, and nothing takes more than 10 seconds.
+fn html_case(base: &Document, html: &str, opts: &HtmlOptions, n: u64, tag: &str, qpdf: bool) -> Result<Html, String> {
+    let started = std::time::Instant::now();
+    let mut d = base.clone();
+    match catch_unwind(AssertUnwindSafe(|| d.add_html(html, opts))) {
+        Err(_) => return Err("add_html panicked".into()),
+        Ok(Err(Error::BadHtml(m))) => {
+            if !m.starts_with("line ") {
+                return Err(format!("the message has no line number: {m}"));
+            }
+            if d.render().ok() != base.clone().render().ok() {
+                return Err("a refused page changed the document".into());
+            }
+            return Ok(Html::Rejected(m));
+        }
+        Ok(Err(e)) => return Err(format!("undocumented error {e:?}")),
+        Ok(Ok(())) => {}
+    }
+    let out = match catch_unwind(AssertUnwindSafe(|| d.render())) {
+        Err(_) => Err("render panicked".to_string()),
+        Ok(Err(_)) => Ok(Html::RenderError),
+        Ok(Ok(bytes)) => {
+            let mut errs = Vec::new();
+            if n % 4 == 1 {
+                errs.extend(common::arlington_errors(&bytes));
+                errs.extend(common::content::content_errors(&bytes));
+            }
+            if qpdf && n % QPDF_EVERY == 0 {
+                if let Err(e) = qpdf_check(&bytes, &format!("{tag}-{n}")) {
+                    errs.push(format!("qpdf --check failed: {}", e.trim()));
+                }
+            }
+            if errs.is_empty() {
+                Ok(Html::Accepted)
+            } else {
+                Err(format!("{} violation(s), first: {}", errs.len(), errs[0]))
+            }
+        }
+    };
+    if started.elapsed().as_secs() > 10 {
+        return Err(format!("took {:?}", started.elapsed()));
+    }
+    out
+}
+
+#[test]
+fn the_html_seeds_are_accepted_and_render() {
+    for (k, s) in HTML_SEEDS.iter().enumerate() {
+        let r = html_case(&Document::new(), s, &HtmlOptions::default(), k as u64 * 2 + 1, "seed", true);
+        let why = match &r {
+            Ok(Html::Accepted) => String::new(),
+            Ok(Html::Rejected(m)) => format!("refused: {m}"),
+            Ok(Html::RenderError) => "render failed".to_string(),
+            Err(m) => m.clone(),
+        };
+        assert!(why.is_empty(), "seed {k} is not a valid page for the adapter: {why}");
+    }
+}
+
+#[test]
+fn mutated_html_and_css_never_panic_and_refusals_name_a_line() {
+    let seed = env_u64("PDFGEN_FUZZ_SEED", 1);
+    let iters = env_u64("PDFGEN_FUZZ_ITERS", 300) * 10;
+    let (mut accepted, mut rejected, mut render_err) = (0u64, 0u64, 0u64);
+    let mut failures: Vec<String> = Vec::new();
+    for i in 0..iters {
+        let mut r = Rng(seed ^ 0x4854_4D4C_0000_0000u64.wrapping_add(i.wrapping_mul(0x9E37_79B9)));
+        let mut page = r.pick(&HTML_SEEDS).to_string();
+        if r.chance(50) {
+            page.push_str(r.pick(&HTML_SEEDS));
+        }
+        if r.chance(15) {
+            page.push_str(&format!("<img src=\"data:image/png;base64,{}\" alt=\"p\">", base64_encode(&png_bytes(&mut r))));
+        }
+        let page = mutate_html(&mut r, &page);
+        let mut base = Document::new();
+        if r.chance(30) {
+            base.add_text("before", Font::Helvetica, 12.0);
+        }
+        let mut opts = HtmlOptions::default();
+        opts.bookmarks = r.chance(30);
+        let ctx = format!("seed={seed} iter={i} html={page:?}");
+        match html_case(&base, &page, &opts, i, &format!("html{seed}"), true) {
+            Ok(Html::Accepted) => accepted += 1,
+            Ok(Html::Rejected(_)) => rejected += 1,
+            Ok(Html::RenderError) => render_err += 1,
+            Err(m) => failures.push(format!("{ctx}: {m}")),
+        }
+    }
+    eprintln!("fuzz html: seed={seed} iters={iters} accepted={accepted} rejected={rejected} render_errors={render_err} failed={}", failures.len());
+    assert!(failures.is_empty(), "{} of {iters} pages failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(accepted > iters / 10, "the mutations are too destructive: only {accepted} of {iters} pages were accepted");
+    assert!(rejected > iters / 10, "the mutations are too gentle: only {rejected} of {iters} pages were rejected");
+}
+
+/// `data` with every byte but letters, digits and `-_.~` as `%XX`.
+fn percent_encode(data: &[u8]) -> String {
+    let mut s = String::new();
+    for &b in data {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
+}
+
+#[test]
+fn hostile_data_uris_never_panic_and_refusals_name_a_line() {
+    let seed = env_u64("PDFGEN_FUZZ_SEED", 1);
+    let iters = env_u64("PDFGEN_FUZZ_ITERS", 300) * 5;
+    let (mut accepted, mut rejected, mut render_err) = (0u64, 0u64, 0u64);
+    let mut failures: Vec<String> = Vec::new();
+    const MEDIA: [&str; 9] =
+        ["image/png", "image/jpeg", "image/svg+xml", "IMAGE/PNG", "image/gif", "", "image/png;charset=utf-8", "image/png;foo=bar", "text/html"];
+    for i in 0..iters {
+        let mut r = Rng(seed ^ 0xDA7A_0000_0000_0000u64.wrapping_add(i.wrapping_mul(0x9E37_79B9)));
+        let (payload, fake_jpeg, own) = match r.below(3) {
+            0 => (png_bytes(&mut r), false, "image/png"),
+            1 => (jpeg(*r.pick(&[0xC0u8, 0xC2]), 1 + r.below(200) as u16, 1 + r.below(200) as u16, *r.pick(&[1u8, 3])), true, "image/jpeg"),
+            _ => (svg_source(&mut r, false).into_bytes(), false, "image/svg+xml"),
+        };
+        // Mostly the media type that fits the payload, so the damage below is what decides most outcomes.
+        let media = if r.chance(75) { own } else { *r.pick(&MEDIA) };
+        let as_base64 = !media.starts_with("image/svg") || r.chance(50);
+        let mut text = if as_base64 { base64_encode(&payload) } else { percent_encode(&payload) };
+        // Damage the encoded text in half of the URIs: padding, characters outside the alphabet, white space, a cut end.
+        for _ in 0..if r.chance(50) { 1 + r.below(2) } else { 0 } {
+            let mut t: Vec<char> = text.chars().collect();
+            let at = if t.is_empty() { 0 } else { r.below(t.len() as u64) as usize };
+            match r.below(6) {
+                0 => t.insert(at, *r.pick(&['=', '+', '/', ' ', '\n', '\t', '%', '!', '-', '_', '"', '\0', '\u{e9}'])),
+                1 => {
+                    if at < t.len() {
+                        t.remove(at);
+                    }
+                }
+                2 => t.truncate(at),
+                3 => t.extend(std::iter::repeat('=').take(1 + r.below(4) as usize)),
+                4 => t.insert(at, '='),
+                _ => t.extend("%zz".chars()),
+            }
+            text = t.into_iter().collect();
+        }
+        let params = if as_base64 && r.chance(95) { ";base64" } else { "" };
+        let src = format!("data:{media}{params},{text}");
+        let page = format!("<p>a</p><img src=\"{src}\" alt=\"x\"><p>b</p>");
+        let shown: String = src.chars().take(200).collect();
+        let ctx = format!("seed={seed} iter={i} src={shown:?}");
+        match html_case(&Document::new(), &page, &HtmlOptions::default(), i, &format!("uri{seed}"), !fake_jpeg) {
+            Ok(Html::Accepted) => accepted += 1,
+            Ok(Html::Rejected(_)) => rejected += 1,
+            Ok(Html::RenderError) => render_err += 1,
+            Err(m) => failures.push(format!("{ctx}: {m}")),
+        }
+    }
+    eprintln!("fuzz data uris: seed={seed} iters={iters} accepted={accepted} rejected={rejected} render_errors={render_err} failed={}", failures.len());
+    assert!(failures.is_empty(), "{} of {iters} URIs failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(accepted > iters / 20, "only {accepted} of {iters} URIs were accepted; the damage is too heavy");
+    assert!(rejected > iters / 4, "only {rejected} of {iters} URIs were rejected; the damage is too light");
 }
