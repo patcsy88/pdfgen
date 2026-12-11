@@ -28,6 +28,7 @@ Run from the repo root. Wrapper tests need `cargo build --release -p ffi` first,
 | .NET | `cd dotnet && dotnet test` |
 | NuGet lock | `dotnet restore dotnet --locked-mode` |
 | npm and NuGet advisories | `cd node && npm audit`; `dotnet list dotnet package --vulnerable --include-transitive` |
+| Install the pinned qpdf (CI on Linux arm64, macOS and Windows) | `python3 tools/install-qpdf.py --dest DIR`, then put the printed `bin` directory on PATH |
 
 Run only the check that covers your change, not every one of them.
 

@@ -6,6 +6,11 @@
 //! version, so the test asks cargo for the artifact path (`cargo build -p ffi --message-format=json`).
 //! It builds the profile the test itself was built with, judged by `debug_assertions`; a custom profile
 //! that changes that setting would pick the other one.
+//!
+//! Compiled out on Windows: the compile line is the Unix one (`cc`, `-Wl,-rpath`, `libpdfgen_ffi.so`), so nothing here
+//! checks that the header builds under MSVC.
+
+#![cfg(not(windows))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

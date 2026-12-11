@@ -241,3 +241,78 @@ jobs:
       - run: PDFGEN_CHECK_DIR=go/test-output cargo test -p pdfgen-core --test external_pdfs --locked
       - run: ./license-check.sh
         working-directory: go
+
+  platforms:
+    # The jobs above run on x64 Linux only. This one builds the native library and runs the wrappers on the other
+    # platforms the loaders name: Linux arm64, macOS (Apple silicon and Intel) and Windows (x64 and arm64), so
+    # the `.dylib` and `.dll` branches of each loader run, not only the `.so` one. The runners carry no qpdf, so every
+    # platform installs the same pinned release (tools/install-qpdf.py checks its SHA-256).
+    name: Native library and wrappers (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-arm64, os: ubuntu-24.04-arm, lib: libpdfgen_ffi.so }
+          - { name: macos-arm64, os: macos-latest, lib: libpdfgen_ffi.dylib }
+          - { name: macos-x64, os: macos-15-intel, lib: libpdfgen_ffi.dylib }
+          - { name: windows-x64, os: windows-latest, lib: pdfgen_ffi.dll }
+          - { name: windows-arm64, os: windows-11-arm, lib: pdfgen_ffi.dll }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install qpdf (pinned release, SHA-256 verified)
+        run: python tools/install-qpdf.py --dest "$RUNNER_TEMP/qpdf" >> "$GITHUB_PATH"
+      - name: Check the tools
+        run: |
+          qpdf --version
+          rustc --version
+          cargo --version
+      - name: Build the native library
+        run: |
+          cargo build --release --locked -p ffi
+          ls -l "target/release/${{ matrix.lib }}"
+      - name: C ABI tests
+        run: cargo test --release --locked -p ffi
+      - name: Python wrapper
+        run: python -W error -m unittest discover -s tests
+        working-directory: python
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Node.js wrapper
+        run: npm ci && npm test
+        working-directory: node
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: .NET wrapper
+        run: dotnet test dotnet/ -p:RestoreLockedMode=true
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Java wrapper
+        run: mvn -B -Dpdfgen.lib="${{ github.workspace }}/target/release/${{ matrix.lib }}" test
+        working-directory: java
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: runner.os != 'Windows'
+        with:
+          go-version: stable
+          cache: false
+      - name: Go wrapper
+        # Not on Windows yet: the cgo preamble has no windows line, because cgo there needs a MinGW import library and
+        # the Windows library is built for the MSVC target.
+        if: runner.os != 'Windows'
+        run: go test -race -count=1 ./...
+        working-directory: go
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
