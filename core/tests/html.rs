@@ -257,6 +257,32 @@ fn the_bookmark_level_continues_from_the_bookmarks_the_document_already_has() {
 }
 
 #[test]
+fn the_bookmark_level_is_found_past_pages_that_add_no_bookmark() {
+    // The last bookmark of the document is looked up at the first heading that gets one, not when a page starts: pages
+    // without a heading (or added without the option) in between must not hide it, nor change what it finds.
+    let mut d = Document::new();
+    d.add_bookmark("Existing", 1).add_bookmark("Deeper", 2);
+    d.add_html("<p>one</p>", &opts(true)).unwrap();
+    d.add_html("<h1>not bookmarked</h1>", &opts(false)).unwrap();
+    d.add_html("<p>two</p>", &opts(true)).unwrap();
+    d.add_html("<h4>Added</h4><h4>Again</h4>", &opts(true)).unwrap();
+    let mut h = Document::new();
+    h.add_bookmark("Existing", 1).add_bookmark("Deeper", 2);
+    text(&mut h, "one", Font::Helvetica, 12.0);
+    text(&mut h, "not bookmarked", Font::HelveticaBold, 24.0);
+    h.heading_last(1).unwrap();
+    text(&mut h, "two", Font::Helvetica, 12.0);
+    // h4 after a level 2 bookmark is raised to 3, and the next h4 after that to 4.
+    h.add_bookmark("Added", 3);
+    text(&mut h, "Added", Font::HelveticaBold, 14.0);
+    h.heading_last(4).unwrap();
+    h.add_bookmark("Again", 4);
+    text(&mut h, "Again", Font::HelveticaBold, 14.0);
+    h.heading_last(4).unwrap();
+    assert_eq!(pdf(&d), pdf(&h));
+}
+
+#[test]
 fn a_bookmark_title_is_the_heading_on_one_line() {
     let mut d = Document::new();
     d.add_html("<h1>Two<br>lines</h1>", &opts(true)).unwrap();
