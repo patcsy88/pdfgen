@@ -74,6 +74,8 @@ jobs:
         run: python3 tools/version-check.py
       - name: core/src/fontdata.rs is what tools/gen_fontdata.py generates from core/afm/
         run: python3 tools/gen_fontdata.py --check
+      - name: Every accepted risk is still within its review date
+        run: python3 tools/review-dates.py deny.toml java/advisories-accepted.txt
       - name: The release tag matches that version
         if: github.ref_type == 'tag'
         env:
@@ -107,6 +109,19 @@ jobs:
             echo "::error::the restore created or changed files under dotnet/; commit the packages.lock.json files"
             exit 1
           fi
+      - name: No NuGet package, direct or transitive, has a known vulnerability
+        # `dotnet list package --vulnerable` exits 0 either way, so the output is read: each of the two projects must say
+        # it has none, which also fails the step when the vulnerability feed could not be reached.
+        run: |
+          dotnet list dotnet/ package --vulnerable --include-transitive 2>&1 | tee "$RUNNER_TEMP/nuget-vulnerable.txt"
+          if grep -q 'has the following vulnerable packages' "$RUNNER_TEMP/nuget-vulnerable.txt"; then
+            echo "::error::a NuGet package has a known vulnerability"
+            exit 1
+          fi
+          if [ "$(grep -c 'has no vulnerable packages' "$RUNNER_TEMP/nuget-vulnerable.txt")" != 2 ]; then
+            echo "::error::the vulnerability check did not report on both projects"
+            exit 1
+          fi
       - run: dotnet test dotnet/ --no-restore
       - run: PDFGEN_CHECK_DIR=dotnet/PdfGen.Tests/bin/Debug/net10.0 cargo test -p pdfgen-core --test external_pdfs --locked
 
@@ -133,6 +148,10 @@ jobs:
         working-directory: node
       - run: PDFGEN_CHECK_DIR=node/test-output cargo test -p pdfgen-core --test external_pdfs --locked
       - run: npm run license-check
+        working-directory: node
+      - name: No npm package, dev or not, has a known vulnerability
+        if: matrix.node == 24
+        run: npm audit --audit-level=low
         working-directory: node
 
   python:
@@ -182,6 +201,10 @@ jobs:
         working-directory: java
       - name: Every jar the build downloaded matches java/maven.lock
         run: python3 dependency-lock.py --repo ${{ runner.temp }}/m2
+        working-directory: java
+      - name: No locked jar has an advisory that is not accepted, and every acceptance is in date
+        # They are build tools, not part of the jar: advisories-accepted.txt says why each is accepted.
+        run: python3 advisory-check.py
         working-directory: java
 
   go:

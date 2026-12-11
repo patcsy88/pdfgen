@@ -21,9 +21,12 @@ Run from the repo root. Wrapper tests need `cargo build --release -p ffi` first,
 | Python | `cd python && python3 -W error -m unittest discover -s tests` |
 | Java | `cd java && mvn -B test` |
 | Maven jar lock | `cd java && python3 dependency-lock.py` |
+| Maven jar advisories (OSV, needs the network) | `cd java && python3 advisory-check.py` |
+| Accepted risks are in date | `python3 tools/review-dates.py deny.toml java/advisories-accepted.txt` |
 | Go | `cd go && LD_LIBRARY_PATH=../target/release go test -race -count=1 ./...` |
 | .NET | `cd dotnet && dotnet test` |
 | NuGet lock | `dotnet restore dotnet --locked-mode` |
+| npm and NuGet advisories | `cd node && npm audit`; `dotnet list dotnet package --vulnerable --include-transitive` |
 
 Run only the check that covers your change, not every one of them.
 

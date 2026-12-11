@@ -15,7 +15,17 @@ Include the version, the wrapper (or the C ABI) you call it through, and the sma
 JPEG, SVG, HTML or font bytes, or the call sequence. Say what happens: a crash, memory use beyond the documented
 limits, or PDF output that carries something it should not.
 
-No response time is promised.
+## What to expect
+
+There is one maintainer, so these are targets, not guarantees:
+
+- an acknowledgement within 5 working days;
+- an assessment (a vulnerability, not one, or a question back to you) within 14 days;
+- for a confirmed vulnerability, a fix or a date for it within 30 days, sooner for memory-unsafe behaviour in the C ABI.
+
+A fix ships in a new release together with a GitHub security advisory that names the affected versions and credits you
+(say so if you would rather not be named). Please keep the report private until that advisory is published. If you have
+heard nothing after 14 days, add a comment to your advisory.
 
 ## What counts
 
@@ -30,3 +40,11 @@ No response time is promised.
 - Which library file gets loaded when the caller controls `PDFGEN_LIB`, the loader path (`LD_LIBRARY_PATH`, `PATH`)
   or the Go linker flags: that belongs to the host process and its environment.
 - Which untrusted input a host passes to pdfgen in the first place.
+
+## Dependencies
+
+CI checks every dependency against its ecosystem's advisory database on each push: `cargo deny` for the Rust crates
+(advisories, unmaintained and unsound crates, licences, sources), `npm audit`, `dotnet list package --vulnerable`, and
+OSV for the jars in `java/maven.lock`. A known advisory fails the build unless it is accepted in writing with a reason
+and a `review-by` date (`deny.toml`, `java/advisories-accepted.txt`); a date that has passed fails the build too. The
+accepted ones are build tools or test-only crates that no built library or wrapper contains.

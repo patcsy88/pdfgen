@@ -1,0 +1,21 @@
+# Advisories OSV reports for a jar in maven.lock that are accepted, checked by advisory-check.py.
+#
+# `<OSV id> | <group:artifact:version> | review-by <YYYY-MM-DD> | <reason>`
+#
+# All of these jars are build tools, not part of the pdfgen jar: java/pom.xml has no runtime dependency, and TestNG is
+# test-scope. The inputs the build gives them are this repository's own pom.xml and artifacts from Maven Central whose
+# SHA-256 is in maven.lock, so no attacker-controlled input reaches the vulnerable method on a build of pdfgen. A fix
+# needs a newer plugin or Maven, which then brings a different set of jars: remove the line when the lock is remade.
+#
+# commons-beanutils 1.9.4 comes from velocity-tools-generic 3.1, a dependency of maven-dependency-plugin 3.11.0.
+GHSA-wxr5-93ph-8wr9 | commons-beanutils:commons-beanutils:1.9.4 | review-by 2027-06-30 | CVE-2025-48734, improper access control through the `class` property of a bean; the plugin reads no property names from untrusted input.
+# commons-io 2.11.0 comes from maven-shared-utils 3.4.2, a dependency of the Maven plugins.
+GHSA-78wr-2p64-hpwj | commons-io:commons-io:2.11.0 | review-by 2027-06-30 | CVE-2024-47554, denial of service in XmlStreamReader on untrusted XML; the plugins read no XML but this repository's own.
+# plexus-utils 3.6.0 and 4.0.1 come from the Maven plugins, 1.1 from Maven 3.8.7 itself (the oldest Maven in use, which
+# makes the lock).
+GHSA-6fmv-xxpf-w3cw | org.codehaus.plexus:plexus-utils:3.6.0 | review-by 2027-06-30 | CVE-2025-67030, directory traversal in extractFile; no plugin extracts an archive that is not a locked jar.
+GHSA-6fmv-xxpf-w3cw | org.codehaus.plexus:plexus-utils:4.0.1 | review-by 2027-06-30 | CVE-2025-67030, directory traversal in extractFile; no plugin extracts an archive that is not a locked jar.
+GHSA-6fmv-xxpf-w3cw | org.codehaus.plexus:plexus-utils:1.1 | review-by 2027-06-30 | CVE-2025-67030, directory traversal in extractFile; Maven 3.8.7 only, and it extracts no archive here.
+GHSA-8vhq-qq4p-grq3 | org.codehaus.plexus:plexus-utils:1.1 | review-by 2027-06-30 | CVE-2017-1000487, command injection through the shell of Commandline; Maven 3.8.7 only, and the build passes it no input from outside the repository.
+GHSA-g6ph-x5wf-g337 | org.codehaus.plexus:plexus-utils:1.1 | review-by 2027-06-30 | CVE-2022-4244, directory traversal in plexus-codehaus; Maven 3.8.7 only, and it extracts no archive here.
+GHSA-jcwr-x25h-x5fh | org.codehaus.plexus:plexus-utils:1.1 | review-by 2027-06-30 | CVE-2022-4245, XML injection in Xpp3Dom; Maven 3.8.7 only, and it writes no XML from outside input.

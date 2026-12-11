@@ -22,7 +22,7 @@ yanked = "deny"
 unmaintained = "all"
 unsound = "all"
 ignore = [
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained with no safe upgrade. It is reached only through lopdf, the PDF reader the tests use: no build of the library or of a wrapper contains it. The library parses TrueType in core/src/truetype.rs instead." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained with no safe upgrade. It is reached only through lopdf, the PDF reader the tests use: no build of the library or of a wrapper contains it. The library parses TrueType in core/src/truetype.rs instead. review-by 2027-06-30: look for a lopdf release that drops it, or a maintained fork." },
 ]
 
 [bans]
