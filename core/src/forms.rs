@@ -7,7 +7,7 @@
 //! No action of any kind is written: a form is filled and saved by the viewer.
 
 use super::tagged::{Rec, Sk, NONE};
-use super::{deflate, pdf_text_string, winansi_code, wrap, Block, Error, Font, Layout, Writer};
+use super::{pdf_text_string, winansi_code, wrap, Block, Error, Font, Layout, Writer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -781,7 +781,7 @@ impl<'a> Layout<'a> {
     pub(crate) fn write_extras(&self, w: &mut Writer, ex: &Extras, first_page: usize) {
         let page_obj = |p: usize| first_page + 2 * p + 1;
         let flate = |w: &mut Writer, id: usize, bbox: [f32; 4], res: &str, content: &str| {
-            let data = deflate(content.as_bytes());
+            let data = w.deflater.deflate(content.as_bytes());
             // `Resources` is required of a form XObject in PDF 2.0, also when the content needs none.
             let res = if res.is_empty() { " /Resources << >>" } else { res };
             w.stream(

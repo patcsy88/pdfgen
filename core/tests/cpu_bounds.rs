@@ -514,10 +514,8 @@ fn a_256_column_table_is_linear_in_cells() {
     for s in [&a, &b, &c] {
         s.ended("Ok");
     }
-    // TODO(cpu-bound): 2.4 us per cell: 1.2 s for 2000 rows, 4.8 to 6.3 s for 8000, 7.9 s for the 13 000 rows the
-    // content cap lets through. Suspected: `Layout::layout_row` / `layout_cells` allocate a line vector and a string
-    // per cell, then `Layout::draw_row` and `Layout::put_text` format and append two operators per cell.
-    c.within(35.0);
+    // 0.45 ms per row of 256 cells (3.5 s for 8000 rows).
+    c.within(15.0);
     assert_ratio("256 columns, 2000 to 4000 rows", a.total(), b.total(), RATIO);
     assert_ratio("256 columns, 4000 to 8000 rows", b.total(), c.total(), RATIO);
     assert_ratio("256 columns, 2000 to 8000 rows", a.total(), c.total(), RATIO_4X);
@@ -541,10 +539,9 @@ fn rows_with_no_cells_cost_a_full_row_each() {
     for s in [&small, &big] {
         s.ended("Ok");
     }
-    // TODO(cpu-bound): 0.6 ms per row of 24 bytes: 12 000 rows (288 KB of input) take 7.2 s, 24 000 reach the
-    // content cap after 5.3 s. Input amplification of 256 cells per row: `layout_cells` pads every row to the column
-    // count and `Layout::draw_row` draws each empty cell, so a row costs what a full one does.
-    big.within(25.0);
+    // 0.43 ms per row of 24 bytes (1.7 s for 4000 rows): 256 bordered cells each, and about 0.2 ms of it is
+    // deflating them.
+    big.within(8.0);
     assert_ratio("empty rows", small.total(), big.total(), RATIO);
 }
 
@@ -562,9 +559,8 @@ fn empty_html_table_rows_cost_a_full_row_each() {
     for s in [&small, &big] {
         s.ended("Ok");
     }
-    // TODO(cpu-bound): 150 us per 9-byte row: 40 000 rows (360 KB) take 6.0 s, 80 000 reach the content cap after
-    // 4.8 s. Same cause as `rows_with_no_cells_cost_a_full_row_each` (`layout_cells`, `Layout::draw_row`).
-    big.within(20.0);
+    // 0.12 ms per 9-byte row (1.9 s for 16 000 rows), the same cells as `rows_with_no_cells_cost_a_full_row_each`.
+    big.within(8.0);
     assert_ratio("empty html rows", small.total(), big.total(), RATIO);
 }
 
@@ -606,10 +602,8 @@ fn bookmarks_with_long_non_ascii_titles_are_linear() {
     for s in [&small, &big] {
         s.ended("Ok");
     }
-    // TODO(cpu-bound): 75 us per title, 3.0 s for 40 000 and 8.0 s for the 110 000 the content cap lets through
-    // (6 times a 1 KB ASCII title, measured). `pdf_text_string` allocates a `format!("{u:04X}")` per UTF-16 unit,
-    // and `Layout::mark` and `Layout::finish` each call it once per title.
-    big.within(20.0);
+    // 17 us per title (0.7 s for 40 000).
+    big.within(4.0);
     assert_ratio("long bookmark titles", small.total(), big.total(), RATIO);
 }
 
@@ -639,26 +633,22 @@ fn text_fields_cost_a_stream_each() {
     for s in [&small, &big] {
         s.ended("Ok");
     }
-    // TODO(cpu-bound): 16 us per field, of which 11 us is `deflate` (measured: 160 000 small streams take 1.8 s),
-    // called once per appearance stream by `write_extras` (core/src/forms.rs) with a new miniz compressor, whose
-    // ~300 KB of tables are allocated and cleared per call; 460 000 fields take 7.1 s.
-    big.within(15.0);
+    // 6 us per field (0.5 s for 80 000): the appearance streams are alike, so each is compressed once.
+    big.within(3.0);
     assert_ratio("text fields", small.total(), big.total(), RATIO);
 }
 
-/// A check box has two streams. The time per stream depends on the allocator: with the default `mmap` threshold of
-/// glibc each 300 KB compressor state is mapped and unmapped (30 page faults, 3 s of system time for 80 000
-/// streams) and a field costs up to 140 us; once something large was freed it is 30 to 50 us. So the ceiling is
-/// per field, 700 us, and there is no ratio.
+/// A check box has two streams, both the same for every box, so they are compressed once (a compressor of its
+/// own for each stream used to cost 30 to 140 us per box, depending on the allocator). The ceiling is per field
+/// and there is no ratio.
 #[test]
 fn check_boxes_cost_two_streams_each() {
     let _g = serial();
     for n in [20_000, 40_000] {
         let s = fields(n, true);
         s.ended("Ok");
-        // TODO(cpu-bound): `deflate` per stream as above; 300 000 check boxes (about the most that pass the content
-        // cap: 380 000 do not) take 9 s after other tests have run in the process and 41 s alone in a fresh one.
-        s.within(n as f64 * 700e-6);
+        // 10 us per box when quiet.
+        s.within(n as f64 * 60e-6);
     }
 }
 

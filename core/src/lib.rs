@@ -621,9 +621,13 @@ fn pdf_text_string(s: &str) -> String {
         out.push(')');
         out
     } else {
-        let mut out = String::from("<FEFF");
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let digit = |u: u16, shift: u32| char::from(HEX[usize::from((u >> shift) & 0xF)]);
+        // Four digits per UTF-16 unit, and a unit is at most as many as the bytes of the text.
+        let mut out = String::with_capacity(6 + 4 * s.len());
+        out.push_str("<FEFF");
         for u in s.encode_utf16() {
-            out.push_str(&format!("{u:04X}"));
+            out.extend([digit(u, 12), digit(u, 8), digit(u, 4), digit(u, 0)]);
         }
         out.push('>');
         out
@@ -2198,22 +2202,45 @@ fn check_table_dims(t: &Table, max_columns: usize, margin_left: f32) -> Result<(
 ///
 /// Wrapping stops at the first cell that already needs more than a page: the row is rejected as
 /// [`Error::RowTooTall`] whatever its other cells hold, so they are neither wrapped nor allocated.
-fn layout_cells(row: &[String], t: &Table, max_h: f32, mut width_of: impl FnMut(char) -> u32) -> (Vec<Vec<String>>, f32) {
+fn layout_cells(row: &[String], t: &Table, max_h: f32, mut width_of: impl FnMut(char) -> u32) -> (RowLines, f32) {
     let size = t.font_size;
     // One line more than fits a page: enough lines to be certain the row is too tall.
     let max_lines = (max_h / (size * LEADING)) as usize + 2;
-    let mut cells = Vec::with_capacity(t.column_widths.len());
+    let mut cells = RowLines { lines: Vec::new(), ends: Vec::with_capacity(t.column_widths.len()) };
     let mut lines = 1;
     for (i, w) in t.column_widths.iter().enumerate() {
-        let cell = wrap(row.get(i).map(String::as_str).unwrap_or(""), size, w - 2.0 * CELL_PAD, max_lines, &mut width_of);
-        let n = cell.len();
+        let text = row.get(i).map(String::as_str).unwrap_or("");
+        let n = if text.is_empty() {
+            // What `wrap` returns for an empty text, without measuring the space or allocating a vector.
+            cells.lines.push(String::new());
+            1
+        } else {
+            let cell = wrap(text, size, w - 2.0 * CELL_PAD, max_lines, &mut width_of);
+            let n = cell.len();
+            cells.lines.extend(cell);
+            n
+        };
+        cells.ends.push(cells.lines.len());
         lines = lines.max(n);
-        cells.push(cell);
         if n >= max_lines {
             break;
         }
     }
     (cells, lines as f32 * size * LEADING + 2.0 * CELL_PAD)
+}
+
+/// The wrapped lines of the cells of one table row, one buffer for the row: cell `i` holds
+/// `lines[ends[i - 1]..ends[i]]` (from 0 for the first).
+struct RowLines {
+    lines: Vec<String>,
+    ends: Vec<usize>,
+}
+
+impl RowLines {
+    fn cell(&self, i: usize) -> &[String] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.lines[start..self.ends[i]]
+    }
 }
 
 struct PageBuf {
@@ -2348,6 +2375,8 @@ struct Layout<'a> {
     note_pending: bool,
     /// The form fields laid out so far.
     fields: Vec<forms::FieldPlace<'a>>,
+    /// A buffer the drawing code takes, fills and puts back, so an operator string costs no allocation per cell.
+    scratch: String,
 }
 
 impl<'a> Layout<'a> {
@@ -2389,6 +2418,7 @@ impl<'a> Layout<'a> {
             active_annots: 0..0,
             note_pending: false,
             fields: Vec::new(),
+            scratch: String::new(),
         }
     }
 
@@ -2572,8 +2602,11 @@ impl<'a> Layout<'a> {
     /// Writes `s` in built-in `font` to page `page`.
     fn put_text(&mut self, page: usize, x: f32, y: f32, font: Font, size: f32, s: &str) -> Result<(), Error> {
         const TAIL: &[u8] = b") Tj ET\n";
+        use fmt::Write as _;
         let (pre, post) = self.mc_wrap(page);
-        let head = format!("{pre}BT /F{} {} Tf {:.2} {:.2} Td (", font.index() + 1, size, x, y);
+        let mut head = std::mem::take(&mut self.scratch);
+        head.clear();
+        let _ = write!(head, "{pre}BT /F{} {} Tf {:.2} {:.2} Td (", font.index() + 1, size, x, y);
         // Exact output length, so the cap is checked before a byte is written.
         let body: usize = s
             .chars()
@@ -2584,13 +2617,17 @@ impl<'a> Layout<'a> {
             })
             .sum();
         let total = head.len() + body + TAIL.len() + post.len();
-        self.room(total)?;
+        if let Err(e) = self.room(total) {
+            self.scratch = head;
+            return Err(e);
+        }
         if page + 1 < self.pages.len() {
             self.done_bytes += total;
         }
         let c = &mut self.pages[page].content;
         c.reserve(total);
         c.extend_from_slice(head.as_bytes());
+        self.scratch = head;
         for ch in s.chars() {
             let b = winansi_code(ch);
             match b {
@@ -2707,7 +2744,7 @@ impl<'a> Layout<'a> {
     }
 
     /// Wraps the cells of `row` in `face` (a table cell is wrapped as text is) and returns the lines and height.
-    fn layout_row(&mut self, row: &[String], t: &Table, face: Face) -> (Vec<Vec<String>>, f32) {
+    fn layout_row(&mut self, row: &[String], t: &Table, face: Face) -> (RowLines, f32) {
         let max_h = self.page.text_h();
         match face {
             Face::Std(font) => layout_cells(row, t, max_h, |c| font.char_width(c)),
@@ -2784,7 +2821,7 @@ impl<'a> Layout<'a> {
     /// cell a `TH` or `TD` holding one marked-content sequence per non-empty line, and a repeated header row is
     /// an artifact altogether.
     #[allow(clippy::too_many_arguments)]
-    fn draw_row(&mut self, cells: &[Vec<String>], face: Face, size: f32, h: f32, widths: &[f32], shade: bool, repeat: bool) -> Result<(), Error> {
+    fn draw_row(&mut self, cells: &RowLines, face: Face, size: f32, h: f32, widths: &[f32], shade: bool, repeat: bool) -> Result<(), Error> {
         let top = self.y;
         if self.marks_placed < self.marks.len() {
             self.place_marks(self.last(), top);
@@ -2792,9 +2829,19 @@ impl<'a> Layout<'a> {
         let lh = size * LEADING;
         let table = self.parent;
         let row = (self.ua && !repeat).then(|| self.push_rec(Sk::Tr, table, NONE, 0));
+        use fmt::Write as _;
+        let mut op = String::new();
+        // The same for every cell of the row, formatted once.
+        let (bottom, height) = (format!("{:.2}", top - h), format!("{h:.2}"));
+        let (mut last_w, mut width) = (f32::NAN, String::new());
         let mut x = self.page.margin_left;
-        for (i, lines) in cells.iter().enumerate() {
-            let w = widths[i];
+        for i in 0..cells.ends.len() {
+            let (lines, w) = (cells.cell(i), widths[i]);
+            if w != last_w {
+                last_w = w;
+                width.clear();
+                let _ = write!(width, "{w:.2}");
+            }
             if let Some(tr) = row {
                 let (kind, tag) = if shade { (Sk::Th, "TH") } else { (Sk::Td, "TD") };
                 self.parent = self.push_rec(kind, tr, NONE, 0);
@@ -2802,14 +2849,14 @@ impl<'a> Layout<'a> {
             } else if self.ua {
                 self.mc = Mc::Artifact;
             }
-            let mut op = String::new();
+            op.clear();
             if self.ua {
                 op.push_str("/Artifact BMC\n");
             }
             if shade {
-                op.push_str(&format!("0.9 g {:.2} {:.2} {:.2} {:.2} re f 0 g\n", x, top - h, w, h));
+                let _ = writeln!(op, "0.9 g {x:.2} {bottom} {width} {height} re f 0 g");
             }
-            op.push_str(&format!("0.5 w {:.2} {:.2} {:.2} {:.2} re S\n", x, top - h, w, h));
+            let _ = writeln!(op, "0.5 w {x:.2} {bottom} {width} {height} re S");
             if self.ua {
                 op.push_str("EMC\n");
             }
@@ -3420,6 +3467,69 @@ fn deflate(data: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
 }
 
+/// [`deflate`] for many small streams, with the same bytes out. One compressor is reset between streams in place
+/// of a new one per stream (its ~300 KB of tables are allocated and cleared on every `compress_to_vec_zlib`), and
+/// a stream equal to one compressed before is not compressed again: the appearance streams of a thousand fields
+/// of one size are the same few streams. Compressing even 100 bytes costs about 12 us.
+#[derive(Default)]
+struct Deflater {
+    compressor: Option<Box<miniz_oxide::deflate::core::CompressorOxide>>,
+    /// Compressed small streams by content. Bounded, so a document of distinct streams does not grow it.
+    seen: std::collections::HashMap<Box<[u8]>, Vec<u8>>,
+}
+
+impl Deflater {
+    /// Streams longer than this are not remembered.
+    const MAX_KEY: usize = 1024;
+    /// Most streams remembered.
+    const MAX_SEEN: usize = 256;
+
+    fn deflate(&mut self, data: &[u8]) -> Vec<u8> {
+        if data.len() > Self::MAX_KEY {
+            return self.compress(data);
+        }
+        if let Some(z) = self.seen.get(data) {
+            return z.clone();
+        }
+        let z = self.compress(data);
+        if self.seen.len() < Self::MAX_SEEN {
+            self.seen.insert(data.into(), z.clone());
+        }
+        z
+    }
+
+    fn compress(&mut self, mut data: &[u8]) -> Vec<u8> {
+        use miniz_oxide::deflate::core::{compress, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
+        let c = match &mut self.compressor {
+            Some(c) => {
+                c.reset();
+                c
+            }
+            // Level 6, a zlib header and the default strategy, as `compress_to_vec_zlib(data, 6)`.
+            None => self.compressor.insert(Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(6, 15, 0)))),
+        };
+        let mut out = vec![0; (data.len() / 2).max(2)];
+        let mut at = 0;
+        loop {
+            let (status, read, wrote) = compress(c, data, &mut out[at..], TDEFLFlush::Finish);
+            at += wrote;
+            match status {
+                TDEFLStatus::Done => {
+                    out.truncate(at);
+                    return out;
+                }
+                TDEFLStatus::Okay => {
+                    data = &data[read..];
+                    if out.len() - at < 30 {
+                        out.resize(out.len() * 2, 0);
+                    }
+                }
+                _ => unreachable!("miniz_oxide failed to compress a slice into a growable buffer"),
+            }
+        }
+    }
+}
+
 /// Writes the built-in face `f` as object `id` with its descriptor `desc`.
 fn write_builtin_font(w: &mut Writer, f: Font, id: usize, desc: usize) {
     let m = f.metrics();
@@ -3508,11 +3618,13 @@ struct Writer<'e> {
     offsets: Vec<(usize, usize)>, // (id, offset)
     /// Set for an encrypted file: encrypts the strings of every object and the data of every stream as it is written.
     crypt: Option<Crypt<'e>>,
+    /// For the many small appearance streams of the form fields.
+    deflater: Deflater,
 }
 
 impl<'e> Writer<'e> {
     fn new(crypt: Option<Crypt<'e>>) -> Self {
-        Writer { buf: b"%PDF-2.0\n%\xE2\xE3\xCF\xD3\n".to_vec(), offsets: Vec::new(), crypt }
+        Writer { buf: b"%PDF-2.0\n%\xE2\xE3\xCF\xD3\n".to_vec(), offsets: Vec::new(), crypt, deflater: Deflater::default() }
     }
 
     /// Writes object `id`, whose text is `body`. In an encrypted file every string in `body` (literal or hex) is
@@ -3621,6 +3733,17 @@ mod tests {
         w.obj(1, b"<< >>".to_vec());
         w.obj(3, b"<< >>".to_vec());
         let _ = w.finish(None);
+    }
+
+    /// A reused compressor gives the bytes a fresh one does, whatever it compressed before.
+    #[test]
+    fn a_reused_deflater_writes_the_bytes_of_a_fresh_compressor() {
+        let big: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let streams: [&[u8]; 8] = [b"0 g 0 0 8 8 re f", b"", &big, b"q 1 0 0 1 0 0 cm Q\n", b"x", b"0 g 0 0 8 8 re f", &big, b""];
+        let mut z = Deflater::default();
+        for s in streams {
+            assert_eq!(z.deflate(s), deflate(s));
+        }
     }
 
     /// `/Lang` is ASCII after validation, so the UTF-16BE branch is only reachable here.
