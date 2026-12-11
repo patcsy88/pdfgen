@@ -76,6 +76,8 @@ jobs:
         run: python3 tools/abi-check.py
       - name: Every manifest carries the workspace version
         run: python3 tools/version-check.py
+      - name: The release tools (SBOM, packaging, upload) pass their tests
+        run: python3 -m unittest discover -s tools
       - name: core/src/fontdata.rs is what tools/gen_fontdata.py generates from core/afm/
         run: python3 tools/gen_fontdata.py --check
       - name: Every accepted risk is still within its review date

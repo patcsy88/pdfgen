@@ -47,9 +47,10 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 - **Encryption** (unreleased): AES-256 (PDF 2.0, standard security handler revision 6) with a user password, an owner
   password and permission flags, in the Rust core and the C ABI; the five wrappers do not have it yet (see
   [Encryption](#encryption)).
-- **Source release only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Go clients use
-  `go get github.com/patcsy88/pdfgen/go@v0.8.3` and build the native library from the same tag (see
-  [Use from Go](#use-from-go)).
+- **GitHub releases only:** nothing is published to crates.io, NuGet, npm, PyPI or Maven. Releases tagged after v0.8.3
+  carry the native library for Linux (x86_64, arm64), macOS (arm64) and Windows (x64), an SBOM and build-provenance
+  attestations (see [Releasing](#releasing)). Go clients use `go get github.com/patcsy88/pdfgen/go@v0.8.3` and build
+  the native library from the same tag (see [Use from Go](#use-from-go)).
 
 ### Release history
 
@@ -201,6 +202,43 @@ on the same commit; CI runs `tools/version-check.py --tag` on each and fails if 
 tag differs from `Cargo.toml`. The `pdfgen.h` comment shows `0.1.0` only as an example
 and is not checked. No package is published to crates.io, NuGet, npm, PyPI or Maven by
 anything in this repository.
+
+Pushing `vX.Y.Z` (the `go/vX.Y.Z` tag does not) also starts `.github/workflows/release.yml`. It runs
+`tools/version-check.py --tag` again, builds `cargo build --release --locked -p ffi` on a runner of each platform, and
+creates a draft GitHub release for the tag with these assets:
+
+| Asset | Contents |
+|---|---|
+| `pdfgen-ffi-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz`, `pdfgen-ffi-X.Y.Z-aarch64-unknown-linux-gnu.tar.gz`, `pdfgen-ffi-X.Y.Z-aarch64-apple-darwin.tar.gz` | One directory of the same name holding `lib/libpdfgen_ffi.so` (`.dylib` on macOS), `include/pdfgen.h`, `LICENSE-MIT`, `LICENSE-APACHE` and a `README.txt` that names the version |
+| `pdfgen-ffi-X.Y.Z-x86_64-pc-windows-msvc.zip` | The same layout with `lib/pdfgen_ffi.dll` and `lib/pdfgen_ffi.dll.lib`, the import library: pass it to the MSVC linker to link the DLL from C or C++ (the DLL itself has to be on `PATH` at run time) |
+| `pdfgen-X.Y.Z.cdx.json` | The SBOM, a CycloneDX 1.5 document with every crate in `Cargo.lock`: version, purl, licence and, for crates.io crates, the checksum `Cargo.lock` records. It covers all platforms at once, so an archive holds a subset; a crate that `ffi` reaches only through dev-dependencies has `"scope": "excluded"` |
+| `SHA256SUMS` | The SHA-256 of every other asset |
+
+The release is a draft: write the notes and publish it yourself. The workflow never overwrites an asset: if a release
+for the tag already exists, draft or published, a re-run uploads only the assets it does not have yet. The Linux
+libraries are built on Ubuntu 24.04 and may not load on an older glibc; build from the tag there.
+`python3 tools/package-native.py` packages a local release build the same way, `python3 tools/sbom.py` prints the SBOM,
+and `python3 -m unittest discover -s tools` runs their tests, which CI runs too.
+
+### Verifying a download
+
+Every asset has a build-provenance attestation that GitHub Actions signed for the release run, and every archive has
+an attestation that `pdfgen-X.Y.Z.cdx.json` is its SBOM. With a recent [GitHub CLI](https://cli.github.com/), in the
+directory that holds the files:
+
+```bash
+sha256sum -c SHA256SUMS      # macOS: shasum -a 256 -c SHA256SUMS; add --ignore-missing if you fetched only some files
+gh attestation verify <file> --repo patcsy88/pdfgen
+# Stricter: also require the release workflow and the tag it ran for.
+gh attestation verify <file> --repo patcsy88/pdfgen \
+  --signer-workflow patcsy88/pdfgen/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+# The SBOM attestation of an archive.
+gh attestation verify <archive> --repo patcsy88/pdfgen --predicate-type https://cyclonedx.org/bom
+```
+
+The first command shows that the files are the ones the workflow listed; the second, that GitHub Actions built the file
+from this repository (a file with no matching attestation fails). It does not say the code has no vulnerabilities: see
+[SECURITY.md](SECURITY.md). Releases up to v0.8.3 were made by hand and have no assets and no attestations.
 
 ## Use from Rust
 
@@ -1271,7 +1309,7 @@ is no `go.sum`.
 
 ### Install
 
-The module is Go source that links the native library; no binary is published, so build the library from the tag of
+The module is Go source that links the native library and does not contain it, so build the library from the tag of
 the module version you require. It needs Rust and a C compiler (`cc`).
 
 ```bash

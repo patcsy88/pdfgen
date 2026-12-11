@@ -1,0 +1,199 @@
+name: Release
+
+# A push of vX.Y.Z builds the C ABI library for four platforms, writes an SBOM and SHA256SUMS, attests all of it, and
+# attaches it to a DRAFT release; the maintainer writes the notes and publishes. go/vX.Y.Z tags do not start it. Every
+# action is pinned to a commit SHA; the tag it was resolved from is in the trailing comment. README.md "Releasing"
+# says what the files are and how to verify them.
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+# Two pushes of one tag never run side by side, and a running release is never cancelled half way.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: The tag is the workspace version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every manifest carries the version the tag names
+        run: python3 tools/version-check.py --tag "$GITHUB_REF_NAME"
+      - name: The version for the file names
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and package (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The runners are the ones the `platforms` job in ci.yml builds the library on. Each builds natively, and
+        # tools/package-native.py refuses a library whose file header is not the architecture of its target.
+        # ubuntu-24.04, not ubuntu-latest: the glibc the Linux libraries link must not change under a release.
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Archive times are the tag commit's
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Check the tools
+        run: |
+          rustc --version
+          cargo --version
+      - name: Build the shared library
+        run: cargo build --release --locked -p ffi
+      - name: Package it
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python tools/package-native.py --target "$TARGET" --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asset-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  sbom:
+    name: SBOM
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Write the CycloneDX SBOM of Cargo.lock
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          mkdir dist
+          python3 tools/sbom.py --output "dist/pdfgen-${VERSION}.cdx.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asset-sbom
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: SHA256SUMS
+    needs: [verify, build, sbom]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: asset-*
+          merge-multiple: true
+          path: dist
+      - name: One checksum line per asset
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          # Exactly these five files: merging the artifacts would hide two of them having one name.
+          for f in "pdfgen-ffi-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+                   "pdfgen-ffi-${VERSION}-aarch64-unknown-linux-gnu.tar.gz" \
+                   "pdfgen-ffi-${VERSION}-aarch64-apple-darwin.tar.gz" \
+                   "pdfgen-ffi-${VERSION}-x86_64-pc-windows-msvc.zip" \
+                   "pdfgen-${VERSION}.cdx.json"; do
+            test -f "$f" || { echo "::error::missing asset $f"; exit 1; }
+          done
+          test "$(find . -mindepth 1 | wc -l)" -eq 5 || { echo "::error::unexpected files in dist"; ls -l; exit 1; }
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    # The only job that can mint an attestation, and it runs no repository code.
+    name: Attest provenance and SBOM
+    needs: [verify, checksums]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: The files are the ones SHA256SUMS lists
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Build provenance for every release asset
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: The SBOM, attested for every archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+          sbom-path: dist/pdfgen-${{ needs.verify.outputs.version }}.cdx.json
+
+  release:
+    # The only job that can write to the repository's releases.
+    name: Draft release
+    needs: [verify, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: The files are the ones SHA256SUMS lists
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Create the draft release if there is none; upload only the assets it does not have
+        # Never replaces an asset. A published release, or a draft someone filled by hand, is only topped up.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release-upload.py --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" dist/*

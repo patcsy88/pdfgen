@@ -4,7 +4,7 @@
 
 Only the latest release gets security fixes. There are no maintenance branches: a fix lands on `main` and ships in the
 next release, and older versions are not patched. Nothing is published to a package registry; releases are the
-`vX.Y.Z` tags of this repository.
+`vX.Y.Z` tags of this repository and the GitHub releases made from them.
 
 ## Reporting a vulnerability
 
@@ -40,6 +40,17 @@ heard nothing after 14 days, add a comment to your advisory.
 - Which library file gets loaded when the caller controls `PDFGEN_LIB`, the loader path (`LD_LIBRARY_PATH`, `PATH`)
   or the Go linker flags: that belongs to the host process and its environment.
 - Which untrusted input a host passes to pdfgen in the first place.
+
+## Release provenance
+
+A push of a `vX.Y.Z` tag starts `.github/workflows/release.yml`, which builds the native library for Linux (x86_64 and
+arm64), macOS (arm64) and Windows (x64) from that commit and attaches it to a draft GitHub release together with
+`SHA256SUMS` and a CycloneDX SBOM of `Cargo.lock`. GitHub's artifact attestations sign a build-provenance statement for
+every one of those files and an SBOM statement for every archive; only the workflow's attesting job can mint them, and
+only its last job can write to the release. `gh attestation verify <file> --repo patcsy88/pdfgen` shows that a download
+was built by that workflow from this repository, and `sha256sum -c SHA256SUMS` that it is the file the workflow
+produced (README, "Releasing"). That ties a binary to its source commit and build run; it is not a statement that the
+code is free of vulnerabilities. Releases up to v0.8.3 were made by hand and carry no attestation.
 
 ## Dependencies
 

@@ -24,6 +24,10 @@ Run from the repo root. Wrapper tests need `cargo build --release -p ffi` first,
 | Maven jar lock | `cd java && python3 dependency-lock.py` |
 | Maven jar advisories (OSV, needs the network) | `cd java && python3 advisory-check.py` |
 | Accepted risks are in date | `python3 tools/review-dates.py deny.toml java/advisories-accepted.txt` |
+| Release tools' tests (SBOM, packaging, upload; the SBOM test needs cargo) | `python3 -m unittest discover -s tools` |
+| CycloneDX 1.5 SBOM of Cargo.lock (needs cargo; `SOURCE_DATE_EPOCH` sets its timestamp) | `python3 tools/sbom.py -o FILE` |
+| Package a release build of the C ABI library as a release archive (after `cargo build --release --locked -p ffi`) | `python3 tools/package-native.py --out DIR` |
+| Attach assets to a tag's release without overwriting any (CI only: it needs `gh` and a token with `contents: write`; never run by hand) | `python3 tools/release-upload.py --repo OWNER/REPO --tag vX.Y.Z FILE...` |
 | Go | `cd go && LD_LIBRARY_PATH=../target/release go test -race -count=1 ./...` |
 | .NET | `cd dotnet && dotnet test` |
 | NuGet lock | `dotnet restore dotnet --locked-mode` |

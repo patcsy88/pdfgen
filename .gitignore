@@ -13,6 +13,9 @@ java/test-output/
 go/test-output/
 go/.test-output-root-owned/
 
+# Release archives written by tools/package-native.py
+dist/
+
 # Test PDFs written by the wrapper PDF/A and PDF/UA tests
 */pdfa-output/
 */pdfua-output/
