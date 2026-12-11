@@ -13,6 +13,7 @@ Run from the repo root. Wrapper tests need `cargo build --release -p ffi` first,
 | What | Command |
 |---|---|
 | Rust tests | `cargo test --workspace --locked` |
+| CPU-cost timing tests (compiled out of the debug run above) | `cargo test --release --locked -p pdfgen-core --test cpu_bounds` |
 | Rust licenses, advisories, bans, sources | `cargo deny check` |
 | C ABI sync, all 7 sites | `python3 tools/abi-check.py` |
 | Version sync, all 8 sites | `python3 tools/version-check.py` |

@@ -68,6 +68,10 @@ jobs:
           PDFGEN_REQUIRE_GS: '1'
           # The PDF/A tests validate with veraPDF (installed above); here a missing validator fails, not skips.
           PDFGEN_REQUIRE_VERAPDF: '1'
+      # The timing tests assume an optimised build (a debug one is 10 to 30 times slower), so they are compiled out of
+      # the debug run above and run here in release. Each ratio uses the faster of two runs of a shape.
+      - name: CPU cost of hostile input shapes (release)
+        run: cargo test --release --locked -p pdfgen-core --test cpu_bounds
       - name: The C header and every wrapper declare the same C ABI as ffi/src/lib.rs
         run: python3 tools/abi-check.py
       - name: Every manifest carries the workspace version

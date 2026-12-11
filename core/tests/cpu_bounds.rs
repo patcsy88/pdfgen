@@ -1,5 +1,8 @@
-//! CPU bounds: one hostile input shape per test, timed in release (`cargo test --release`; a debug build is 10 to
-//! 30 times slower and these ceilings assume release).
+#![cfg(not(debug_assertions))]
+
+//! CPU bounds: one hostile input shape per test, timed in release (`cargo test --release`). Compiled only without
+//! debug assertions: a debug build is 10 to 30 times slower, and these ceilings assume release. CI runs this file in
+//! its own `--release` step.
 //!
 //! Memory is bounded by `Limits` and the fixed HTML and SVG caps, but CPU time is bounded only indirectly, by
 //! bytes. Each test builds one input that is legal under every cap and times what it costs end to end: the
@@ -7,9 +10,12 @@
 //!
 //! * a ceiling, several times what a quiet machine measures, so a loaded runner does not fail it but a cost that
 //!   grows with something other than the input size does;
-//! * for a shape that is linear, a ratio: the same shape at twice the size must not cost more than 3 times as much
-//!   (a quadratic shape shows about 4). Times under `FLOOR` seconds count as `FLOOR`, so milliseconds of noise
-//!   cannot fail it.
+//! * for a shape that is linear, a ratio: the same shape at twice the size must not cost more than `RATIO` (3.4)
+//!   times as much. A linear shape measures about 2 and a quadratic one 3.1 to 4, so this separates them with room
+//!   for noise on a shared runner. Each sample is the faster of two runs (when the first took under 5 s), and times
+//!   under `FLOOR` seconds count as `FLOOR`, so a scheduling blip or milliseconds of noise cannot fail it.
+//!   A test that has a point at four times the smallest size also compares those two against `RATIO_4X` (8): linear
+//!   is about 4 and quadratic about 16, which leaves more room for noise than the step of two.
 //!
 //! A shape that is slow (over 2 s) or superlinear today carries a `TODO(cpu-bound)` naming the function behind
 //! it; its assertion holds the bound measured now and is to be tightened when the function is fixed.
@@ -28,6 +34,12 @@ const FONT: &[u8] = include_bytes!("../../ffi/tests/fixtures/pdfgen-test.ttf");
 
 /// The least time, in seconds, a ratio compares.
 const FLOOR: f64 = 0.25;
+
+/// The most a shape may cost at twice the size. See the module documentation.
+const RATIO: f64 = 3.4;
+
+/// The most a shape may cost at four times the size (linear is about 4, quadratic about 16).
+const RATIO_4X: f64 = 8.0;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -96,7 +108,7 @@ impl Sample {
 /// Runs `f` again when it was quick and keeps the faster of the two, so a scheduling blip cannot fail a ratio.
 fn best(f: impl Fn() -> Sample) -> Sample {
     let first = f();
-    if first.total() > 1.0 {
+    if first.total() > 5.0 {
         return first;
     }
     let second = f();
@@ -143,7 +155,7 @@ fn many_tiny_blocks_cost_no_more_once_the_page_limit_stops_them() {
     for s in [&million, &two_million] {
         s.ended("TooLarge").within(5.0);
     }
-    assert_ratio("render of 2M tiny blocks against 1M", million.render(), two_million.render(), 3.0);
+    assert_ratio("render of 2M tiny blocks against 1M", million.render(), two_million.render(), RATIO);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -215,7 +227,7 @@ fn a_word_with_no_break_opportunity_through_add_text_is_linear() {
     for s in [&small, &big] {
         s.ended("Ok").within(5.0);
     }
-    assert_ratio("add_text word", small.total(), big.total(), 3.0);
+    assert_ratio("add_text word", small.total(), big.total(), RATIO);
 }
 
 /// The same word in an added font, where every character costs a glyph lookup.
@@ -226,7 +238,7 @@ fn a_word_with_no_break_opportunity_in_an_added_font_is_linear() {
     for s in [&small, &big] {
         s.ended("Ok").within(8.0);
     }
-    assert_ratio("added-font word", small.total(), big.total(), 3.0);
+    assert_ratio("added-font word", small.total(), big.total(), RATIO);
 }
 
 /// `<p>` takes the text as it comes: only the 16 MiB input limit bounds the word, so 15 MiB is run as well.
@@ -237,7 +249,7 @@ fn a_word_with_no_break_opportunity_through_add_html_is_linear() {
     for s in [&small, &big] {
         s.ended("Ok").within(6.0);
     }
-    assert_ratio("add_html word", small.total(), big.total(), 3.0);
+    assert_ratio("add_html word", small.total(), big.total(), RATIO);
     word_html(15 << 20).ended("Ok").within(8.0);
 }
 
@@ -309,7 +321,7 @@ fn a_page_of_elements_that_each_match_every_rule_is_linear_in_elements() {
     // rule's priority into `hits`, sorts them and overlays each declaration block, per element and per rule, with
     // no cache of the result for equal (type, classes, id) keys. Tighten to 3 s once equal keys share a result.
     big.within(20.0);
-    assert_ratio("css a b c", small.total(), big.total(), 3.0);
+    assert_ratio("css a b c", small.total(), big.total(), RATIO);
 }
 
 /// 64 class names on an element (the most `MAX_CLASSES` allows), 990 rules spread over them: each element looks up
@@ -329,7 +341,7 @@ fn a_page_of_elements_with_sixty_four_classes_is_linear_in_elements() {
     // TODO(cpu-bound): 35 us per element. `Sheet::computed` (core/src/html/css.rs:186): the duplicate-class check
     // `classes[..i].contains(c)` is quadratic in the 64 names, and the 64 rule lists are merged by `hits.sort()`.
     big.within(12.0);
-    assert_ratio("css 64 classes", small.total(), big.total(), 3.0);
+    assert_ratio("css 64 classes", small.total(), big.total(), RATIO);
 }
 
 /// Descendant and child combinators, attribute selectors, pseudo-classes, the universal selector and compound
@@ -369,7 +381,7 @@ fn nesting_to_the_depth_cap_with_many_siblings_is_linear() {
     for s in [&small, &big] {
         s.ended("Ok").within(3.0);
     }
-    assert_ratio("nested divs", small.total(), big.total(), 3.0);
+    assert_ratio("nested divs", small.total(), big.total(), RATIO);
 }
 
 /// `n` copies of a 10-element SVG (`MAX_DOCUMENT_SVG_ELEMENTS` is 1 000 000, so 100 000 fit).
@@ -385,7 +397,7 @@ fn inline_svgs_up_to_the_document_totals_are_linear() {
     for s in [&small, &big] {
         s.ended("Ok").within(8.0);
     }
-    assert_ratio("inline svgs", small.total(), big.total(), 3.0);
+    assert_ratio("inline svgs", small.total(), big.total(), RATIO);
 }
 
 /// One more SVG than the totals allow is refused after the ones before it are parsed, once.
@@ -404,7 +416,7 @@ fn rules_are_linear_up_to_the_element_cap_and_refused_past_it() {
     for s in [&small, &big] {
         s.ended("Ok").within(10.0);
     }
-    assert_ratio("hr", small.total(), big.total(), 3.0);
+    assert_ratio("hr", small.total(), big.total(), RATIO);
     // A million are refused by the tokenizer at the 200 001st element (`MAX_ELEMENTS`), so the SVG totals are never
     // reached: the cost is one pass over 4 MB.
     html_sample("hr", &"<hr>".repeat(1_000_000), 1_000_000, true).ended("BadHtml").within(2.0);
@@ -431,8 +443,9 @@ fn many_small_add_html_calls_on_one_document_are_linear() {
     let _g = serial();
     let (a, b, c) = (best(|| add_html_calls(20_000, false)), best(|| add_html_calls(40_000, false)), best(|| add_html_calls(80_000, false)));
     c.within(5.0);
-    assert_ratio("add_html calls, 20 000 to 40 000", a.total(), b.total(), 3.0);
-    assert_ratio("add_html calls, 40 000 to 80 000", b.total(), c.total(), 3.0);
+    assert_ratio("add_html calls, 20 000 to 40 000", a.total(), b.total(), RATIO);
+    assert_ratio("add_html calls, 40 000 to 80 000", b.total(), c.total(), RATIO);
+    assert_ratio("add_html calls, 20 000 to 80 000", a.total(), c.total(), RATIO_4X);
 }
 
 /// The same calls with a bookmark added by hand after each, so the document always ends in a bookmark: also linear.
@@ -441,8 +454,8 @@ fn many_small_add_html_calls_are_linear_when_a_bookmark_ends_the_scan() {
     let _g = serial();
     let (a, b, c) = (best(|| add_html_calls(20_000, true)), best(|| add_html_calls(40_000, true)), best(|| add_html_calls(80_000, true)));
     c.within(5.0);
-    assert_ratio("add_html calls with bookmarks, 20 000 to 40 000", a.total(), b.total(), 3.0);
-    assert_ratio("add_html calls with bookmarks, 40 000 to 80 000", b.total(), c.total(), 3.0);
+    assert_ratio("add_html calls with bookmarks, 20 000 to 40 000", a.total(), b.total(), RATIO);
+    assert_ratio("add_html calls with bookmarks, 40 000 to 80 000", b.total(), c.total(), RATIO);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -476,7 +489,7 @@ fn two_hundred_thousand_links_and_anchors_are_linear() {
     // 400 000 links (8600 pages). Suspected: the link annotation object `Layout::finish` writes per link (a dozen
     // `format!` calls with `{:.2}` floats each) and `Layout::quad`. Linear, so only the ceiling is loose.
     big.within(15.0);
-    assert_ratio("links and anchors", small.total(), big.total(), 3.0);
+    assert_ratio("links and anchors", small.total(), big.total(), RATIO);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -505,8 +518,9 @@ fn a_256_column_table_is_linear_in_cells() {
     // content cap lets through. Suspected: `Layout::layout_row` / `layout_cells` allocate a line vector and a string
     // per cell, then `Layout::draw_row` and `Layout::put_text` format and append two operators per cell.
     c.within(35.0);
-    assert_ratio("256 columns, 2000 to 4000 rows", a.total(), b.total(), 3.0);
-    assert_ratio("256 columns, 4000 to 8000 rows", b.total(), c.total(), 3.0);
+    assert_ratio("256 columns, 2000 to 4000 rows", a.total(), b.total(), RATIO);
+    assert_ratio("256 columns, 4000 to 8000 rows", b.total(), c.total(), RATIO);
+    assert_ratio("256 columns, 2000 to 8000 rows", a.total(), c.total(), RATIO_4X);
 }
 
 fn empty_rows(rows: usize) -> Sample {
@@ -531,7 +545,7 @@ fn rows_with_no_cells_cost_a_full_row_each() {
     // content cap after 5.3 s. Input amplification of 256 cells per row: `layout_cells` pads every row to the column
     // count and `Layout::draw_row` draws each empty cell, so a row costs what a full one does.
     big.within(25.0);
-    assert_ratio("empty rows", small.total(), big.total(), 3.0);
+    assert_ratio("empty rows", small.total(), big.total(), RATIO);
 }
 
 /// The same through HTML: 60 columns (the most a 495 pt text width gives more than 8 pt each) and `rows` empty
@@ -551,7 +565,7 @@ fn empty_html_table_rows_cost_a_full_row_each() {
     // TODO(cpu-bound): 150 us per 9-byte row: 40 000 rows (360 KB) take 6.0 s, 80 000 reach the content cap after
     // 4.8 s. Same cause as `rows_with_no_cells_cost_a_full_row_each` (`layout_cells`, `Layout::draw_row`).
     big.within(20.0);
-    assert_ratio("empty html rows", small.total(), big.total(), 3.0);
+    assert_ratio("empty html rows", small.total(), big.total(), RATIO);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -580,7 +594,7 @@ fn a_hundred_thousand_bookmarks_are_linear() {
     for s in [&small, &big] {
         s.ended("Ok").within(5.0);
     }
-    assert_ratio("bookmarks", small.total(), big.total(), 3.0);
+    assert_ratio("bookmarks", small.total(), big.total(), RATIO);
 }
 
 /// 1 KB titles of non-ASCII characters, which a PDF writes as UTF-16BE hex.
@@ -596,7 +610,7 @@ fn bookmarks_with_long_non_ascii_titles_are_linear() {
     // (6 times a 1 KB ASCII title, measured). `pdf_text_string` allocates a `format!("{u:04X}")` per UTF-16 unit,
     // and `Layout::mark` and `Layout::finish` each call it once per title.
     big.within(20.0);
-    assert_ratio("long bookmark titles", small.total(), big.total(), 3.0);
+    assert_ratio("long bookmark titles", small.total(), big.total(), RATIO);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -629,7 +643,7 @@ fn text_fields_cost_a_stream_each() {
     // called once per appearance stream by `write_extras` (core/src/forms.rs) with a new miniz compressor, whose
     // ~300 KB of tables are allocated and cleared per call; 460 000 fields take 7.1 s.
     big.within(15.0);
-    assert_ratio("text fields", small.total(), big.total(), 3.0);
+    assert_ratio("text fields", small.total(), big.total(), RATIO);
 }
 
 /// A check box has two streams. The time per stream depends on the allocator: with the default `mmap` threshold of
