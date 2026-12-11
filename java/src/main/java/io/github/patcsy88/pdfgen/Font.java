@@ -12,4 +12,14 @@ public enum Font {
     Font(int code) {
         this.code = code;
     }
+
+    /** The face of a built-in code, or null for a code that is not one (an added font's). */
+    static Font ofCode(int code) {
+        for (Font f : values()) {
+            if (f.code == code) {
+                return f;
+            }
+        }
+        return null;
+    }
 }

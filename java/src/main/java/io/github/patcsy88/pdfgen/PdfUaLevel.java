@@ -12,4 +12,13 @@ public enum PdfUaLevel {
     PdfUaLevel(int id) {
         this.id = id;
     }
+
+    static PdfUaLevel ofId(int id) {
+        for (PdfUaLevel level : values()) {
+            if (level.id == id) {
+                return level;
+            }
+        }
+        throw new PdfException(Native.ERR_CORE, "unknown PDF/UA level " + id);
+    }
 }

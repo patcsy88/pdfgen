@@ -81,6 +81,17 @@ int32_t pdfgen_doc_add_bookmark(PdfgenDoc* doc, char* title, int32_t level);
 int32_t pdfgen_doc_link_last(PdfgenDoc* doc, int32_t kind, char* target);
 int32_t pdfgen_doc_render(PdfgenDoc* doc, uint8_t** out_data, size_t* out_len);
 void pdfgen_buffer_free(uint8_t* data, size_t len);
+int32_t pdfgen_doc_get_page(PdfgenDoc* doc, float* out_width, float* out_height, float* out_margin_top,
+	float* out_margin_right, float* out_margin_bottom, float* out_margin_left);
+int32_t pdfgen_doc_get_metadata(PdfgenDoc* doc, int32_t field, uint8_t** out_data, size_t* out_len);
+int32_t pdfgen_doc_get_page_text(PdfgenDoc* doc, int32_t slot, uint8_t** out_data, size_t* out_len);
+int32_t pdfgen_doc_get_page_band_style(PdfgenDoc* doc, int32_t band, int32_t* out_font, float* out_size);
+int32_t pdfgen_doc_get_page_numbering(PdfgenDoc* doc, uint32_t* out_first_page_number, int32_t* out_skip_first_page);
+int32_t pdfgen_doc_get_pdfa(PdfgenDoc* doc, int32_t* out_level);
+int32_t pdfgen_doc_get_pdfua(PdfgenDoc* doc, int32_t* out_level);
+int32_t pdfgen_doc_get_encryption(PdfgenDoc* doc, int32_t* out_level, int32_t* out_permissions);
+int32_t pdfgen_doc_font_name(PdfgenDoc* doc, int32_t font, uint8_t** out_data, size_t* out_len);
+int32_t pdfgen_doc_text_width(PdfgenDoc* doc, char* text, int32_t font, float size, float* out_width);
 */
 import "C"
 
@@ -598,7 +609,7 @@ func (d *Document) GetLimit(limit Limit) (uint64, error) {
 // fractional seconds (Document.SetCreated and Document.SetModified take a time.Time instead). Nothing is
 // written by default and nothing comes from the clock or the environment.
 //
-// There is no getter: the caller knows what it set. Set metadata before Render; it is written then. The
+// GetMetadata reads a field back. Set metadata before Render; it is written then. The
 // empty string clears the field; when no field is left set, Render writes no metadata objects. An unknown
 // field or a rejected value (a control character, a value over 64 KiB, a bad language tag, a bad date) is a
 // *Error with code -3, and the old value stays. A value that contains a NUL character is rejected before
@@ -716,7 +727,7 @@ func (d *Document) ClearEncryption() error {
 // seconds part (e.g. +05:30:15) is cut toward zero to whole minutes (+05:30) and the local time is
 // recomputed, so the instant is preserved (as in the Java binding). Years outside 1 to 9999 are not
 // special-cased: the native library rejects them with a *Error with code -3, and the old date stays.
-// There is no getter; set it before Render. See SetMetadata for the other rules.
+// ClearCreated clears it too. GetCreated reads it back; set it before Render. See SetMetadata for the other rules.
 func (d *Document) SetCreated(t time.Time) error {
 	return d.SetMetadata(MetadataCreated, formatDate(t))
 }
@@ -733,7 +744,7 @@ func (d *Document) SetModified(t time.Time) error {
 // page count minus 1), {{ and }} (a literal { and }); any other { or } is rejected. Nothing is set by
 // default, and a document whose slots are all empty renders as without this call.
 //
-// There is no getter. Set the text before Render. An unknown slot or a rejected text is a *Error with code
+// GetPageText reads it back. Set the text before Render. An unknown slot or a rejected text is a *Error with code
 // -3, invalid UTF-8 is a *Error with code -2, and the old text stays. A text that contains a NUL character
 // is rejected before any native call with a plain error (not a *Error), like the other argument checks
 // made in Go, and the old text stays. Render fails with a *Error with code -4 if the slots of a band
@@ -818,6 +829,273 @@ func formatDate(t time.Time) string {
 		t = t.In(time.FixedZone("", off-off%60))
 	}
 	return t.Format("2006-01-02T15:04:05Z07:00")
+}
+
+// ClearCreated clears the creation date, so that Render writes none. It is SetMetadata(MetadataCreated, "").
+func (d *Document) ClearCreated() error {
+	return d.SetMetadata(MetadataCreated, "")
+}
+
+// ClearModified clears the modification date, so that Render writes none. It is
+// SetMetadata(MetadataModified, "").
+func (d *Document) ClearModified() error {
+	return d.SetMetadata(MetadataModified, "")
+}
+
+// PageSetup is the page size and the margins of a document, in points, as SetPage takes them.
+type PageSetup struct {
+	Width, Height                                    float32
+	MarginTop, MarginRight, MarginBottom, MarginLeft float32
+}
+
+// GetPage returns the page size and the margins in points: 595 x 842 with 50 on every side until SetPage
+// changes them.
+func (d *Document) GetPage() (PageSetup, error) {
+	var w, h, mt, mr, mb, ml C.float
+	err := d.use(func(doc *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_get_page(doc, &w, &h, &mt, &mr, &mb, &ml) })
+	})
+	if err != nil {
+		return PageSetup{}, err
+	}
+	return PageSetup{
+		Width: float32(w), Height: float32(h),
+		MarginTop: float32(mt), MarginRight: float32(mr), MarginBottom: float32(mb), MarginLeft: float32(ml),
+	}, nil
+}
+
+// readText runs a native reader that returns a text buffer. The buffer is copied and released once with the
+// length the call returned. ok is false when the text is not set (a NULL buffer), which is not an error.
+func (d *Document) readText(native func(*C.PdfgenDoc, **C.uint8_t, *C.size_t) C.int32_t) (text string, ok bool, err error) {
+	err = d.use(func(h *C.PdfgenDoc) error {
+		var data *C.uint8_t
+		var n C.size_t
+		if err := call(func() C.int32_t { return native(h, &data, &n) }); err != nil {
+			return err
+		}
+		defer C.pdfgen_buffer_free(data, n)
+		if data == nil {
+			return nil
+		}
+		// n counts the NUL that ends the text.
+		text = string(unsafe.Slice((*byte)(unsafe.Pointer(data)), int(n)-1))
+		ok = true
+		return nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return text, ok, nil
+}
+
+// GetMetadata returns one metadata field as stored (UTF-8, including characters outside the BMP). ok is false
+// when the field is not set (never set, or cleared), which is not an error. A date comes back as
+// "YYYY-MM-DDTHH:MM:SS" followed by "Z" or "+HH:MM" / "-HH:MM" (an offset of +00:00 comes back as "Z"). An
+// unknown field is a *Error with code -3.
+func (d *Document) GetMetadata(field MetadataField) (value string, ok bool, err error) {
+	return d.readText(func(h *C.PdfgenDoc, data **C.uint8_t, n *C.size_t) C.int32_t {
+		return C.pdfgen_doc_get_metadata(h, C.int32_t(field), data, n)
+	})
+}
+
+func (d *Document) getDate(field MetadataField) (time.Time, bool, error) {
+	s, ok, err := d.GetMetadata(field)
+	if err != nil || !ok {
+		return time.Time{}, false, err
+	}
+	t, err := time.Parse("2006-01-02T15:04:05Z07:00", s)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("pdfgen: unreadable date %q: %w", s, err)
+	}
+	return t, true, nil
+}
+
+// GetCreated returns the creation date with the offset it was set with (a zero offset is UTC). ok is false
+// when the date is not set.
+func (d *Document) GetCreated() (t time.Time, ok bool, err error) {
+	return d.getDate(MetadataCreated)
+}
+
+// GetModified is GetCreated for the modification date.
+func (d *Document) GetModified() (t time.Time, ok bool, err error) {
+	return d.getDate(MetadataModified)
+}
+
+// GetPageText returns the text of one header or footer slot as set, with {page}, {pages}, {{ and }} as
+// written, not expanded. ok is false when the slot has no text. An unknown slot is a *Error with code -3.
+func (d *Document) GetPageText(slot PageSlot) (text string, ok bool, err error) {
+	return d.readText(func(h *C.PdfgenDoc, data **C.uint8_t, n *C.size_t) C.int32_t {
+		return C.pdfgen_doc_get_page_text(h, C.int32_t(slot), data, n)
+	})
+}
+
+// BandStyle is the font and size of a header or footer band. When CustomFont is nil the font is the built-in
+// Font; otherwise it is the font from Document.AddFont and Font is not meaningful. Size is in points.
+type BandStyle struct {
+	Font       Font
+	CustomFont *CustomFont
+	Size       float32
+}
+
+// GetPageBandStyle returns the font and size of the header or the footer band (Helvetica, 9 until
+// SetPageBandStyle changes it). A font added with AddFont comes back as a *CustomFont of this document, which
+// SetPageBandStyleWithFont and the other WithFont methods accept; it is a new value for the same font, so
+// compare fonts by FontNameWithFont, not by pointer. An unknown band is a *Error with code -3.
+func (d *Document) GetPageBandStyle(band Band) (BandStyle, error) {
+	var font C.int32_t
+	var size C.float
+	err := d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_get_page_band_style(h, C.int32_t(band), &font, &size) })
+	})
+	if err != nil {
+		return BandStyle{}, err
+	}
+	if int32(font) > int32(CourierBold) {
+		return BandStyle{CustomFont: &CustomFont{s: d.s, code: int32(font)}, Size: float32(size)}, nil
+	}
+	return BandStyle{Font: Font(font), Size: float32(size)}, nil
+}
+
+// PageNumbering is what SetPageNumbering sets.
+type PageNumbering struct {
+	FirstPageNumber uint32
+	SkipFirstPage   bool
+}
+
+// GetPageNumbering returns the number {page} shows on the first page (1 until changed) and whether the first
+// page has no header and footer.
+func (d *Document) GetPageNumbering() (PageNumbering, error) {
+	var first C.uint32_t
+	var skip C.int32_t
+	err := d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_get_page_numbering(h, &first, &skip) })
+	})
+	if err != nil {
+		return PageNumbering{}, err
+	}
+	return PageNumbering{FirstPageNumber: uint32(first), SkipFirstPage: skip != 0}, nil
+}
+
+// GetPdfa returns the PDF/A level: PdfaOff or PdfaA4.
+func (d *Document) GetPdfa() (PdfaLevel, error) {
+	var level C.int32_t
+	err := d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_get_pdfa(h, &level) })
+	})
+	if err != nil {
+		return 0, err
+	}
+	return PdfaLevel(level), nil
+}
+
+// GetPdfUa returns the PDF/UA level: PdfUaOff or PdfUa2.
+func (d *Document) GetPdfUa() (PdfUaLevel, error) {
+	var level C.int32_t
+	err := d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_get_pdfua(h, &level) })
+	})
+	if err != nil {
+		return 0, err
+	}
+	return PdfUaLevel(level), nil
+}
+
+// EncryptionInfo is the encryption of a document as SetEncryption set it. The passwords are secrets and can
+// not be read back.
+type EncryptionInfo struct {
+	// Enabled is true after SetEncryption and false after ClearEncryption or when it was never called.
+	Enabled bool
+	// Permissions is the sum of the Perm flags as passed to SetEncryption (PermAccessibility only if it was
+	// passed), or 0 when Enabled is false. SetEncryption accepts it back as one argument.
+	Permissions Permission
+}
+
+// GetEncryption returns whether encryption is on and the permissions asked for. A SetEncryption that was
+// refused leaves the previous values.
+func (d *Document) GetEncryption() (EncryptionInfo, error) {
+	var level, perms C.int32_t
+	err := d.use(func(h *C.PdfgenDoc) error {
+		return call(func() C.int32_t { return C.pdfgen_doc_get_encryption(h, &level, &perms) })
+	})
+	if err != nil {
+		return EncryptionInfo{}, err
+	}
+	return EncryptionInfo{Enabled: level == C.PDFGEN_ENCRYPT_AES256, Permissions: Permission(perms)}, nil
+}
+
+// ownFont returns the native code of font, or an error for a nil font or one from another Document.
+func (d *Document) ownFont(font *CustomFont) (int32, error) {
+	if font == nil {
+		return 0, errors.New("pdfgen: font must not be nil")
+	}
+	if d == nil || font.s != d.s {
+		return 0, errors.New("pdfgen: font belongs to a different document")
+	}
+	return font.code, nil
+}
+
+func (d *Document) fontName(font int32) (string, error) {
+	name, _, err := d.readText(func(h *C.PdfgenDoc, data **C.uint8_t, n *C.size_t) C.int32_t {
+		return C.pdfgen_doc_font_name(h, C.int32_t(font), data, n)
+	})
+	return name, err
+}
+
+// FontName returns the PostScript name of a built-in face: Helvetica, Helvetica-Bold, Courier or
+// Courier-Bold. A value that is not one of the four is a *Error with code -3.
+func (d *Document) FontName(font Font) (string, error) {
+	return d.fontName(int32(font))
+}
+
+// FontNameWithFont is FontName for a font from Document.AddFont: the name its file declares, cut to the
+// characters A-Z a-z 0-9 _ - and 40 of them, or "Embedded" if there is none. A font from another Document is
+// rejected before any native call.
+func (d *Document) FontNameWithFont(font *CustomFont) (string, error) {
+	code, err := d.ownFont(font)
+	if err != nil {
+		return "", err
+	}
+	return d.fontName(code)
+}
+
+// TextWidth returns the width in points of text on one line in a built-in face at size points: the sum of the
+// advance widths times size / 1000, without kerning or wrapping. A newline is one more character. The faces
+// are WinAnsi: printable ASCII and U+00A0 to U+00FF are themselves, and every other character (controls,
+// the euro sign, curly quotes, Cyrillic, CJK, emoji) is measured as the "?" that AddText draws in its place.
+// The empty string is 0. A size that is not finite and above 0, or so large that the width is not finite, or
+// a font that is not one of the four, is a *Error with code -3; invalid UTF-8 is a *Error with code -2; a
+// text with a NUL character is rejected before any native call with a plain error (not a *Error).
+func (d *Document) TextWidth(text string, font Font, size float32) (float32, error) {
+	return d.textWidth(text, int32(font), size)
+}
+
+// TextWidthWithFont is TextWidth for a font from Document.AddFont, measured by its glyph advances: a
+// character the font has no glyph for counts as the advance of glyph 0, and none counts for less than 1/1000
+// em. A font from another Document is rejected before any native call.
+func (d *Document) TextWidthWithFont(text string, font *CustomFont, size float32) (float32, error) {
+	code, err := d.ownFont(font)
+	if err != nil {
+		return 0, err
+	}
+	return d.textWidth(text, code, size)
+}
+
+func (d *Document) textWidth(text string, font int32, size float32) (float32, error) {
+	var width C.float
+	err := d.use(func(h *C.PdfgenDoc) error {
+		c, err := cString(text, "text")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_text_width(h, c, C.int32_t(font), C.float(size), &width)
+		})
+	})
+	if err != nil {
+		return 0, err
+	}
+	return float32(width), nil
 }
 
 // AddPageBreak starts a new page.

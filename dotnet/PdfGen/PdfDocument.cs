@@ -153,6 +153,32 @@ public sealed class PdfCustomFont
     }
 }
 
+/// <summary>The page size and margins, in points (1/72 inch), as <see cref="PdfDocument.GetPage"/> reads them.</summary>
+public sealed record PdfPageSetup(float Width, float Height, float MarginTop, float MarginRight, float MarginBottom, float MarginLeft);
+
+/// <summary>
+/// The font and size of a band, as <see cref="PdfDocument.GetPageBandStyle"/> reads them. <see cref="Font"/> is the
+/// same kind of object <see cref="PdfDocument.SetPageBandStyle(PdfBand, PdfFont, float)"/> and
+/// <see cref="PdfDocument.SetPageBandStyle(PdfBand, PdfCustomFont, float)"/> take: a <see cref="PdfFont"/> for a
+/// built-in face, or the very <see cref="PdfCustomFont"/> object <see cref="PdfDocument.AddFont"/> returned.
+/// </summary>
+/// <param name="Font">A boxed <see cref="PdfFont"/> or a <see cref="PdfCustomFont"/>.</param>
+/// <param name="Size">The size in points.</param>
+public sealed record PdfBandStyle(object Font, float Size);
+
+/// <summary>The numbering of <see cref="PdfDocument.SetPageNumbering"/>, as <see cref="PdfDocument.GetPageNumbering"/> reads it.</summary>
+/// <param name="FirstPageNumber">The number <c>{page}</c> shows on the first page.</param>
+/// <param name="SkipFirstPage">The first page has no header and footer.</param>
+public sealed record PdfPageNumbering(uint FirstPageNumber, bool SkipFirstPage);
+
+/// <summary>
+/// The encryption of <see cref="PdfDocument.SetEncryption"/>, as <see cref="PdfDocument.GetEncryption"/> reads it. The
+/// passwords are not part of it: the library never hands a password back.
+/// </summary>
+/// <param name="Enabled">Whether <see cref="PdfDocument.Render"/> encrypts the file (AES-256).</param>
+/// <param name="Permissions">The rights as they were passed to <see cref="PdfDocument.SetEncryption"/>, including <see cref="PdfPermissions.Accessibility"/> only if it was passed; <see cref="PdfPermissions.None"/> when encryption is off.</param>
+public sealed record PdfEncryptionInfo(bool Enabled, PdfPermissions Permissions);
+
 /// <summary>Raised when the native library reports an error.</summary>
 public sealed class PdfException : Exception
 {
@@ -172,6 +198,18 @@ internal static class Interop
 
     internal static string LastError() =>
         Marshal.PtrToStringUTF8(Native.pdfgen_last_error()) ?? "";
+
+    /// <summary>
+    /// Copies the text a reader returned and releases its buffer with the length the call returned (which counts the
+    /// NUL after the text), once. A null pointer is a value that is not set: null, and nothing to release. Call it
+    /// only after the call succeeded; after an error the out values were not written.
+    /// </summary>
+    internal static string? TakeText(IntPtr data, UIntPtr len)
+    {
+        if (data == IntPtr.Zero) return null;
+        try { return Marshal.PtrToStringUTF8(data, checked((int)len) - 1); }
+        finally { Native.pdfgen_buffer_free(data, len); }
+    }
 
     /// <summary>
     /// Rejects a string the C side would read only up to its first NUL. The other wrappers refuse it too: a
@@ -287,6 +325,8 @@ public sealed class PdfDocument : IDisposable
 {
     private IntPtr _handle;
     private readonly object _gate = new();
+    // The fonts AddFont handed out by code, so a reader that returns a code gives back the same object.
+    private readonly Dictionary<int, PdfCustomFont> _fonts = new();
 
     public PdfDocument()
     {
@@ -338,8 +378,8 @@ public sealed class PdfDocument : IDisposable
     }
 
     /// <summary>
-    /// Sets one document property, or clears it when <paramref name="value"/> is <c>null</c> or empty. There is
-    /// no getter: the caller knows what it set. Set properties before <see cref="Render"/>; a document that sets
+    /// Sets one document property, or clears it when <paramref name="value"/> is <c>null</c> or empty;
+    /// <see cref="GetMetadata"/> reads it back. Set properties before <see cref="Render"/>; a document that sets
     /// none renders without any metadata and no value comes from the clock or the environment. A text field
     /// holds at most 64 KiB of UTF-8 and no control character other than TAB, LF and CR.
     /// <see cref="PdfMetadataField.Created"/> and <see cref="PdfMetadataField.Modified"/> take an ISO 8601 string
@@ -497,7 +537,7 @@ public sealed class PdfDocument : IDisposable
     /// Sets the text of one header or footer slot, or clears it when <paramref name="text"/> is <c>null</c> or
     /// empty. A text is at most 1024 bytes of UTF-8, has no control character except TAB (drawn as a space), and
     /// may hold <c>{page}</c> (the page number), <c>{pages}</c> (the number of the last page), <c>{{</c> and
-    /// <c>}}</c> (a literal brace); any other brace is rejected. There is no getter. A document whose slots are
+    /// <c>}}</c> (a literal brace); any other brace is rejected. <see cref="GetPageText"/> reads it back. A document whose slots are
     /// all empty renders as before; <see cref="Render"/> throws <see cref="PdfException"/> if the slots of a band
     /// overlap on some page or one is wider than the text width (495 pt by default). An unknown slot or a rejected text throws
     /// <see cref="PdfException"/> (code -3) and keeps the old text. A text containing a NUL character throws
@@ -586,8 +626,8 @@ public sealed class PdfDocument : IDisposable
     /// <summary>
     /// Sets the creation date (<c>/CreationDate</c>, <c>xmp:CreateDate</c>), or clears it when
     /// <paramref name="value"/> is <c>null</c>. The date is written with its own offset (<c>Z</c> for a zero
-    /// offset) and fractional seconds are truncated, not rounded. There is no getter; set it before
-    /// <see cref="Render"/>.
+    /// offset) and fractional seconds are truncated, not rounded. <see cref="GetCreated"/> reads it back; set it
+    /// before <see cref="Render"/>.
     /// </summary>
     public PdfDocument SetCreated(DateTimeOffset? value) =>
         SetMetadata(PdfMetadataField.Created, FormatDate(value));
@@ -595,8 +635,8 @@ public sealed class PdfDocument : IDisposable
     /// <summary>
     /// Sets the modification date (<c>/ModDate</c>, <c>xmp:ModifyDate</c>), or clears it when
     /// <paramref name="value"/> is <c>null</c>. The date is written with its own offset (<c>Z</c> for a zero
-    /// offset) and fractional seconds are truncated, not rounded. There is no getter; set it before
-    /// <see cref="Render"/>.
+    /// offset) and fractional seconds are truncated, not rounded. <see cref="GetModified"/> reads it back; set it
+    /// before <see cref="Render"/>.
     /// </summary>
     public PdfDocument SetModified(DateTimeOffset? value) =>
         SetMetadata(PdfMetadataField.Modified, FormatDate(value));
@@ -870,12 +910,15 @@ public sealed class PdfDocument : IDisposable
     {
         ArgumentNullException.ThrowIfNull(fontData);
         int code;
+        PdfCustomFont font;
         lock (_gate)
         {
             Interop.Check(Native.pdfgen_doc_add_font(Handle, fontData, (UIntPtr)fontData.Length, out code));
+            font = new PdfCustomFont(this, code);
+            _fonts.Add(code, font);
             GC.KeepAlive(this);
         }
-        return new PdfCustomFont(this, code);
+        return font;
     }
 
     /// <summary>
@@ -1094,6 +1137,229 @@ public sealed class PdfDocument : IDisposable
     }
 
     public void Save(string path) => File.WriteAllBytes(path, Render());
+
+    /// <summary>
+    /// The page size and the margins in points, as <see cref="SetPage"/> set them: A4, 595 x 842 with 50 pt margins
+    /// on every side until changed.
+    /// </summary>
+    public PdfPageSetup GetPage()
+    {
+        float width, height, top, right, bottom, left;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_page(Handle, out width, out height, out top, out right, out bottom, out left));
+            GC.KeepAlive(this);
+        }
+        return new PdfPageSetup(width, height, top, right, bottom, left);
+    }
+
+    /// <summary>
+    /// One document property as <see cref="SetMetadata"/> stored it, or <c>null</c> when it is not set (never set, or
+    /// cleared). A text field comes back exactly as set. <see cref="PdfMetadataField.Created"/> and
+    /// <see cref="PdfMetadataField.Modified"/> come back in the ISO form <c>YYYY-MM-DDTHH:MM:SS</c> followed by
+    /// <c>Z</c> or <c>+HH:MM</c> / <c>-HH:MM</c>, with <c>+00:00</c> as <c>Z</c>; <see cref="GetCreated"/> and
+    /// <see cref="GetModified"/> return them as <see cref="DateTimeOffset"/>. An unknown field throws
+    /// <see cref="PdfException"/> (code -3).
+    /// </summary>
+    public string? GetMetadata(PdfMetadataField field)
+    {
+        IntPtr data;
+        UIntPtr len;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_metadata(Handle, (int)field, out data, out len));
+            GC.KeepAlive(this);
+        }
+        return Interop.TakeText(data, len);
+    }
+
+    /// <summary>
+    /// The creation date, with the offset it was set with (not converted to UTC), or <c>null</c> when it is not set.
+    /// A date set as text with <see cref="SetMetadata"/> that a <see cref="DateTimeOffset"/> cannot hold (an offset
+    /// beyond +-14:00, or an instant outside the years 1 to 9999 in UTC) throws <see cref="FormatException"/>;
+    /// <see cref="GetMetadata"/> returns its text.
+    /// </summary>
+    public DateTimeOffset? GetCreated() => GetDate(PdfMetadataField.Created);
+
+    /// <summary>The modification date, as <see cref="GetCreated"/> reads the creation date.</summary>
+    public DateTimeOffset? GetModified() => GetDate(PdfMetadataField.Modified);
+
+    private DateTimeOffset? GetDate(PdfMetadataField field)
+    {
+        if (GetMetadata(field) is not { } text) return null;
+        // K reads both Z and an offset such as +08:00, and keeps the offset.
+        if (!DateTimeOffset.TryParseExact(text, "yyyy-MM-dd'T'HH:mm:ssK", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var date))
+            throw new FormatException($"the {field} date \"{text}\" cannot be held by a DateTimeOffset; GetMetadata returns its text");
+        return date;
+    }
+
+    /// <summary>
+    /// The text of one header or footer slot as <see cref="SetPageText"/> set it, with <c>{page}</c>, <c>{pages}</c>,
+    /// <c>{{</c> and <c>}}</c> as written, not expanded; <c>null</c> when the slot has no text. An unknown slot throws
+    /// <see cref="PdfException"/> (code -3).
+    /// </summary>
+    public string? GetPageText(PdfPageSlot slot)
+    {
+        IntPtr data;
+        UIntPtr len;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_page_text(Handle, (int)slot, out data, out len));
+            GC.KeepAlive(this);
+        }
+        return Interop.TakeText(data, len);
+    }
+
+    /// <summary>
+    /// The font and size of a band (Helvetica, 9 pt until changed), as <see cref="SetPageBandStyle(PdfBand, PdfFont, float)"/>
+    /// or <see cref="SetPageBandStyle(PdfBand, PdfCustomFont, float)"/> set them: <see cref="PdfBandStyle.Font"/> is a
+    /// <see cref="PdfFont"/> or the <see cref="PdfCustomFont"/> object <see cref="AddFont"/> returned. An unknown band
+    /// throws <see cref="PdfException"/> (code -3).
+    /// </summary>
+    public PdfBandStyle GetPageBandStyle(PdfBand band)
+    {
+        int code;
+        float size;
+        object font;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_page_band_style(Handle, (int)band, out code, out size));
+            // Only AddFont makes a code above the built-in ones, and it keeps the object.
+            font = _fonts.TryGetValue(code, out var custom) ? custom : (PdfFont)code;
+            GC.KeepAlive(this);
+        }
+        return new PdfBandStyle(font, size);
+    }
+
+    /// <summary>The numbering of <see cref="SetPageNumbering"/>: the number <c>{page}</c> shows on the first page (1 until changed) and whether the first page has no header and footer.</summary>
+    public PdfPageNumbering GetPageNumbering()
+    {
+        uint first;
+        int skip;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_page_numbering(Handle, out first, out skip));
+            GC.KeepAlive(this);
+        }
+        return new PdfPageNumbering(first, skip != 0);
+    }
+
+    /// <summary>The PDF/A level of <see cref="SetPdfa"/>; <see cref="PdfaLevel.Off"/> until changed.</summary>
+    public PdfaLevel GetPdfa()
+    {
+        int level;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_pdfa(Handle, out level));
+            GC.KeepAlive(this);
+        }
+        return (PdfaLevel)level;
+    }
+
+    /// <summary>The PDF/UA level of <see cref="SetPdfUa"/>; <see cref="PdfUaLevel.Off"/> until changed.</summary>
+    public PdfUaLevel GetPdfUa()
+    {
+        int level;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_pdfua(Handle, out level));
+            GC.KeepAlive(this);
+        }
+        return (PdfUaLevel)level;
+    }
+
+    /// <summary>
+    /// Whether <see cref="Render"/> encrypts the file and with which rights, as <see cref="SetEncryption"/> and
+    /// <see cref="ClearEncryption"/> left them. A refused <see cref="SetEncryption"/> leaves the previous state
+    /// readable. <see cref="PdfEncryptionInfo.Permissions"/> is <see cref="PdfPermissions.None"/> when encryption is off.
+    /// The passwords can not be read back.
+    /// </summary>
+    public PdfEncryptionInfo GetEncryption()
+    {
+        int level, permissions;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_get_encryption(Handle, out level, out permissions));
+            GC.KeepAlive(this);
+        }
+        return new PdfEncryptionInfo(level != EncryptOff, (PdfPermissions)permissions);
+    }
+
+    /// <summary>
+    /// The PostScript name of a built-in face: <c>Helvetica</c>, <c>Helvetica-Bold</c>, <c>Courier</c> or
+    /// <c>Courier-Bold</c>. A value that is not one of the four throws <see cref="PdfException"/> (code -3).
+    /// </summary>
+    public string GetFontName(PdfFont font) => FontName((int)font);
+
+    /// <summary>
+    /// The PostScript name of a font from <see cref="AddFont"/>: the name its file declares, cut to the characters
+    /// <c>A-Z a-z 0-9 _ -</c> and 40 of them, or <c>Embedded</c> if none is left. Throws
+    /// <see cref="ArgumentException"/> if the font belongs to another document.
+    /// </summary>
+    public string GetFontName(PdfCustomFont font)
+    {
+        ArgumentNullException.ThrowIfNull(font);
+        if (!ReferenceEquals(font.Owner, this))
+            throw new ArgumentException("font belongs to another document", nameof(font));
+        return FontName(font.Code);
+    }
+
+    private string FontName(int font)
+    {
+        IntPtr data;
+        UIntPtr len;
+        lock (_gate)
+        {
+            Interop.Check(Native.pdfgen_doc_font_name(Handle, font, out data, out len));
+            GC.KeepAlive(this);
+        }
+        // A font always has a name: the value is never unset.
+        return Interop.TakeText(data, len)!;
+    }
+
+    /// <summary>
+    /// The width in points of <paramref name="text"/> on one line in a built-in face at <paramref name="size"/>
+    /// (finite and above 0), the sum of the advance widths times size / 1000. There is no kerning and no wrapping: a
+    /// newline is one more character, so measure a paragraph line by line. A character the face cannot write, which
+    /// is every one outside printable ASCII and U+00A0 to U+00FF (control characters, the euro sign, curly quotes,
+    /// Cyrillic, CJK, emoji), is measured as <c>?</c>, once per character, as <see cref="AddText(string, PdfFont, float)"/>
+    /// draws it. The empty string is 0. A size that is not finite and above 0, a value of <paramref name="font"/>
+    /// that is not a face, or a width that is not finite throws <see cref="PdfException"/> (code -3). A null text
+    /// throws <see cref="ArgumentNullException"/>; a text containing NUL throws <see cref="ArgumentException"/>.
+    /// </summary>
+    public float TextWidth(string text, PdfFont font = PdfFont.Helvetica, float size = 12f) =>
+        MeasureText(text, (int)font, size);
+
+    /// <summary>
+    /// As <see cref="TextWidth(string, PdfFont, float)"/> in a font from <see cref="AddFont"/>: each character counts
+    /// as its glyph's advance, a character the font has no glyph for as the advance of glyph 0 (what
+    /// <see cref="AddText(string, PdfCustomFont, float)"/> draws), and none for less than 1/1000 em. Throws
+    /// <see cref="ArgumentException"/> if the font belongs to another document.
+    /// </summary>
+    public float TextWidth(string text, PdfCustomFont font, float size = 12f)
+    {
+        ArgumentNullException.ThrowIfNull(font);
+        if (!ReferenceEquals(font.Owner, this))
+            throw new ArgumentException("font belongs to another document", nameof(font));
+        return MeasureText(text, font.Code, size);
+    }
+
+    private float MeasureText(string text, int font, float size)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        Interop.NoNul(text, nameof(text));
+        float width;
+        lock (_gate)
+        {
+            var h = Handle;
+            var p = Marshal.StringToCoTaskMemUTF8(text);
+            try { Interop.Check(Native.pdfgen_doc_text_width(h, p, font, size, out width)); }
+            finally { Marshal.FreeCoTaskMem(p); }
+            GC.KeepAlive(this);
+        }
+        return width;
+    }
 
     public void Dispose()
     {

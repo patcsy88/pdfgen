@@ -70,6 +70,8 @@ export const scenarios = {
       addText: attempt(() => doc.addText('x', forged())),
       nameFont: attempt(() => doc.nameFont('n', forged())),
       setPageBandStyle: attempt(() => doc.setPageBandStyle(0, forged(), 9)),
+      fontName: attempt(() => doc.fontName(forged())),
+      textWidth: attempt(() => doc.textWidth('x', forged())),
       addTable: attempt(() => doc.addTable(table, forged())),
     };
     return { results, ran, alive: alive(doc) };

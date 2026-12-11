@@ -9,9 +9,10 @@
 //! - Panics never cross the boundary; they become `PDFGEN_ERR_PANIC`.
 
 use pdfgen_core::{
-    AnnotKind, Block, Document, Encryption, Error, Field, FieldKind, Font, FontId, FontRef, HeaderFooter, HtmlOptions, Image, Link, PdfaLevel, PdfuaLevel, Permissions, Svg,
+    AnnotKind, Block, Document, Encryption, EncryptionLevel, Error, Field, FieldKind, Font, FontId, FontRef, HeaderFooter, HtmlOptions, Image, Link, PdfaLevel, PdfuaLevel, Permissions, Svg,
     Table, Timestamp, MAX_BOOKMARK_LEVEL, MAX_PASSWORD_BYTES,
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1205,6 +1206,304 @@ pub unsafe extern "C" fn pdfgen_buffer_free(data: *mut u8, len: usize) {
     if !data.is_null() {
         drop(Box::from_raw(ptr::slice_from_raw_parts_mut(data, len)));
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Readers: what a caller can ask a document it built, and the text measure.
+//
+// Conventions shared by every function below:
+// - Each rejects a NULL pointer (the document and every out-param) with `PDFGEN_ERR_NULL`.
+// - An out-param is written only on success. On any failure it keeps whatever the caller put there (this differs
+//   from `pdfgen_doc_render` and `pdfgen_doc_get_limit`, which clear theirs): do not read it after an error.
+// - A text value is handed back as a buffer, the way `pdfgen_doc_render` hands back the file: `*out_data` points to
+//   `*out_len` bytes to release with `pdfgen_buffer_free(*out_data, *out_len)`. The buffer is the UTF-8 text and a
+//   closing NUL, so `*out_len` counts the NUL and the text is a NUL-terminated string. A value that is not set is
+//   `*out_data == NULL` and `*out_len == 0`, which is never a set value (a set value is at least 2 bytes).
+
+/// Checks that both out-params of a text reader are writable.
+fn check_out_text(out_data: *mut *mut u8, out_len: *mut usize) -> Result<(), i32> {
+    if out_data.is_null() || out_len.is_null() {
+        return Err(fail(PDFGEN_ERR_NULL, "null output pointer"));
+    }
+    Ok(())
+}
+
+/// Checks that an out-param is writable.
+fn check_out<T>(p: *mut T) -> Result<(), i32> {
+    if p.is_null() {
+        return Err(fail(PDFGEN_ERR_NULL, "null output pointer"));
+    }
+    Ok(())
+}
+
+/// Hands `text` to the caller as a buffer for `pdfgen_buffer_free` (the text and a closing NUL), or NULL and 0 for
+/// `None`. `text` has no NUL of its own: every text a reader returns passed a core check that refuses controls.
+///
+/// # Safety
+/// `out_data` and `out_len` writable.
+unsafe fn put_text(text: Option<&str>, out_data: *mut *mut u8, out_len: *mut usize) {
+    let Some(text) = text else {
+        *out_data = ptr::null_mut();
+        *out_len = 0;
+        return;
+    };
+    let mut v = Vec::with_capacity(text.len() + 1);
+    v.extend_from_slice(text.as_bytes());
+    v.push(0);
+    let b = v.into_boxed_slice();
+    *out_len = b.len();
+    *out_data = Box::into_raw(b).cast::<u8>();
+}
+
+/// Reads the page size and margins of the document, in points, as set by `pdfgen_doc_set_page` (A4, 50 pt
+/// margins by default). All six out-params are written on success.
+///
+/// # Safety
+/// `doc` valid handle; the six out pointers writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_page(
+    doc: *const PdfgenDoc,
+    out_width: *mut f32,
+    out_height: *mut f32,
+    out_margin_top: *mut f32,
+    out_margin_right: *mut f32,
+    out_margin_bottom: *mut f32,
+    out_margin_left: *mut f32,
+) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out(out_width));
+        tri!(check_out(out_height));
+        tri!(check_out(out_margin_top));
+        tri!(check_out(out_margin_right));
+        tri!(check_out(out_margin_bottom));
+        tri!(check_out(out_margin_left));
+        let p = doc.0.page();
+        *out_width = p.width;
+        *out_height = p.height;
+        *out_margin_top = p.margin_top;
+        *out_margin_right = p.margin_right;
+        *out_margin_bottom = p.margin_bottom;
+        *out_margin_left = p.margin_left;
+        PDFGEN_OK
+    })
+}
+
+/// Reads one metadata field. `field` is a `PDFGEN_META_*` id. A field that is not set is NULL and 0 in the
+/// out-params; a text field is returned as set; a date is returned as `YYYY-MM-DDTHH:MM:SS` followed by `Z` (zero
+/// offset) or `+HH:MM` / `-HH:MM`, which `pdfgen_doc_set_metadata` accepts back (`+00:00` comes back as `Z`).
+///
+/// # Safety
+/// `doc` valid handle; `out_data` and `out_len` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_metadata(doc: *const PdfgenDoc, field: i32, out_data: *mut *mut u8, out_len: *mut usize) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out_text(out_data, out_len));
+        let m = doc.0.metadata();
+        let text: Option<Cow<str>> = match field {
+            PDFGEN_META_TITLE => m.title.as_deref().map(Cow::Borrowed),
+            PDFGEN_META_AUTHOR => m.author.as_deref().map(Cow::Borrowed),
+            PDFGEN_META_SUBJECT => m.subject.as_deref().map(Cow::Borrowed),
+            PDFGEN_META_KEYWORDS => m.keywords.as_deref().map(Cow::Borrowed),
+            PDFGEN_META_CREATOR => m.creator.as_deref().map(Cow::Borrowed),
+            PDFGEN_META_PRODUCER => m.producer.as_deref().map(Cow::Borrowed),
+            PDFGEN_META_LANGUAGE => m.language.as_deref().map(Cow::Borrowed),
+            PDFGEN_META_CREATED => m.created.map(|t| Cow::Owned(t.to_string())),
+            PDFGEN_META_MODIFIED => m.modified.map(|t| Cow::Owned(t.to_string())),
+            _ => return fail(PDFGEN_ERR_ARG, "unknown metadata field id"),
+        };
+        put_text(text.as_deref(), out_data, out_len);
+        PDFGEN_OK
+    })
+}
+
+/// Reads the text of one header or footer slot, as set by `pdfgen_doc_set_page_text` (placeholders unexpanded).
+/// `slot` is a `PDFGEN_SLOT_*` id. An empty slot is NULL and 0 in the out-params.
+///
+/// # Safety
+/// `doc` valid handle; `out_data` and `out_len` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_page_text(doc: *const PdfgenDoc, slot: i32, out_data: *mut *mut u8, out_len: *mut usize) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out_text(out_data, out_len));
+        let hf = doc.0.header_footer();
+        let text = match slot {
+            PDFGEN_SLOT_HEADER_LEFT => &hf.header.left,
+            PDFGEN_SLOT_HEADER_CENTER => &hf.header.center,
+            PDFGEN_SLOT_HEADER_RIGHT => &hf.header.right,
+            PDFGEN_SLOT_FOOTER_LEFT => &hf.footer.left,
+            PDFGEN_SLOT_FOOTER_CENTER => &hf.footer.center,
+            PDFGEN_SLOT_FOOTER_RIGHT => &hf.footer.right,
+            _ => return fail(PDFGEN_ERR_ARG, "unknown page text slot id"),
+        };
+        put_text(text.as_deref(), out_data, out_len);
+        PDFGEN_OK
+    })
+}
+
+/// Reads the font and size of the header or the footer. `band` is a `PDFGEN_BAND_*` id. `*out_font` is a built-in
+/// code (0 to 3) or the code `pdfgen_doc_add_font` returned for this document.
+///
+/// # Safety
+/// `doc` valid handle; `out_font` and `out_size` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_page_band_style(doc: *const PdfgenDoc, band: i32, out_font: *mut i32, out_size: *mut f32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out(out_font));
+        tri!(check_out(out_size));
+        let hf = doc.0.header_footer();
+        let band = match band {
+            PDFGEN_BAND_HEADER => &hf.header,
+            PDFGEN_BAND_FOOTER => &hf.footer,
+            _ => return fail(PDFGEN_ERR_ARG, "unknown band id"),
+        };
+        let code = match band.font {
+            FontRef::Standard(f) => Font::ALL.iter().position(|x| *x == f).map(|i| i as i32),
+            FontRef::Custom(id) => doc.1.iter().find(|(_, held)| *held == id).map(|&(c, _)| c),
+        };
+        let Some(code) = code else {
+            return fail(PDFGEN_ERR_CORE, "the band font has no code");
+        };
+        *out_font = code;
+        *out_size = band.size;
+        PDFGEN_OK
+    })
+}
+
+/// Reads what `pdfgen_doc_set_page_numbering` sets: the number `{page}` shows on the first page (default 1) and
+/// whether the first page has no header and footer (1, else 0).
+///
+/// # Safety
+/// `doc` valid handle; `out_first_page_number` and `out_skip_first_page` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_page_numbering(doc: *const PdfgenDoc, out_first_page_number: *mut u32, out_skip_first_page: *mut i32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out(out_first_page_number));
+        tri!(check_out(out_skip_first_page));
+        let hf = doc.0.header_footer();
+        *out_first_page_number = hf.first_page_number;
+        *out_skip_first_page = i32::from(hf.skip_first_page);
+        PDFGEN_OK
+    })
+}
+
+/// Reads the PDF/A level: `PDFGEN_PDFA_OFF` or `PDFGEN_PDFA_4`.
+///
+/// # Safety
+/// `doc` valid handle; `out_level` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_pdfa(doc: *const PdfgenDoc, out_level: *mut i32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out(out_level));
+        *out_level = match doc.0.pdfa() {
+            None => PDFGEN_PDFA_OFF,
+            Some(PdfaLevel::A4) => PDFGEN_PDFA_4,
+            Some(_) => return fail(PDFGEN_ERR_CORE, "the PDF/A level has no id in this ABI"),
+        };
+        PDFGEN_OK
+    })
+}
+
+/// Reads the PDF/UA level: `PDFGEN_PDFUA_OFF` or `PDFGEN_PDFUA_2`.
+///
+/// # Safety
+/// `doc` valid handle; `out_level` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_pdfua(doc: *const PdfgenDoc, out_level: *mut i32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out(out_level));
+        *out_level = match doc.0.pdfua() {
+            None => PDFGEN_PDFUA_OFF,
+            Some(PdfuaLevel::Ua2) => PDFGEN_PDFUA_2,
+            Some(_) => return fail(PDFGEN_ERR_CORE, "the PDF/UA level has no id in this ABI"),
+        };
+        PDFGEN_OK
+    })
+}
+
+/// Reads the encryption level (`PDFGEN_ENCRYPT_OFF` or `PDFGEN_ENCRYPT_AES256`) and the permissions set with
+/// `pdfgen_doc_set_encryption`, a sum of `PDFGEN_PERM_*` exactly as it was passed (so with or without
+/// `PDFGEN_PERM_ACCESSIBILITY`). With encryption off `*out_permissions` is 0. The passwords are never readable.
+///
+/// # Safety
+/// `doc` valid handle; `out_level` and `out_permissions` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_get_encryption(doc: *const PdfgenDoc, out_level: *mut i32, out_permissions: *mut i32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out(out_level));
+        tri!(check_out(out_permissions));
+        let (level, permissions) = match doc.0.encryption() {
+            None => (PDFGEN_ENCRYPT_OFF, 0),
+            Some(e) => match e.level() {
+                EncryptionLevel::Aes256 => (PDFGEN_ENCRYPT_AES256, i32::from(e.permissions.bits())),
+                _ => return fail(PDFGEN_ERR_CORE, "the encryption level has no id in this ABI"),
+            },
+        };
+        *out_level = level;
+        *out_permissions = permissions;
+        PDFGEN_OK
+    })
+}
+
+/// The PostScript name of the font `font` (a built-in code 0 to 3 or a code from `pdfgen_doc_add_font` for this
+/// document), as a text buffer. A built-in face gives its base name (`Helvetica`, `Helvetica-Bold`, `Courier`,
+/// `Courier-Bold`); an added font gives the name its file declares, restricted to `A-Z a-z 0-9 _ -` and at most 40
+/// characters, or `Embedded` if the file has none usable. It is never NULL on success.
+///
+/// # Safety
+/// `doc` valid handle; `out_data` and `out_len` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_font_name(doc: *const PdfgenDoc, font: i32, out_data: *mut *mut u8, out_len: *mut usize) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out_text(out_data, out_len));
+        let font = tri!(font_from(doc, font));
+        match doc.0.font_name(font) {
+            Ok(name) => {
+                put_text(Some(name), out_data, out_len);
+                PDFGEN_OK
+            }
+            Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+        }
+    })
+}
+
+/// Width in points of `text` on one line in `font` at `size`: the advance widths added, as `pdfgen_doc_add_text`
+/// lays them out, with no wrapping (a newline is just one more character). `font` and `text` are as for
+/// `pdfgen_doc_add_text`; `size` must be finite and > 0. In a built-in face each character is measured as the
+/// WinAnsi byte it is written as: printable ASCII and U+00A0 to U+00FF as themselves, every other character (a
+/// control character, TAB and newline included, U+0080 to U+009F, the euro sign, curly quotes, an em dash, CJK,
+/// emoji) as `?`. In an added font each character is the advance of its glyph, glyph 0 if the font has none, and
+/// at least 1/1000 em. A result that is not finite (a huge `size`) is `PDFGEN_ERR_ARG`.
+///
+/// # Safety
+/// `doc` valid handle; `text` valid NUL-terminated string; `out_width` writable.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_text_width(doc: *const PdfgenDoc, text: *const c_char, font: i32, size: f32, out_width: *mut f32) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_ref().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        tri!(check_out(out_width));
+        let text = tri!(cstr(text));
+        let font = tri!(font_from(doc, font));
+        if !(size.is_finite() && size > 0.0) {
+            return fail(PDFGEN_ERR_ARG, "font size must be positive and finite");
+        }
+        match doc.0.text_width(font, text, size) {
+            Ok(w) if w.is_finite() => {
+                *out_width = w;
+                PDFGEN_OK
+            }
+            Ok(_) => fail(PDFGEN_ERR_ARG, "the width of the text is not finite at this size"),
+            Err(e) => fail(PDFGEN_ERR_CORE, &e.to_string()),
+        }
+    })
 }
 
 #[cfg(test)]

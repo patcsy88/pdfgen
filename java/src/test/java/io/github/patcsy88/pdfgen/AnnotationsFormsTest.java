@@ -12,6 +12,7 @@ import static org.testng.Assert.expectThrows;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.function.Consumer;
 import org.testng.annotations.Test;
 
@@ -133,6 +134,37 @@ public class AnnotationsFormsTest {
         assertTrue(renderFails(d -> d.addTextField("t", null, 500f, 20f, FieldOptions.none())).contains("495"));
         assertTrue(renderFails(d -> d.addRadio("g", "a", true).addRadio("g", "b", true)).contains("selected"));
         assertTrue(renderFails(d -> d.addRadio("g", "a", false).addRadio("g", "a", false)).contains("twice"));
+    }
+
+    @Test
+    public void aDropdownSelectsNothingWithAnEmptyOptionalIntAndNeedsNoSentinel() {
+        List<String> colours = List.of("red", "green", "blue");
+        byte[] none = Support.render(d -> d.addDropdown("colour", colours, OptionalInt.empty()));
+        // The same file as the -1 of the int overload, with and without the size and options.
+        assertTrue(Arrays.equals(none, Support.render(d -> d.addDropdown("colour", colours, -1))));
+        assertTrue(Arrays.equals(none, Support.render(
+                d -> d.addDropdown("colour", colours, OptionalInt.empty(), 200f, 20f, FieldOptions.none()))));
+        String noneText = qdf(checked("dropdown-none.pdf", none));
+        assertTrue(noneText.contains("/T (colour)"));
+        assertFalse(noneText.contains("/V "), "nothing is selected");
+
+        // Index 0 is a choice like any other, and the overloads agree on it.
+        byte[] first = Support.render(d -> d.addDropdown("colour", colours, OptionalInt.of(0)));
+        assertTrue(qdf(checked("dropdown-first.pdf", first)).contains("/V (red)"));
+        assertTrue(Arrays.equals(first, Support.render(d -> d.addDropdown("colour", colours, 0))));
+        byte[] second = Support.render(d -> d.addDropdown("colour", colours, OptionalInt.of(1)));
+        assertTrue(qdf(checked("dropdown-second.pdf", second)).contains("/V (green)"));
+
+        try (PdfDocument doc = new PdfDocument()) {
+            // Only the empty OptionalInt means none: a present negative index is a caller error, never a quiet -1.
+            expectThrows(IllegalArgumentException.class, () -> doc.addDropdown("d", colours, OptionalInt.of(-1)));
+            expectThrows(IllegalArgumentException.class,
+                    () -> doc.addDropdown("d", colours, OptionalInt.of(Integer.MIN_VALUE)));
+            expectThrows(NullPointerException.class, () -> doc.addDropdown("d", colours, (OptionalInt) null));
+            assertFalse(new String(doc.addText("x").render(), StandardCharsets.ISO_8859_1).contains("/AcroForm"));
+        }
+        // One past the choices is the render error of the int overload.
+        assertTrue(renderFails(d -> d.addDropdown("d", List.of("a"), OptionalInt.of(1))).contains("out of range"));
     }
 
     @Test

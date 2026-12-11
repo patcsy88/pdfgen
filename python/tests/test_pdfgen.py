@@ -27,6 +27,7 @@ from pdfgen import (
     Font,
     Limit,
     MetadataField,
+    PageSetup,
     PageSlot,
     PdfDocument,
     PdfError,
@@ -2310,6 +2311,168 @@ class EncryptionTests(unittest.TestCase):
         doc = PdfDocument()
         doc.close()
         for call in (lambda: doc.set_encryption("user pw"), doc.clear_encryption):
+            with self.assertRaisesRegex(ValueError, "closed"):
+                call()
+
+
+class ReaderTests(unittest.TestCase):
+    def test_a_new_document_reads_back_its_defaults(self):
+        with PdfDocument() as doc:
+            self.assertEqual(doc.get_page(), (595.0, 842.0, 50.0, 50.0, 50.0, 50.0))
+            self.assertEqual(doc.get_page().margin_left, 50.0)
+            for field in MetadataField:
+                self.assertIsNone(doc.get_metadata(field), field)
+            self.assertIsNone(doc.get_created())
+            self.assertIsNone(doc.get_modified())
+            for slot in PageSlot:
+                self.assertIsNone(doc.get_page_text(slot), slot)
+            for band in Band:
+                style = doc.get_page_band_style(band)
+                self.assertIs(style.font, Font.HELVETICA)
+                self.assertEqual(style.size, 9.0)
+            self.assertEqual(doc.get_page_numbering(), (1, False))
+            self.assertIs(doc.get_pdfa(), PdfaLevel.OFF)
+            self.assertIs(doc.get_pdfua(), PdfUaLevel.OFF)
+            self.assertEqual(doc.get_encryption(), (False, Permission(0)))
+
+    def test_metadata_round_trips_utf8_and_unset_differs_from_set(self):
+        title = "Gr\u00fc\u00dfe \U0001f600 \U00020000\nline two"
+        with PdfDocument() as doc:
+            doc.set_metadata(MetadataField.TITLE, title).set_metadata(MetadataField.AUTHOR, "A")
+            self.assertEqual(doc.get_metadata(MetadataField.TITLE), title)
+            self.assertEqual(doc.get_metadata(MetadataField.AUTHOR), "A")
+            self.assertIsNone(doc.get_metadata(MetadataField.SUBJECT))
+            doc.set_metadata(MetadataField.TITLE, "")
+            self.assertIsNone(doc.get_metadata(MetadataField.TITLE))
+            self.assertEqual(doc.get_metadata(int(MetadataField.AUTHOR)), "A")
+
+    def test_dates_keep_their_offset(self):
+        east = datetime.timezone(datetime.timedelta(hours=8))
+        west = datetime.timezone(datetime.timedelta(hours=-3, minutes=-30))
+        created = datetime.datetime(2026, 11, 29, 14, 45, 26, tzinfo=east)
+        modified = datetime.datetime(2025, 1, 2, 3, 4, 5, tzinfo=west)
+        with PdfDocument() as doc:
+            doc.set_created(created).set_modified(modified)
+            self.assertEqual(doc.get_metadata(MetadataField.CREATED), "2026-11-29T14:45:26+08:00")
+            got = doc.get_created()
+            self.assertEqual(got, created)
+            self.assertEqual(got.utcoffset(), datetime.timedelta(hours=8))
+            self.assertEqual(doc.get_modified().utcoffset(), datetime.timedelta(hours=-3, minutes=-30))
+            doc.set_created(datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc))
+            self.assertEqual(doc.get_metadata(MetadataField.CREATED), "2026-01-01T00:00:00Z")
+            self.assertEqual(doc.get_created().utcoffset(), datetime.timedelta(0))
+            doc.set_created(None)
+            self.assertIsNone(doc.get_created())
+
+    def test_page_text_numbering_and_page_read_back_as_set(self):
+        with PdfDocument() as doc:
+            doc.set_page_text(PageSlot.HEADER_LEFT, "{{x}} {page} of {pages}")
+            self.assertEqual(doc.get_page_text(PageSlot.HEADER_LEFT), "{{x}} {page} of {pages}")
+            self.assertIsNone(doc.get_page_text(PageSlot.FOOTER_RIGHT))
+            doc.set_page_text(PageSlot.HEADER_LEFT, None)
+            self.assertIsNone(doc.get_page_text(PageSlot.HEADER_LEFT))
+            doc.set_page_numbering(7, True)
+            self.assertEqual(doc.get_page_numbering(), (7, True))
+            doc.set_page(300, 400, 10, 20, 30, 40)
+            self.assertEqual(doc.get_page(), PageSetup(300.0, 400.0, 10.0, 20.0, 30.0, 40.0))
+
+    def test_band_style_returns_the_built_in_font_or_the_added_font_object(self):
+        with PdfDocument() as doc:
+            font = doc.add_font(font_bytes())
+            doc.set_page_band_style(Band.HEADER, Font.COURIER_BOLD, 14.5)
+            doc.set_page_band_style(Band.FOOTER, font, 12)
+            header = doc.get_page_band_style(Band.HEADER)
+            self.assertIs(header.font, Font.COURIER_BOLD)
+            self.assertEqual(header.size, 14.5)
+            footer = doc.get_page_band_style(Band.FOOTER)
+            self.assertIs(footer.font, font)
+            self.assertEqual(footer.size, 12.0)
+            doc.set_page_band_style(Band.FOOTER, footer.font, footer.size)
+            code = font.code
+            del font, footer
+            again = doc.get_page_band_style(Band.FOOTER).font
+            self.assertIsInstance(again, CustomFont)
+            self.assertEqual(again.code, code)
+            self.assertIs(again.document, doc)
+
+    def test_pdfa_pdfua_and_encryption_read_back_without_passwords(self):
+        with PdfDocument() as doc:
+            doc.set_pdfa(PdfaLevel.A4).set_pdfua(PdfUaLevel.UA2)
+            self.assertIs(doc.get_pdfa(), PdfaLevel.A4)
+            self.assertIs(doc.get_pdfua(), PdfUaLevel.UA2)
+            doc.set_encryption("user", "owner", Permission.PRINT | Permission.COPY)
+            info = doc.get_encryption()
+            self.assertTrue(info.enabled)
+            self.assertEqual(info.permissions, Permission.PRINT | Permission.COPY)
+            self.assertEqual(len(info), 2)  # no password in the result
+            with self.assertRaises(PdfError):
+                doc.set_encryption(None, None, Permission.PRINT)  # refused: keeps the earlier setting
+            self.assertEqual(doc.get_encryption(), info)
+            doc.clear_encryption()
+            self.assertEqual(doc.get_encryption(), (False, Permission(0)))
+            doc.set_pdfa(PdfaLevel.OFF)
+            self.assertIs(doc.get_pdfa(), PdfaLevel.OFF)
+
+    def test_font_names(self):
+        with PdfDocument() as doc:
+            font = doc.add_font(font_bytes())
+            self.assertEqual([doc.font_name(f) for f in Font], ["Helvetica", "Helvetica-Bold", "Courier", "Courier-Bold"])
+            self.assertEqual(doc.font_name(2), "Courier")
+            name = doc.font_name(font)
+            self.assertRegex(name, r"^[A-Za-z0-9_-]{1,40}$")
+
+    def test_text_width(self):
+        with PdfDocument() as doc:
+            self.assertAlmostEqual(doc.text_width("Hello"), 27.336, delta=0.001)
+            self.assertAlmostEqual(doc.text_width("Hello", Font.HELVETICA, 12), 27.336, delta=0.001)
+            self.assertEqual(doc.text_width(""), 0.0)
+            question = doc.text_width("?")
+            for text in ("\u20ac", "\u0416", "\U0001f600", "\n", "\t"):
+                self.assertEqual(doc.text_width(text), question, repr(text))
+            self.assertAlmostEqual(doc.text_width("\u00c6", Font.HELVETICA, 1000), 1000.0, delta=0.001)  # WinAnsi AE
+            self.assertAlmostEqual(doc.text_width("??", Font.COURIER, 10), 12.0, delta=0.001)
+            font = doc.add_font(font_bytes())
+            # Fixture advances: A 600, B 650, C 700, W 1000; glyph 0 (no glyph) 500.
+            self.assertAlmostEqual(doc.text_width("ABC", font, 10), 19.5, delta=0.001)
+            self.assertAlmostEqual(doc.text_width("AZ", font, 10), 11.0, delta=0.001)
+            self.assertAlmostEqual(doc.text_width("\u0416\u4e2d", font, 1000), 1800.0, delta=0.001)
+
+    def test_error_paths(self):
+        with PdfDocument() as doc, PdfDocument() as other:
+            foreign = other.add_font(font_bytes())
+            for call in (
+                lambda: doc.get_metadata(99),
+                lambda: doc.get_page_text(6),
+                lambda: doc.get_page_band_style(2),
+                lambda: doc.font_name(4),  # no font added to this document
+                lambda: doc.text_width("A", 9),
+                lambda: doc.text_width("A", Font.HELVETICA, 0),
+                lambda: doc.text_width("A", Font.HELVETICA, float("nan")),
+            ):
+                with self.assertRaises(PdfError) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, -3)
+            for call in (lambda: doc.font_name(foreign), lambda: doc.text_width("A", foreign, 10)):
+                with self.assertRaisesRegex(ValueError, "different document"):
+                    call()
+            with self.assertRaises(ValueError):
+                doc.text_width("a\0b")
+        doc = PdfDocument()
+        font = doc.add_font(font_bytes())
+        doc.close()
+        for call in (
+            doc.get_page,
+            doc.get_pdfa,
+            doc.get_pdfua,
+            doc.get_encryption,
+            doc.get_page_numbering,
+            doc.get_created,
+            lambda: doc.get_metadata(MetadataField.TITLE),
+            lambda: doc.get_page_text(PageSlot.HEADER_LEFT),
+            lambda: doc.get_page_band_style(Band.HEADER),
+            lambda: doc.font_name(font),
+            lambda: doc.text_width("A"),
+        ):
             with self.assertRaisesRegex(ValueError, "closed"):
                 call()
 

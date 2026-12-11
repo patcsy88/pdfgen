@@ -180,6 +180,40 @@ doc_render = _declare(
     "pdfgen_doc_render", C.c_int, _p, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)
 )
 buffer_free = _declare("pdfgen_buffer_free", None, _p, C.c_size_t)
+doc_get_page = _declare(
+    "pdfgen_doc_get_page",
+    C.c_int32,
+    _p,
+    C.POINTER(C.c_float),
+    C.POINTER(C.c_float),
+    C.POINTER(C.c_float),
+    C.POINTER(C.c_float),
+    C.POINTER(C.c_float),
+    C.POINTER(C.c_float),
+)
+doc_get_metadata = _declare(
+    "pdfgen_doc_get_metadata", C.c_int32, _p, C.c_int32, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)
+)
+doc_get_page_text = _declare(
+    "pdfgen_doc_get_page_text", C.c_int32, _p, C.c_int32, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)
+)
+doc_get_page_band_style = _declare(
+    "pdfgen_doc_get_page_band_style", C.c_int32, _p, C.c_int32, C.POINTER(C.c_int32), C.POINTER(C.c_float)
+)
+doc_get_page_numbering = _declare(
+    "pdfgen_doc_get_page_numbering", C.c_int32, _p, C.POINTER(C.c_uint32), C.POINTER(C.c_int32)
+)
+doc_get_pdfa = _declare("pdfgen_doc_get_pdfa", C.c_int32, _p, C.POINTER(C.c_int32))
+doc_get_pdfua = _declare("pdfgen_doc_get_pdfua", C.c_int32, _p, C.POINTER(C.c_int32))
+doc_get_encryption = _declare(
+    "pdfgen_doc_get_encryption", C.c_int32, _p, C.POINTER(C.c_int32), C.POINTER(C.c_int32)
+)
+doc_font_name = _declare(
+    "pdfgen_doc_font_name", C.c_int32, _p, C.c_int32, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)
+)
+doc_text_width = _declare(
+    "pdfgen_doc_text_width", C.c_int32, _p, C.c_char_p, C.c_int32, C.c_float, C.POINTER(C.c_float)
+)
 
 
 def error_message() -> str:

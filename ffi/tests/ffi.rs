@@ -1643,3 +1643,379 @@ fn encryption_with_pdfa_and_pdfua_through_the_c_abi() {
         pdfgen_doc_free(doc);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Readers (`pdfgen_doc_get_*`, `pdfgen_doc_font_name`) and `pdfgen_doc_text_width`, called as a wrapper does.
+
+type TextReader = unsafe extern "C" fn(*const PdfgenDoc, i32, *mut *mut u8, *mut usize) -> i32;
+
+/// What a wrapper does with a text reader: `None` for "not set" (NULL and 0), else the string, after checking the
+/// buffer is the text and one NUL, and releasing it with `pdfgen_buffer_free(data, len)`.
+unsafe fn read_text(f: TextReader, doc: *const PdfgenDoc, id: i32) -> Option<String> {
+    let (mut data, mut len) = (ptr::null_mut(), 0usize);
+    assert_eq!(f(doc, id, &mut data, &mut len), PDFGEN_OK, "{}", last_error());
+    if data.is_null() {
+        assert_eq!(len, 0, "an unset value is NULL and 0");
+        return None;
+    }
+    assert!(len >= 2, "a set value is never empty");
+    let bytes = std::slice::from_raw_parts(data, len);
+    assert_eq!(bytes[len - 1], 0, "the buffer ends with a NUL");
+    let s = CStr::from_ptr(data.cast()).to_str().unwrap().to_owned();
+    assert_eq!(s.len(), len - 1, "the NUL counts in the length and is the only one");
+    pdfgen_buffer_free(data, len);
+    Some(s)
+}
+
+unsafe fn meta(doc: *const PdfgenDoc, field: i32) -> Option<String> {
+    read_text(pdfgen_doc_get_metadata, doc, field)
+}
+
+unsafe fn set_meta(doc: *mut PdfgenDoc, field: i32, v: &str) {
+    assert_eq!(pdfgen_doc_set_metadata(doc, field, cs(v).as_ptr()), PDFGEN_OK, "{}", last_error());
+}
+
+unsafe fn width(doc: *const PdfgenDoc, text: &str, font: i32, size: f32) -> f32 {
+    let mut w = -1.0f32;
+    assert_eq!(pdfgen_doc_text_width(doc, cs(text).as_ptr(), font, size, &mut w), PDFGEN_OK, "{}", last_error());
+    w
+}
+
+#[test]
+fn a_new_document_reads_back_its_defaults_and_every_optional_value_is_unset() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let mut f = [-1.0f32; 6];
+        assert_eq!(
+            pdfgen_doc_get_page(doc, &mut f[0], &mut f[1], &mut f[2], &mut f[3], &mut f[4], &mut f[5]),
+            PDFGEN_OK
+        );
+        assert_eq!(f, [595.0, 842.0, 50.0, 50.0, 50.0, 50.0]);
+        for field in PDFGEN_META_TITLE..=PDFGEN_META_MODIFIED {
+            assert_eq!(meta(doc, field), None, "metadata field {field}");
+        }
+        for slot in PDFGEN_SLOT_HEADER_LEFT..=PDFGEN_SLOT_FOOTER_RIGHT {
+            assert_eq!(read_text(pdfgen_doc_get_page_text, doc, slot), None, "slot {slot}");
+        }
+        for band in [PDFGEN_BAND_HEADER, PDFGEN_BAND_FOOTER] {
+            let (mut font, mut size) = (-1, -1.0f32);
+            assert_eq!(pdfgen_doc_get_page_band_style(doc, band, &mut font, &mut size), PDFGEN_OK);
+            assert_eq!((font, size), (0, 9.0), "Helvetica, 9 pt");
+        }
+        let (mut first, mut skip) = (99u32, -1);
+        assert_eq!(pdfgen_doc_get_page_numbering(doc, &mut first, &mut skip), PDFGEN_OK);
+        assert_eq!((first, skip), (1, 0));
+        let (mut a, mut u, mut e, mut p) = (-1, -1, -1, -1);
+        assert_eq!(pdfgen_doc_get_pdfa(doc, &mut a), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_get_pdfua(doc, &mut u), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_get_encryption(doc, &mut e, &mut p), PDFGEN_OK);
+        assert_eq!((a, u, e, p), (PDFGEN_PDFA_OFF, PDFGEN_PDFUA_OFF, PDFGEN_ENCRYPT_OFF, 0));
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn the_page_reads_back_what_was_set_and_a_rejected_page_changes_nothing() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_page(doc, 612.0, 792.0, 72.0, 36.0, 54.0, 18.5), PDFGEN_OK);
+        let mut f = [-1.0f32; 6];
+        let read = |f: &mut [f32; 6]| {
+            pdfgen_doc_get_page(doc, &mut f[0], &mut f[1], &mut f[2], &mut f[3], &mut f[4], &mut f[5])
+        };
+        assert_eq!(read(&mut f), PDFGEN_OK);
+        assert_eq!(f, [612.0, 792.0, 72.0, 36.0, 54.0, 18.5]);
+        assert_eq!(pdfgen_doc_set_page(doc, 10.0, 792.0, 0.0, 0.0, 0.0, 0.0), PDFGEN_ERR_ARG);
+        assert_eq!(read(&mut f), PDFGEN_OK);
+        assert_eq!(f, [612.0, 792.0, 72.0, 36.0, 54.0, 18.5]);
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn metadata_round_trips_utf8_and_clearing_makes_it_unset_again() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let title = "Zażółć gęślą jaźń – 日本語 \u{1F600}";
+        set_meta(doc, PDFGEN_META_TITLE, title);
+        set_meta(doc, PDFGEN_META_AUTHOR, "Renée\nO'Brien");
+        set_meta(doc, PDFGEN_META_LANGUAGE, "en-GB");
+        set_meta(doc, PDFGEN_META_CREATED, "2026-11-29T14:45:26+08:00");
+        set_meta(doc, PDFGEN_META_MODIFIED, "2026-11-29T06:45:26+00:00");
+        assert_eq!(meta(doc, PDFGEN_META_TITLE).as_deref(), Some(title));
+        assert_eq!(meta(doc, PDFGEN_META_AUTHOR).as_deref(), Some("Renée\nO'Brien"));
+        assert_eq!(meta(doc, PDFGEN_META_LANGUAGE).as_deref(), Some("en-GB"));
+        assert_eq!(meta(doc, PDFGEN_META_CREATED).as_deref(), Some("2026-11-29T14:45:26+08:00"));
+        assert_eq!(meta(doc, PDFGEN_META_MODIFIED).as_deref(), Some("2026-11-29T06:45:26Z"), "+00:00 is written Z");
+        // The other fields are still unset: one field does not leak into another.
+        for field in [PDFGEN_META_SUBJECT, PDFGEN_META_KEYWORDS, PDFGEN_META_CREATOR, PDFGEN_META_PRODUCER] {
+            assert_eq!(meta(doc, field), None, "field {field}");
+        }
+        // A negative offset and a date read back are accepted by the setter again.
+        set_meta(doc, PDFGEN_META_CREATED, "2026-01-02T03:04:05-05:30");
+        let created = meta(doc, PDFGEN_META_CREATED).unwrap();
+        assert_eq!(created, "2026-01-02T03:04:05-05:30");
+        set_meta(doc, PDFGEN_META_MODIFIED, &created);
+
+        // NULL and "" clear, and a rejected value keeps the old one.
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_TITLE, ptr::null()), PDFGEN_OK);
+        assert_eq!(meta(doc, PDFGEN_META_TITLE), None);
+        set_meta(doc, PDFGEN_META_AUTHOR, "");
+        assert_eq!(meta(doc, PDFGEN_META_AUTHOR), None);
+        assert_eq!(pdfgen_doc_set_metadata(doc, PDFGEN_META_LANGUAGE, cs("not a tag").as_ptr()), PDFGEN_ERR_ARG);
+        assert_eq!(meta(doc, PDFGEN_META_LANGUAGE).as_deref(), Some("en-GB"));
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn readers_reject_null_and_bad_ids_and_leave_the_out_params_alone() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        set_meta(doc, PDFGEN_META_TITLE, "t");
+        let sentinel = 0xdead as *mut u8;
+        let readers: [(&str, TextReader, i32, i32); 2] = [
+            ("metadata", pdfgen_doc_get_metadata, PDFGEN_META_TITLE, PDFGEN_META_MODIFIED + 1),
+            ("page text", pdfgen_doc_get_page_text, PDFGEN_SLOT_HEADER_LEFT, PDFGEN_SLOT_FOOTER_RIGHT + 1),
+        ];
+        for (name, f, good, bad) in readers {
+            let (mut d, mut l) = (sentinel, 7usize);
+            assert_eq!(f(ptr::null(), good, &mut d, &mut l), PDFGEN_ERR_NULL, "{name}");
+            assert_eq!(f(doc, good, ptr::null_mut(), &mut l), PDFGEN_ERR_NULL, "{name}");
+            assert_eq!(f(doc, good, &mut d, ptr::null_mut()), PDFGEN_ERR_NULL, "{name}");
+            for id in [bad, -1, i32::MIN, i32::MAX] {
+                assert_eq!(f(doc, id, &mut d, &mut l), PDFGEN_ERR_ARG, "{name} id {id}");
+            }
+            assert!(d == sentinel && l == 7, "{name}: an error writes nothing");
+        }
+
+        // Font name and text width: the same rules.
+        let (mut d, mut l) = (sentinel, 7usize);
+        assert_eq!(pdfgen_doc_font_name(ptr::null(), 0, &mut d, &mut l), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_font_name(doc, 0, ptr::null_mut(), &mut l), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_font_name(doc, 0, &mut d, ptr::null_mut()), PDFGEN_ERR_NULL);
+        for code in [4, -1, 1_000_000] {
+            assert_eq!(pdfgen_doc_font_name(doc, code, &mut d, &mut l), PDFGEN_ERR_ARG, "code {code}");
+        }
+        assert!(d == sentinel && l == 7);
+
+        // The scalar readers.
+        let (mut f, mut i) = (-5.0f32, -5i32);
+        assert_eq!(pdfgen_doc_get_page_band_style(ptr::null(), 0, &mut i, &mut f), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_page_band_style(doc, 0, ptr::null_mut(), &mut f), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_page_band_style(doc, 0, &mut i, ptr::null_mut()), PDFGEN_ERR_NULL);
+        for band in [2, -1] {
+            assert_eq!(pdfgen_doc_get_page_band_style(doc, band, &mut i, &mut f), PDFGEN_ERR_ARG);
+        }
+        let mut u = 5u32;
+        assert_eq!(pdfgen_doc_get_page_numbering(ptr::null(), &mut u, &mut i), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_page_numbering(doc, ptr::null_mut(), &mut i), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_page_numbering(doc, &mut u, ptr::null_mut()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_pdfa(ptr::null(), &mut i), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_pdfa(doc, ptr::null_mut()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_pdfua(ptr::null(), &mut i), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_pdfua(doc, ptr::null_mut()), PDFGEN_ERR_NULL);
+        let mut p = -5;
+        assert_eq!(pdfgen_doc_get_encryption(ptr::null(), &mut i, &mut p), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_encryption(doc, ptr::null_mut(), &mut p), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_get_encryption(doc, &mut i, ptr::null_mut()), PDFGEN_ERR_NULL);
+        let mut g = [-5.0f32; 6];
+        let gp = g.as_mut_ptr();
+        for hole in 0..6 {
+            let mut args = [gp, gp.add(1), gp.add(2), gp.add(3), gp.add(4), gp.add(5)];
+            args[hole] = ptr::null_mut();
+            assert_eq!(
+                pdfgen_doc_get_page(doc, args[0], args[1], args[2], args[3], args[4], args[5]),
+                PDFGEN_ERR_NULL,
+                "out pointer {hole}"
+            );
+        }
+        assert_eq!(pdfgen_doc_get_page(ptr::null(), gp, gp, gp, gp, gp, gp), PDFGEN_ERR_NULL);
+        assert_eq!((f, i, p, u, g), (-5.0, -5, -5, 5, [-5.0; 6]), "an error writes nothing");
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn header_footer_readers_return_the_set_text_unexpanded_and_the_band_font_codes() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let mut font = 0;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut font), PDFGEN_OK);
+        let slots = [
+            (PDFGEN_SLOT_HEADER_LEFT, "Bericht – {page}/{pages}"),
+            (PDFGEN_SLOT_HEADER_RIGHT, "日本語 {{literal}}"),
+            (PDFGEN_SLOT_FOOTER_CENTER, "Page {page}"),
+        ];
+        for (slot, text) in slots {
+            assert_eq!(pdfgen_doc_set_page_text(doc, slot, cs(text).as_ptr()), PDFGEN_OK, "{}", last_error());
+        }
+        for slot in PDFGEN_SLOT_HEADER_LEFT..=PDFGEN_SLOT_FOOTER_RIGHT {
+            let want = slots.iter().find(|(s, _)| *s == slot).map(|(_, t)| t.to_string());
+            assert_eq!(read_text(pdfgen_doc_get_page_text, doc, slot), want, "slot {slot}");
+        }
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_HEADER_LEFT, ptr::null()), PDFGEN_OK);
+        assert_eq!(read_text(pdfgen_doc_get_page_text, doc, PDFGEN_SLOT_HEADER_LEFT), None);
+        assert_eq!(pdfgen_doc_set_page_text(doc, PDFGEN_SLOT_FOOTER_CENTER, cs("bad {x}").as_ptr()), PDFGEN_ERR_ARG);
+        assert_eq!(read_text(pdfgen_doc_get_page_text, doc, PDFGEN_SLOT_FOOTER_CENTER).as_deref(), Some("Page {page}"));
+
+        // Header in an added font at 12.5, footer in Courier-Bold at 7; the two bands are independent.
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_HEADER, font, 12.5), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 3, 7.0), PDFGEN_OK);
+        let (mut f, mut s) = (-1, -1.0f32);
+        assert_eq!(pdfgen_doc_get_page_band_style(doc, PDFGEN_BAND_HEADER, &mut f, &mut s), PDFGEN_OK);
+        assert_eq!((f, s), (font, 12.5));
+        assert_eq!(pdfgen_doc_get_page_band_style(doc, PDFGEN_BAND_FOOTER, &mut f, &mut s), PDFGEN_OK);
+        assert_eq!((f, s), (3, 7.0));
+        // A rejected size keeps the old style.
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_FOOTER, 1, 99.0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_get_page_band_style(doc, PDFGEN_BAND_FOOTER, &mut f, &mut s), PDFGEN_OK);
+        assert_eq!((f, s), (3, 7.0));
+
+        assert_eq!(pdfgen_doc_set_page_numbering(doc, 41, 1), PDFGEN_OK);
+        let (mut first, mut skip) = (0u32, -1);
+        assert_eq!(pdfgen_doc_get_page_numbering(doc, &mut first, &mut skip), PDFGEN_OK);
+        assert_eq!((first, skip), (41, 1));
+        assert_eq!(pdfgen_doc_set_page_numbering(doc, 1_000_001, 0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_get_page_numbering(doc, &mut first, &mut skip), PDFGEN_OK);
+        assert_eq!((first, skip), (41, 1), "a rejected numbering changes nothing");
+        // Changing the numbering did not touch the slots or the band styles.
+        assert_eq!(read_text(pdfgen_doc_get_page_text, doc, PDFGEN_SLOT_HEADER_RIGHT).as_deref(), Some("日本語 {{literal}}"));
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn conformance_and_encryption_levels_read_back_and_a_rejected_change_keeps_the_old_value() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_set_pdfa(doc, PDFGEN_PDFA_4), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_set_pdfua(doc, PDFGEN_PDFUA_2), PDFGEN_OK);
+        let (mut a, mut u) = (-1, -1);
+        assert_eq!(pdfgen_doc_get_pdfa(doc, &mut a), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_get_pdfua(doc, &mut u), PDFGEN_OK);
+        assert_eq!((a, u), (PDFGEN_PDFA_4, PDFGEN_PDFUA_2));
+        assert_eq!(pdfgen_doc_set_pdfa(doc, 3), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_get_pdfa(doc, &mut a), PDFGEN_OK);
+        assert_eq!(a, PDFGEN_PDFA_4);
+        assert_eq!(pdfgen_doc_set_pdfa(doc, PDFGEN_PDFA_OFF), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_get_pdfa(doc, &mut a), PDFGEN_OK);
+        assert_eq!(a, PDFGEN_PDFA_OFF);
+
+        let (mut level, mut perms) = (-1, -1);
+        let permissions = PDFGEN_PERM_PRINT | PDFGEN_PERM_ACCESSIBILITY;
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("user pw"), Some("owner pw"), permissions), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_get_encryption(doc, &mut level, &mut perms), PDFGEN_OK);
+        assert_eq!((level, perms), (PDFGEN_ENCRYPT_AES256, permissions));
+        // A configuration that protects nothing is refused and the old settings stay readable.
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_AES256, Some("same"), Some("same"), PDFGEN_PERM_PRINT), PDFGEN_ERR_CORE);
+        assert_eq!(pdfgen_doc_get_encryption(doc, &mut level, &mut perms), PDFGEN_OK);
+        assert_eq!((level, perms), (PDFGEN_ENCRYPT_AES256, permissions));
+        assert_eq!(set_encryption(doc, PDFGEN_ENCRYPT_OFF, None, None, PDFGEN_PERM_ALL), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_get_encryption(doc, &mut level, &mut perms), PDFGEN_OK);
+        assert_eq!((level, perms), (PDFGEN_ENCRYPT_OFF, 0));
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn font_names_of_built_in_and_added_fonts() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let other = pdfgen_doc_new();
+        let name = |doc, code| read_text(pdfgen_doc_font_name, doc, code);
+        assert_eq!(name(doc, 0).as_deref(), Some("Helvetica"));
+        assert_eq!(name(doc, 1).as_deref(), Some("Helvetica-Bold"));
+        assert_eq!(name(doc, 2).as_deref(), Some("Courier"));
+        assert_eq!(name(doc, 3).as_deref(), Some("Courier-Bold"));
+        let mut font = 0;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut font), PDFGEN_OK);
+        assert_eq!(name(doc, font).as_deref(), Some("PdfgenTest-Regular"));
+        let (mut d, mut l) = (ptr::null_mut(), 0usize);
+        assert_eq!(pdfgen_doc_font_name(other, font, &mut d, &mut l), PDFGEN_ERR_ARG, "a code is per document");
+        pdfgen_doc_free(doc);
+        pdfgen_doc_free(other);
+    }
+}
+
+#[test]
+fn text_width_of_built_in_faces_is_the_sum_of_afm_advances() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        // Helvetica: H 722, e 556, l 222, l 222, o 556 = 2278. Helvetica-Bold: 722 + 556 + 278 + 278 + 611 = 2445.
+        // Courier faces: 600 per character.
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 1e-3, "got {got}, want {want}");
+        near(width(doc, "Hello", 0, 12.0), 2278.0 * 12.0 / 1000.0);
+        near(width(doc, "Hello", 1, 10.0), 24.45);
+        near(width(doc, "Hello", 2, 10.0), 30.0);
+        near(width(doc, "Hello", 3, 20.0), 60.0);
+        near(width(doc, "", 0, 12.0), 0.0);
+        near(width(doc, "a b", 0, 1000.0), 556.0 + 278.0 + 556.0);
+        // Latin-1 passes through: the AFM width of the glyph at that WinAnsi code (e acute is 556 in Helvetica).
+        near(width(doc, "\u{e9}", 0, 1000.0), 556.0);
+        near(width(doc, "\u{e9}", 3, 1000.0), 600.0);
+
+        // Every character that is not WinAnsi-printable is written and measured as "?": 556 in Helvetica, 611 in
+        // the bold face, once per character (a surrogate pair's emoji is one character, not two).
+        let q = width(doc, "?", 0, 1000.0);
+        near(q, 556.0);
+        near(width(doc, "?", 1, 1000.0), 611.0);
+        for c in ["\u{20ac}", "\u{2014}", "\u{4e2d}", "\u{416}", "\u{1f600}", "\n", "\t", "\u{85}", "\u{7f}"] {
+            near(width(doc, c, 0, 1000.0), q);
+            near(width(doc, &format!("a{c}b"), 0, 1000.0), 556.0 + 556.0 + 556.0);
+        }
+        near(width(doc, "\u{4e2d}\u{416}", 1, 1000.0), 2.0 * 611.0);
+        pdfgen_doc_free(doc);
+    }
+}
+
+#[test]
+fn text_width_in_an_added_font_uses_its_advances_and_its_own_code() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let other = pdfgen_doc_new();
+        let mut font = 0;
+        assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut font), PDFGEN_OK);
+        // The fixture font: A 600, B 650, C 700, space 300, W 1000, i 100, Cyrillic zhe 800, CJK zhong 1000, glyph 0 500.
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 1e-3, "got {got}, want {want}");
+        near(width(doc, "ABC", font, 10.0), 19.5);
+        near(width(doc, "A W i", font, 1000.0), 600.0 + 300.0 + 1000.0 + 300.0 + 100.0);
+        near(width(doc, "\u{416}\u{4e2d}", font, 1000.0), 1800.0);
+        // No glyph: the advance of glyph 0, which is what is drawn, not the "?" of a built-in face.
+        near(width(doc, "Z", font, 1000.0), 500.0);
+        near(width(doc, "AZ", font, 10.0), 11.0);
+        // The same text in a built-in face is different: the code selects the font.
+        assert!((width(doc, "ABC", 0, 10.0) - 19.5).abs() > 0.1);
+        let mut w = -1.0f32;
+        assert_eq!(pdfgen_doc_text_width(other, cs("A").as_ptr(), font, 10.0, &mut w), PDFGEN_ERR_ARG);
+        assert_eq!(w, -1.0);
+        pdfgen_doc_free(doc);
+        pdfgen_doc_free(other);
+    }
+}
+
+#[test]
+fn text_width_rejects_bad_arguments_and_writes_nothing() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let ok = cs("x");
+        let mut w = -7.0f32;
+        assert_eq!(pdfgen_doc_text_width(ptr::null(), ok.as_ptr(), 0, 12.0, &mut w), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_text_width(doc, ptr::null(), 0, 12.0, &mut w), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_text_width(doc, ok.as_ptr(), 0, 12.0, ptr::null_mut()), PDFGEN_ERR_NULL);
+        let bad_utf8 = CString::new(vec![0xFFu8, 0xFE]).unwrap();
+        assert_eq!(pdfgen_doc_text_width(doc, bad_utf8.as_ptr(), 0, 12.0, &mut w), PDFGEN_ERR_UTF8);
+        for code in [4, -1, 1_000_000, i32::MIN] {
+            assert_eq!(pdfgen_doc_text_width(doc, ok.as_ptr(), code, 12.0, &mut w), PDFGEN_ERR_ARG, "code {code}");
+        }
+        for size in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(pdfgen_doc_text_width(doc, ok.as_ptr(), 0, size, &mut w), PDFGEN_ERR_ARG, "size {size}");
+        }
+        // A finite size whose width overflows f32 is an error, not an infinity handed to the caller.
+        let wide = cs(&"W".repeat(10));
+        assert_eq!(pdfgen_doc_text_width(doc, wide.as_ptr(), 0, f32::MAX, &mut w), PDFGEN_ERR_ARG);
+        assert!(last_error().contains("not finite"), "{}", last_error());
+        assert_eq!(w, -7.0, "an error writes nothing");
+        pdfgen_doc_free(doc);
+    }
+}

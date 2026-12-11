@@ -144,4 +144,35 @@ internal static partial class Native
     internal static extern int pdfgen_doc_render(IntPtr doc, out IntPtr data, out UIntPtr len);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern void pdfgen_buffer_free(IntPtr data, UIntPtr len);
+
+    // Readers. An out parameter is written only on success: after an error it is not read.
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_get_page(
+        IntPtr doc, out float width, out float height, out float marginTop, out float marginRight, out float marginBottom,
+        out float marginLeft);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_get_metadata(IntPtr doc, int field, out IntPtr data, out UIntPtr len);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_get_page_text(IntPtr doc, int slot, out IntPtr data, out UIntPtr len);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_get_page_band_style(IntPtr doc, int band, out int font, out float size);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_get_page_numbering(IntPtr doc, out uint firstPageNumber, out int skipFirstPage);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_get_pdfa(IntPtr doc, out int level);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern int pdfgen_doc_get_pdfua(IntPtr doc, out int level);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_get_encryption(IntPtr doc, out int level, out int permissions);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_font_name(IntPtr doc, int font, out IntPtr data, out UIntPtr len);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_text_width(IntPtr doc, IntPtr utf8Text, int font, float size, out float width);
 }

@@ -1,5 +1,6 @@
 // Node.js wrapper over the pdfgen C ABI, mirroring the .NET wrapper (dotnet/PdfGen).
-import { OK, copyBytes, n } from './native.js';
+import { writeFileSync } from 'node:fs';
+import { OK, copyBytes, copyText, n } from './native.js';
 
 /** The four built-in faces. Values match the C ABI font codes. */
 export const Font = Object.freeze({
@@ -138,6 +139,24 @@ const lastError = () => n.pdfgen_last_error() ?? '';
 
 function check(rc) {
   if (rc !== OK) throw new PdfError(rc, lastError());
+}
+
+/**
+ * Runs a reader that returns a text as a buffer and returns the text, or `null` if it is unset (NULL, 0: a normal
+ * result, not an error). `call` is given the two out arrays. A buffer that came back is copied into a string, then
+ * released once with the `len` the call returned, whatever the copy does; `len` counts the NUL that ends the text.
+ */
+function readText(call) {
+  const outData = [null];
+  const outLen = [0];
+  check(call(outData, outLen));
+  const [data] = outData;
+  const [len] = outLen;
+  try {
+    return data === null ? null : copyText(data, Number(len) - 1);
+  } finally {
+    n.pdfgen_buffer_free(data, len);
+  }
 }
 
 function requireString(value, name) {
@@ -326,10 +345,16 @@ function fontCode(font, doc) {
   return custom[1];
 }
 
-/** A font argument that is not a `CustomFont` must be a number: a `Font` value, or a code the library checks. */
+// The first code of a font added with `addFont`; the codes below it are the `Font` values.
+const FIRST_CUSTOM_FONT = 4;
+
+/**
+ * A font argument that is not a `CustomFont` must be an integer: a `Font` value, or a code the library checks. A
+ * fraction is refused here, since the native call would cut it to the integer below and use another font.
+ */
 function requireFontCode(code) {
   if (typeof code !== 'number') throw new TypeError('font must be a Font value or a CustomFont returned by addFont');
-  return code;
+  return requireInt32(code, 'font');
 }
 
 /**
@@ -344,6 +369,8 @@ function requireFontCode(code) {
  */
 export class PdfDocument {
   #handle;
+  // The `CustomFont` of each code `addFont` returned, for `getPageBandStyle`.
+  #fonts = new Map();
 
   constructor() {
     const handle = n.pdfgen_doc_new();
@@ -369,7 +396,8 @@ export class PdfDocument {
 
   /**
    * Adds wrapped text. `font` is a `Font` value or a `CustomFont` returned by `addFont` on this same document;
-   * a `CustomFont` from another document throws a TypeError.
+   * a `CustomFont` from another document throws a TypeError, and a number that is not an int32 integer (1.5, NaN) a
+   * RangeError before any native call.
    */
   addText(text, font = Font.Helvetica, size = 12) {
     this.#open();
@@ -377,6 +405,49 @@ export class PdfDocument {
     const code = requireFontCode(fontCode(font, this));
     check(n.pdfgen_doc_add_text(this.#h, text, code, size));
     return this;
+  }
+
+  /**
+   * The width in points of `text` on one line in `font` at `size`: the sum of the advance widths of its characters
+   * times `size / 1000`. The arguments, defaults and font rules are those of `addText`. There is no wrapping and no
+   * kerning, and a newline is one more character (measure each line of a paragraph yourself). A built-in face is
+   * measured as it is written, in WinAnsi: printable ASCII and U+00A0 to U+00FF are themselves, and every other
+   * character (a control character, the euro sign, curly quotes, Cyrillic, CJK, an emoji) is drawn and measured as
+   * `?`, once per character, not per UTF-16 unit. A `CustomFont` is measured by its glyph advances: a character with
+   * no glyph counts as glyph 0, and none counts for less than 1/1000 em. The empty string is 0. The result is a
+   * 32-bit float: `'Hello'` in Helvetica at 12 pt is 27.336 to within 0.001.
+   *
+   * A `text` that is not a string without NUL throws a `TypeError`, and a `font` that is not an int32 integer (or a
+   * `CustomFont` of this document) a `TypeError` or `RangeError`, before any native call. An unknown font code, a
+   * `size` that is not finite and above 0, or one so large that the width is not finite throws a `PdfError` with
+   * code -3.
+   * @param {string} text
+   * @param {number | CustomFont} [font]
+   * @param {number} [size]
+   * @returns {number}
+   */
+  textWidth(text, font = Font.Helvetica, size = 12) {
+    this.#open();
+    requireString(text, 'text');
+    const code = requireFontCode(fontCode(font, this));
+    const out = [0];
+    check(n.pdfgen_doc_text_width(this.#h, text, code, size, out));
+    return out[0];
+  }
+
+  /**
+   * The PostScript name of a font: `Helvetica`, `Helvetica-Bold`, `Courier` or `Courier-Bold` for a `Font` value, and
+   * for a `CustomFont` of this document the name its file declares, cut to the characters `A-Za-z0-9_-` and 40 of them
+   * (`Embedded` if none is left). A `CustomFont` of another document throws a `TypeError`, as for `addText`; a
+   * `font` that is not an int32 integer throws a `TypeError` or `RangeError` before any native call, and an unknown
+   * font code a `PdfError` with code -3.
+   * @param {number | CustomFont} font
+   * @returns {string}
+   */
+  fontName(font) {
+    this.#open();
+    const code = requireFontCode(fontCode(font, this));
+    return readText((outData, outLen) => n.pdfgen_doc_font_name(this.#h, code, outData, outLen));
   }
 
   /**
@@ -392,7 +463,9 @@ export class PdfDocument {
     if (!(fontBytes instanceof Uint8Array)) throw new TypeError('fontBytes must be a Buffer or Uint8Array');
     const out = [0];
     check(n.pdfgen_doc_add_font(this.#h, fontBytes, typedArrayLength.call(fontBytes), out));
-    return new CustomFont(fontToken, this, out[0]);
+    const font = new CustomFont(fontToken, this, out[0]);
+    this.#fonts.set(out[0], font);
+    return font;
   }
 
   /**
@@ -453,9 +526,9 @@ export class PdfDocument {
    * empty string clears the field. Text fields hold at most 64 KiB of UTF-8 and may not contain control
    * characters other than TAB, LF and CR. `Language` must be a BCP 47 tag of the form `en` or `en-GB`.
    * `Created` and `Modified` take ISO 8601 `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `+HH:MM` / `-HH:MM`, with
-   * no fractional seconds. There is no getter. Set metadata before `render`; nothing is written for a document
-   * that sets none. A `field` that is not an int32 integer, or a `value` that is not a string, throws before any
-   * native call. A rejected value (unknown field, bad characters, too long, bad language or date) throws a
+   * no fractional seconds. `getMetadata` reads it back. Set metadata before `render`; nothing is written for a
+   * document that sets none. A `field` that is not an int32 integer, or a `value` that is not a string, throws before
+   * any native call. A rejected value (unknown field, bad characters, too long, bad language or date) throws a
    * `PdfError` with code -3 and keeps the old value.
    * @param {number} field
    * @param {string | null | undefined} value
@@ -469,10 +542,30 @@ export class PdfDocument {
   }
 
   /**
-   * Sets the PDF/A level `render` conforms to; `level` is a `PdfaLevel` value. A PDF/A file has an XMP stream with the
-   * PDF/A identification (even with no metadata), no Info dictionary (the dates are in the XMP), an sRGB output
-   * intent and the Print flag on link annotations, and it embeds every font. The four built-in faces are not
-   * embedded, so every piece of text needs a `CustomFont` from `addFont`, and a table needs
+   * The value of one metadata field, or `null` if it is not set (never set, or cleared); `field` is a `MetadataField`
+   * value. A text field comes back exactly as stored, UTF-8 round trip included (a character outside the Basic
+   * Multilingual Plane, a newline). `Created` and `Modified` come back as ISO 8601 `YYYY-MM-DDTHH:MM:SS` followed by
+   * `Z` or `+HH:MM` / `-HH:MM`, with the offset they were set with (`+00:00` comes back as `Z`); `getCreated` and
+   * `getModified` give the same as a `Date`. A `field` that is not an int32 integer throws a `RangeError` before any
+   * native call; an unknown field throws a `PdfError` with code -3.
+   * @param {number} field
+   * @returns {string | null}
+   */
+  getMetadata(field) {
+    return this.#metadata(field);
+  }
+
+  #metadata(field) {
+    this.#open();
+    requireInt32(field, 'field');
+    return readText((outData, outLen) => n.pdfgen_doc_get_metadata(this.#h, field, outData, outLen));
+  }
+
+  /**
+   * Sets the PDF/A level `render` conforms to; `level` is a `PdfaLevel` value (`getPdfa` reads it back). A PDF/A file
+   * has an XMP stream with the PDF/A identification (even with no metadata), no Info dictionary (the dates are in
+   * the XMP), an sRGB output intent and the Print flag on link annotations, and it embeds every font. The four
+   * built-in faces are not embedded, so every piece of text needs a `CustomFont` from `addFont`, and a table needs
    * `addTable(table, font)`. `render` throws a `PdfError` (code -4) whose message names the block (its zero-based
    * position among the blocks added, and its kind) or the band for text or a table in a built-in face, a header
    * or footer with text in a built-in face, an SVG with text, or a character the added font has no glyph for
@@ -489,16 +582,27 @@ export class PdfDocument {
   }
 
   /**
-   * Sets the PDF/UA level `render` conforms to; `level` is a `PdfUaLevel` value. PDF/UA-2 (ISO 14289-2) is a tagged
-   * file: a structure tree, marked content, the document title and language, and the PDF/UA identification in the
-   * XMP. `render` throws a `PdfError` (code -4) whose message names the block (its zero-based position among the
-   * blocks added, and its kind) or the band for text, a table or a header or footer in a built-in face (add a font
-   * with `addFont`), a missing title or language (`setMetadata`), an image or SVG with neither alternative text
-   * (`altLast`) nor `artifactLast`, a heading level that skips (the first heading is 1), or a link on an image with
-   * no alternative text. `headingLast`, `altLast` and `artifactLast` are accepted whether or not PDF/UA is on, and
-   * ignored when it is off. Combines with `setPdfa`. A `level` that is not an int32 integer throws a `RangeError`
-   * before any native call; any value other than `PdfUaLevel.Off` or `PdfUaLevel.Ua2` throws a `PdfError` with
-   * code -3 and keeps the old level.
+   * The PDF/A level set with `setPdfa`: a `PdfaLevel` value, `PdfaLevel.Off` for a new document.
+   * @returns {number}
+   */
+  getPdfa() {
+    const h = this.#h;
+    const out = [0];
+    check(n.pdfgen_doc_get_pdfa(h, out));
+    return out[0];
+  }
+
+  /**
+   * Sets the PDF/UA level `render` conforms to; `level` is a `PdfUaLevel` value (`getPdfUa` reads it back). PDF/UA-2
+   * (ISO 14289-2) is a tagged file: a structure tree, marked content, the document title and language, and the
+   * PDF/UA identification in the XMP. `render` throws a `PdfError` (code -4) whose message names the block (its
+   * zero-based position among the blocks added, and its kind) or the band for text, a table or a header or footer
+   * in a built-in face (add a font with `addFont`), a missing title or language (`setMetadata`), an image or SVG
+   * with neither alternative text (`altLast`) nor `artifactLast`, a heading level that skips (the first heading is
+   * 1), or a link on an image with no alternative text. `headingLast`, `altLast` and `artifactLast` are accepted
+   * whether or not PDF/UA is on, and ignored when it is off. Combines with `setPdfa`. A `level` that is not an
+   * int32 integer throws a `RangeError` before any native call; any value other than `PdfUaLevel.Off` or
+   * `PdfUaLevel.Ua2` throws a `PdfError` with code -3 and keeps the old level.
    * @param {number} level
    */
   setPdfUa(level) {
@@ -506,6 +610,17 @@ export class PdfDocument {
     requireInt32(level, 'level');
     check(n.pdfgen_doc_set_pdfua(h, level));
     return this;
+  }
+
+  /**
+   * The PDF/UA level set with `setPdfUa`: a `PdfUaLevel` value, `PdfUaLevel.Off` for a new document.
+   * @returns {number}
+   */
+  getPdfUa() {
+    const h = this.#h;
+    const out = [0];
+    check(n.pdfgen_doc_get_pdfua(h, out));
+    return out[0];
   }
 
   /**
@@ -560,9 +675,24 @@ export class PdfDocument {
   }
 
   /**
+   * The encryption set with `setEncryption`: `enabled`, and `permissions`, the sum of `Permission` flags exactly as
+   * passed (`Permission.Accessibility` is in it only if it was passed; it has no effect either way), or 0 when
+   * encryption is off. A `setEncryption` that was refused leaves the previous values readable. The passwords are
+   * secrets the library does not give back, so they are not part of the result.
+   * @returns {{ enabled: boolean, permissions: number }}
+   */
+  getEncryption() {
+    const h = this.#h;
+    const level = [0];
+    const permissions = [0];
+    check(n.pdfgen_doc_get_encryption(h, level, permissions));
+    return { enabled: level[0] === ENCRYPT_AES256, permissions: permissions[0] };
+  }
+
+  /**
    * Sets the creation date from a `Date`, written in UTC with a `Z` suffix. Milliseconds are truncated.
    * `null` or `undefined` clears it. An invalid `Date` or a non-`Date` throws before any native call; a year
-   * outside 1 to 9999 is rejected by the library with a `PdfError` (code -3). There is no getter; see `setMetadata`.
+   * outside 1 to 9999 is rejected by the library with a `PdfError` (code -3). `getCreated` reads it back.
    * @param {Date | null | undefined} date
    */
   setCreated(date) {
@@ -572,6 +702,26 @@ export class PdfDocument {
   /** Sets the modification date; same rules as `setCreated`. */
   setModified(date) {
     return this.#setDate(MetadataField.Modified, date);
+  }
+
+  /**
+   * The creation date as a `Date`, or `null` if it is not set. A date set with an offset (`+08:00`) is read with it, so
+   * the instant is the right one, but a `Date` is an instant and has no offset to keep: `getMetadata(MetadataField.Created)`
+   * has the text with the offset it was set with. Milliseconds are 0.
+   * @returns {Date | null}
+   */
+  getCreated() {
+    return this.#getDate(MetadataField.Created);
+  }
+
+  /** The modification date; same rules as `getCreated`. */
+  getModified() {
+    return this.#getDate(MetadataField.Modified);
+  }
+
+  #getDate(field) {
+    const text = this.#metadata(field);
+    return text === null ? null : new Date(text);
   }
 
   #setDate(field, date) {
@@ -601,8 +751,8 @@ export class PdfDocument {
    * `undefined` or the empty string clears the slot. A text is at most 1024 bytes of UTF-8, may not contain control
    * characters other than TAB (drawn as a space), and may hold `{page}` (the page number), `{pages}` (the number
    * of the last page: first page number plus the page count minus 1), `{{` and `}}` (a literal `{` and `}`); any
-   * other `{` or `}` is rejected. A document whose slots are all empty renders as before. There is no getter.
-   * A `slot` that is not an int32 integer, or a `text` that is not a string, throws before any native call. A
+   * other `{` or `}` is rejected. A document whose slots are all empty renders as before. `getPageText` reads it
+   * back. A `slot` that is not an int32 integer, or a `text` that is not a string, throws before any native call. A
    * rejected slot or text throws a `PdfError` with code -3 and keeps the old text. `render` fails with a
    * `PdfError` (code -4) if the slots of a band overlap on some page or one is wider than the text width (495 pt by default).
    * @param {number} slot
@@ -614,6 +764,19 @@ export class PdfDocument {
     const value = text === null || text === undefined ? null : requireString(text, 'text');
     check(n.pdfgen_doc_set_page_text(h, slot, value));
     return this;
+  }
+
+  /**
+   * The text of one header or footer slot as set, or `null` if the slot has none; `slot` is a `PageSlot` value.
+   * `{page}`, `{pages}`, `{{` and `}}` come back as written, not expanded. A `slot` that is not an int32 integer
+   * throws a `RangeError` before any native call; an unknown slot throws a `PdfError` with code -3.
+   * @param {number} slot
+   * @returns {string | null}
+   */
+  getPageText(slot) {
+    this.#open();
+    requireInt32(slot, 'slot');
+    return readText((outData, outLen) => n.pdfgen_doc_get_page_text(this.#h, slot, outData, outLen));
   }
 
   /**
@@ -821,6 +984,24 @@ export class PdfDocument {
   }
 
   /**
+   * The font and size of one band; `band` is a `Band` value. `font` is what `setPageBandStyle` takes: a `Font` value
+   * for a built-in face, or the very `CustomFont` that `addFont` returned for an added one. `size` is in points (a
+   * new document has Helvetica, 9) and is a 32-bit float, as the library keeps it. A `band` that is not an int32
+   * integer throws a `RangeError` before any native call; an unknown band throws a `PdfError` with code -3.
+   * @param {number} band
+   * @returns {{ font: number | CustomFont, size: number }}
+   */
+  getPageBandStyle(band) {
+    const h = this.#h;
+    requireInt32(band, 'band');
+    const font = [0];
+    const size = [0];
+    check(n.pdfgen_doc_get_page_band_style(h, band, font, size));
+    const code = font[0];
+    return { font: code < FIRST_CUSTOM_FONT ? code : this.#fonts.get(code), size: size[0] };
+  }
+
+  /**
    * Sets the number `{page}` shows on the first page (default 1, at most 1000000) and, if `skipFirstPage` is true,
    * leaves the first page without header and footer (its number still counts). A `firstPageNumber` that is not an
    * integer from 0 to 4294967295 throws a `RangeError`, and a `skipFirstPage` that is not a boolean throws a
@@ -835,6 +1016,19 @@ export class PdfDocument {
     if (typeof skipFirstPage !== 'boolean') throw new TypeError('skipFirstPage must be a boolean');
     check(n.pdfgen_doc_set_page_numbering(h, firstPageNumber, skipFirstPage ? 1 : 0));
     return this;
+  }
+
+  /**
+   * The numbering set with `setPageNumbering`: `firstPageNumber`, the number `{page}` shows on the first page (1 for a
+   * new document), and `skipFirstPage`, whether the first page has no header and footer (false for a new document).
+   * @returns {{ firstPageNumber: number, skipFirstPage: boolean }}
+   */
+  getPageNumbering() {
+    const h = this.#h;
+    const first = [0];
+    const skip = [0];
+    check(n.pdfgen_doc_get_page_numbering(h, first, skip));
+    return { firstPageNumber: first[0], skipFirstPage: skip[0] !== 0 };
   }
 
   /**
@@ -855,6 +1049,20 @@ export class PdfDocument {
     const h = this.#h;
     check(n.pdfgen_doc_set_page(h, width, height, marginTop, marginRight, marginBottom, marginLeft));
     return this;
+  }
+
+  /**
+   * The page size and margins in points, as set by `setPage`: A4, 595 x 842 with 50 pt margins on every side for a new
+   * document. The values are 32-bit floats, as the library keeps them: 612 and 36.5 come back as they are, 10.1 as
+   * 10.100000381469727 (`Math.fround(10.1)`).
+   * @returns {{ width: number, height: number, marginTop: number, marginRight: number, marginBottom: number, marginLeft: number }}
+   */
+  getPage() {
+    const h = this.#h;
+    const out = Array.from({ length: 6 }, () => [0]);
+    check(n.pdfgen_doc_get_page(h, ...out));
+    const [[width], [height], [marginTop], [marginRight], [marginBottom], [marginLeft]] = out;
+    return { width, height, marginTop, marginRight, marginBottom, marginLeft };
   }
 
   addPageBreak() {
@@ -972,6 +1180,20 @@ export class PdfDocument {
     } finally {
       n.pdfgen_buffer_free(data, len);
     }
+  }
+
+  /**
+   * Renders the document (see `render`) and writes the PDF to `path`, a string or a `file:` URL, replacing a file that
+   * is there. Returns nothing. The document is rendered in memory before the file is opened, so a render that fails
+   * (a `PdfError`, code -4) creates no file and leaves an existing one as it was; a disposed document or a `path` that
+   * is not a string without NUL or a URL throws before any render. A write that fails (a directory that does not
+   * exist, no permission) throws the error of `node:fs`.
+   * @param {string | URL} path
+   */
+  save(path) {
+    this.#open();
+    const target = path instanceof URL ? path : requireString(path, 'path');
+    writeFileSync(target, this.render());
   }
 
   dispose() {

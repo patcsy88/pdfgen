@@ -1045,6 +1045,13 @@ pub enum FontRef {
     Custom(FontId),
 }
 
+impl fmt::Display for Timestamp {
+    /// The XMP form, `2026-11-29T14:45:26+08:00` (`Z` for a zero offset).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_xmp())
+    }
+}
+
 impl From<Font> for FontRef {
     fn from(f: Font) -> FontRef {
         FontRef::Standard(f)
@@ -1986,6 +1993,26 @@ impl Document {
         match self.fonts.get(id.index as usize) {
             Some(f) if f.uid == id.uid => Ok(id.index as usize),
             _ => Err(Error::BadFont("font id does not belong to this document".into())),
+        }
+    }
+
+    /// The width in points of `text` at `size` in `font`; [`Error::BadFont`] if `font` is not of this document.
+    pub fn text_width(&self, font: impl Into<FontRef>, text: &str, size: f32) -> Result<f32, Error> {
+        match font.into() {
+            FontRef::Standard(f) => Ok(f.text_width(text, size)),
+            FontRef::Custom(id) => {
+                let i = self.font_index(id)?;
+                let mut g = truetype::Glyphs::new(&self.fonts[i].data)?;
+                Ok(text.chars().map(|c| u64::from(g.glyph(c).1.max(1))).sum::<u64>() as f32 * size / 1000.0)
+            }
+        }
+    }
+
+    /// The PostScript name of `font`; [`Error::BadFont`] if `font` is not of this document.
+    pub fn font_name(&self, font: impl Into<FontRef>) -> Result<&str, Error> {
+        match font.into() {
+            FontRef::Standard(f) => Ok(f.base_name()),
+            FontRef::Custom(id) => Ok(&self.fonts[self.font_index(id)?].info.ps_name),
         }
     }
 

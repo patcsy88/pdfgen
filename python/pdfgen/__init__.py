@@ -10,16 +10,21 @@ import os
 import threading
 import weakref
 from collections.abc import Iterable
+from typing import NamedTuple
 
 from . import _native as _n
 
 __all__ = [
     "AnnotKind",
     "Band",
+    "BandStyle",
     "CustomFont",
+    "EncryptionInfo",
     "Font",
     "Limit",
     "MetadataField",
+    "PageNumbering",
+    "PageSetup",
     "PageSlot",
     "PdfDocument",
     "PdfError",
@@ -107,6 +112,45 @@ class AnnotKind(enum.IntEnum):
     UNDERLINE = 1  # a red line under each line of a text block
     STRIKEOUT = 2  # a red line through each line of a text block
     NOTE = 3  # a sticky note in the left margin, on a text, image or SVG block
+
+
+class PageSetup(NamedTuple):
+    """The page size and margins of `PdfDocument.get_page`, in points."""
+
+    width: float
+    height: float
+    margin_top: float
+    margin_right: float
+    margin_bottom: float
+    margin_left: float
+
+
+class PageNumbering(NamedTuple):
+    """The numbering of `PdfDocument.get_page_numbering`."""
+
+    first_page_number: int
+    skip_first_page: bool
+
+
+class EncryptionInfo(NamedTuple):
+    """The encryption of `PdfDocument.get_encryption`. The passwords are never readable.
+
+    `permissions` is the `Permission` set as passed to `set_encryption`; `Permission(0)` when `enabled` is False.
+    """
+
+    enabled: bool
+    permissions: Permission
+
+
+class BandStyle(NamedTuple):
+    """The header or footer style of `PdfDocument.get_page_band_style`.
+
+    `font` is a built-in `Font` or the `CustomFont` that `add_font` returned, the same kinds
+    `set_page_band_style` takes. `size` is in points (a C float: 9.0 by default).
+    """
+
+    font: Font | CustomFont
+    size: float
 
 
 class PdfError(Exception):
@@ -205,6 +249,16 @@ def _iso(when: datetime.datetime | None, name: str) -> str | None:
     return (
         f"{when.year:04d}-{when.month:02d}-{when.day:02d}T{when.hour:02d}:{when.minute:02d}:{when.second:02d}{zone}"
     )
+
+
+def _parse_iso(text: str) -> datetime.datetime:
+    """The aware datetime of a date the library returns (`YYYY-MM-DDTHH:MM:SS` + `Z` or `+HH:MM`/`-HH:MM`),
+    keeping its offset."""
+    if text.endswith("Z"):
+        return datetime.datetime.fromisoformat(text[:-1]).replace(tzinfo=datetime.timezone.utc)
+    sign = -1 if text[-6] == "-" else 1
+    offset = datetime.timedelta(hours=int(text[-5:-3]), minutes=int(text[-2:])) * sign
+    return datetime.datetime.fromisoformat(text[:-6]).replace(tzinfo=datetime.timezone(offset))
 
 
 def _buffer(data: bytes | bytearray | memoryview, name: str) -> bytes:
@@ -311,7 +365,7 @@ class CustomFont:
     Only `PdfDocument.add_font` creates one; `document` and `code` are read-only properties.
     """
 
-    __slots__ = ("_document", "_code")
+    __slots__ = ("_document", "_code", "__weakref__")
 
     def __init__(self, token: object, document: PdfDocument, code: int) -> None:
         if token is not _FONT_TOKEN:
@@ -342,6 +396,9 @@ class PdfDocument(_Handle):
         if handle is None:
             raise PdfError(_ERR_CORE, "pdfgen_doc_new returned null")
         super().__init__(handle)
+        # The fonts handed out by `add_font`, so `get_page_band_style` returns the same object. Weak: a font
+        # nobody holds any more is made again on demand, and the document and its fonts form no cycle.
+        self._fonts: weakref.WeakValueDictionary[int, CustomFont] = weakref.WeakValueDictionary()
 
     def _font_code(self, font: int | CustomFont) -> int:
         if isinstance(font, CustomFont):
@@ -377,7 +434,9 @@ class PdfDocument(_Handle):
         out = C.c_int32(-1)
         with self._use() as h:
             _check(_n.doc_add_font(h, data, len(data), C.byref(out)))
-        return CustomFont(_FONT_TOKEN, self, out.value)
+        custom = CustomFont(_FONT_TOKEN, self, out.value)
+        self._fonts[out.value] = custom
+        return custom
 
     def name_font(self, name: str, font: CustomFont) -> PdfDocument:
         """Gives a font from `add_font` a name that the CSS `font-family` of `add_html` can use.
@@ -439,14 +498,145 @@ class PdfDocument(_Handle):
         without fractional seconds; `set_created` / `set_modified` format one from a datetime.
 
         A rejected value or unknown field raises PdfError (code -3) and keeps the old value. A `value` that
-        is neither str nor None, or that contains NUL, raises TypeError / ValueError. There is no getter.
-        Set metadata before `render`; nothing is written for a document that sets none.
+        is neither str nor None, or that contains NUL, raises TypeError / ValueError.
+        Set metadata before `render`; nothing is written for a document that sets none. `get_metadata` reads
+        a field back.
         """
         field_id = _enum_id(field, "MetadataField", "field")
         data = None if value is None else _utf8(value, "value")
         with self._use() as h:
             _check(_n.doc_set_metadata(h, field_id, data))
         return self
+
+    def _text(self, call, *args) -> str | None:
+        """Runs a native reader that returns a text buffer; None when the value is unset.
+
+        The buffer holds the UTF-8 text and one NUL, and `len` counts that NUL. It is copied, then released
+        with `pdfgen_buffer_free(ptr, len)` once, whatever happens. On an error the out values are untouched
+        (NULL and 0 here), and freeing them is a no-op.
+        """
+        data = C.c_void_p()
+        length = C.c_size_t()
+        with self._use() as h:
+            try:
+                _check(call(h, *args, C.byref(data), C.byref(length)))
+                if not data.value:
+                    return None
+                return _bytes_from_buffer(data.value, length.value - 1).decode("utf-8")
+            finally:
+                _n.buffer_free(data, length.value)
+
+    def get_metadata(self, field: MetadataField | int) -> str | None:
+        """The value of one metadata field exactly as stored, or None when it is not set (never set, or cleared).
+
+        CREATED and MODIFIED come back as `YYYY-MM-DDTHH:MM:SS` + `Z` or `+HH:MM` / `-HH:MM` (`+00:00` is
+        `Z`), a string `set_metadata` accepts; `get_created` / `get_modified` return a datetime. An unknown
+        field raises PdfError (code -3).
+        """
+        return self._text(_n.doc_get_metadata, _enum_id(field, "MetadataField", "field"))
+
+    def get_created(self) -> datetime.datetime | None:
+        """The creation date as an aware datetime with the offset it was set with, or None when not set."""
+        text = self.get_metadata(MetadataField.CREATED)
+        return None if text is None else _parse_iso(text)
+
+    def get_modified(self) -> datetime.datetime | None:
+        """The modification date; same rules as `get_created`."""
+        text = self.get_metadata(MetadataField.MODIFIED)
+        return None if text is None else _parse_iso(text)
+
+    def get_pdfa(self) -> PdfaLevel:
+        """The PDF/A level set with `set_pdfa` (`PdfaLevel.OFF` by default)."""
+        out = C.c_int32()
+        with self._use() as h:
+            _check(_n.doc_get_pdfa(h, C.byref(out)))
+        return PdfaLevel(out.value)
+
+    def get_pdfua(self) -> PdfUaLevel:
+        """The PDF/UA level set with `set_pdfua` (`PdfUaLevel.OFF` by default)."""
+        out = C.c_int32()
+        with self._use() as h:
+            _check(_n.doc_get_pdfua(h, C.byref(out)))
+        return PdfUaLevel(out.value)
+
+    def get_encryption(self) -> EncryptionInfo:
+        """Whether `render` encrypts, and the permissions as passed to `set_encryption` (`Permission(0)` when
+        it does not). The passwords can not be read back."""
+        level = C.c_int32()
+        permissions = C.c_int32()
+        with self._use() as h:
+            _check(_n.doc_get_encryption(h, C.byref(level), C.byref(permissions)))
+        return EncryptionInfo(level.value == _n.ENCRYPT_AES256, Permission(permissions.value))
+
+    def get_page(self) -> PageSetup:
+        """The page size and margins in points, as set by `set_page` (595 x 842 with 50 pt margins by default).
+        Values are C floats."""
+        out = [C.c_float() for _ in range(6)]
+        with self._use() as h:
+            _check(_n.doc_get_page(h, *map(C.byref, out)))
+        return PageSetup(*(v.value for v in out))
+
+    def get_page_text(self, slot: PageSlot | int) -> str | None:
+        """The text of one header or footer slot as set, `{page}`, `{pages}`, `{{` and `}}` unexpanded, or None
+        when the slot is empty. An unknown slot raises PdfError (code -3)."""
+        return self._text(_n.doc_get_page_text, _enum_id(slot, "PageSlot", "slot"))
+
+    def get_page_band_style(self, band: Band | int) -> BandStyle:
+        """The font and size of the header or footer band (Helvetica, 9 pt by default).
+
+        The font is a built-in `Font` or the `CustomFont` from `add_font` (the object `add_font` returned while
+        it is alive). An unknown band raises PdfError (code -3).
+        """
+        band_id = _enum_id(band, "Band", "band")
+        code = C.c_int32()
+        size = C.c_float()
+        with self._use() as h:
+            _check(_n.doc_get_page_band_style(h, band_id, C.byref(code), C.byref(size)))
+        if code.value < len(Font):
+            font: Font | CustomFont = Font(code.value)
+        else:
+            font = self._fonts.get(code.value)
+            if font is None:
+                font = self._fonts[code.value] = CustomFont(_FONT_TOKEN, self, code.value)
+        return BandStyle(font, size.value)
+
+    def get_page_numbering(self) -> PageNumbering:
+        """The number `{page}` shows on the first page (1 by default) and whether the first page has no header
+        and footer, as set by `set_page_numbering`."""
+        first = C.c_uint32()
+        skip = C.c_int32()
+        with self._use() as h:
+            _check(_n.doc_get_page_numbering(h, C.byref(first), C.byref(skip)))
+        return PageNumbering(first.value, bool(skip.value))
+
+    def font_name(self, font: int | CustomFont) -> str:
+        """The PostScript name of a built-in `Font` (or its int code) or of a `CustomFont` of this document:
+        `Helvetica`, `Helvetica-Bold`, `Courier`, `Courier-Bold`, or the name the font file declares (only
+        `A-Za-z0-9_-`, at most 40 characters, else `Embedded`).
+
+        A `CustomFont` made by another document raises ValueError; an unknown int code raises PdfError (code -3).
+        """
+        name = self._text(_n.doc_font_name, self._font_code(font))
+        assert name is not None  # a font always has a name
+        return name
+
+    def text_width(self, text: str, font: int | CustomFont = Font.HELVETICA, size: float = 12.0) -> float:
+        """The width in points of `text` on one line, as `add_text` would draw it (a C float, so expect a
+        rounding error of about 1e-3).
+
+        Built-in faces are measured in WinAnsi: printable ASCII and U+00A0 to U+00FF are themselves, every
+        other character (tab, newline, euro, curly quotes, Cyrillic, CJK, emoji) is drawn and measured as `?`,
+        once per character. A `CustomFont` is measured by the advances of its glyphs, a character without
+        one counting as glyph 0. There is no kerning and no wrapping: a newline is one more character, so
+        split a paragraph on "\\n" and take the maximum. `size` must be finite and above 0, else PdfError
+        (code -3), as a result that is not finite. A `CustomFont` made by another document raises ValueError.
+        """
+        code = self._font_code(font)
+        data = _utf8(text, "text")
+        out = C.c_float()
+        with self._use() as h:
+            _check(_n.doc_text_width(h, data, code, size, C.byref(out)))
+        return out.value
 
     def set_pdfa(self, level: PdfaLevel | int) -> PdfDocument:
         """Sets the PDF/A level `render` conforms to: `PdfaLevel.OFF` (the default) or `PdfaLevel.A4`.

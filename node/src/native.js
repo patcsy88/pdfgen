@@ -106,9 +106,42 @@ export const n = {
 
   pdfgen_doc_render: lib.func('int pdfgen_doc_render(const void *doc, _Out_ void **out_data, _Out_ size_t *out_len)'),
   pdfgen_buffer_free: lib.func('void pdfgen_buffer_free(void *data, size_t len)'),
+
+  // Readers. An out value is written only on success, so none is read after an error.
+  pdfgen_doc_get_page: lib.func(
+    'int pdfgen_doc_get_page(const void *doc, _Out_ float *out_width, _Out_ float *out_height, _Out_ float *out_margin_top, _Out_ float *out_margin_right, _Out_ float *out_margin_bottom, _Out_ float *out_margin_left)',
+  ),
+  pdfgen_doc_get_metadata: lib.func(
+    'int pdfgen_doc_get_metadata(const void *doc, int field, _Out_ void **out_data, _Out_ size_t *out_len)',
+  ),
+  pdfgen_doc_get_page_text: lib.func(
+    'int pdfgen_doc_get_page_text(const void *doc, int slot, _Out_ void **out_data, _Out_ size_t *out_len)',
+  ),
+  pdfgen_doc_get_page_band_style: lib.func(
+    'int pdfgen_doc_get_page_band_style(const void *doc, int band, _Out_ int *out_font, _Out_ float *out_size)',
+  ),
+  pdfgen_doc_get_page_numbering: lib.func(
+    'int pdfgen_doc_get_page_numbering(const void *doc, _Out_ uint32_t *out_first_page_number, _Out_ int *out_skip_first_page)',
+  ),
+  pdfgen_doc_get_pdfa: lib.func('int pdfgen_doc_get_pdfa(const void *doc, _Out_ int *out_level)'),
+  pdfgen_doc_get_pdfua: lib.func('int pdfgen_doc_get_pdfua(const void *doc, _Out_ int *out_level)'),
+  pdfgen_doc_get_encryption: lib.func(
+    'int pdfgen_doc_get_encryption(const void *doc, _Out_ int *out_level, _Out_ int *out_permissions)',
+  ),
+  pdfgen_doc_font_name: lib.func(
+    'int pdfgen_doc_font_name(const void *doc, int font, _Out_ void **out_data, _Out_ size_t *out_len)',
+  ),
+  pdfgen_doc_text_width: lib.func(
+    'int pdfgen_doc_text_width(const void *doc, const char *text, int font, float size, _Out_ float *out_width)',
+  ),
 };
 
 /** Copies `len` bytes of native memory at `ptr` into a Buffer that JS owns. */
 export function copyBytes(ptr, len) {
   return Buffer.from(new Uint8Array(koffi.view(ptr, len)));
+}
+
+/** Decodes `len` bytes of native memory at `ptr` as UTF-8 into a string, which is a copy: the memory can be freed after. */
+export function copyText(ptr, len) {
+  return Buffer.from(koffi.view(ptr, len)).toString('utf8');
 }

@@ -428,9 +428,10 @@ Each value is checked when it is set, not at `render`:
 
 A rejected value is `Error::BadMetadata` in Rust and C error code `-3` through the C ABI (`-2` for invalid UTF-8,
 `-1` for a NULL document), and the old value stays. In the C ABI and the wrappers, NULL or `""` clears a field; in
-Rust `Metadata` uses `None`, and `Some("")` is rejected. There is no getter in the C ABI or the wrappers, because
-the caller knows what it set; Rust has `Document::metadata()`. Set metadata before `render`: it writes what is
-set at that moment, and the document can be changed and rendered again.
+Rust `Metadata` uses `None`, and `Some("")` is rejected. A field is read back with `pdfgen_doc_get_metadata` or the
+wrapper's getter (Rust: `Document::metadata()`): text comes back exactly as stored, a date as ISO 8601 with its
+offset (`+00:00` reads as `Z`), and an unset field is NULL or `null`, not an error. Set metadata before `render`: it
+writes what is set at that moment, and the document can be changed and rendered again.
 
 | Where | Set | Dates | Field ids |
 |---|---|---|---|
@@ -472,8 +473,8 @@ is drawn 25 to 5 pt left of the text; with a left margin under 25 pt it stays on
 text. Set the page before `add_html`: tables, rules and images without a width are sized to the text width when the
 HTML is added.
 
-A rejected value is `bad dimension` (error code `-3` in the C ABI) and the old page stays. There is no getter in the
-C ABI or the wrappers; Rust has `Document::page()`. Design: `docs/design/page-setup.md`.
+A rejected value is `bad dimension` (error code `-3` in the C ABI) and the old page stays. The page is read back with
+`pdfgen_doc_get_page` or the wrapper's `GetPage` (Rust: `Document::page()`). Design: `docs/design/page-setup.md`.
 
 | Where | Call |
 |---|---|
@@ -509,7 +510,9 @@ left without header and footer; its number still counts.
 
 A rejected value is error code `-3` through the C ABI (`-2` for invalid UTF-8, `-1` for a NULL document) and the old
 value stays; an overlap found by `render` is code `-4`. In the C ABI and the wrappers, NULL or `""` clears a slot.
-There is no getter in the C ABI or the wrappers; Rust has `Document::header_footer()`.
+The slot texts (as written, `{page}` not expanded), the band font and size, and the numbering are read back with
+`pdfgen_doc_get_page_text`, `pdfgen_doc_get_page_band_style` and `pdfgen_doc_get_page_numbering` or the wrappers'
+getters (Rust: `Document::header_footer()`).
 
 | Where | Texts | Band font and size | Numbering |
 |---|---|---|---|
@@ -1185,6 +1188,25 @@ must be next to your assembly: it is loaded from the assembly directory only, no
 or `PATH` (on Linux a copy on `LD_LIBRARY_PATH` is not found). The test project copies it
 from `target/release/`.
 
+### Reading back
+
+Each setter has a reader and none changes the document. Unset is `null`, not an error.
+
+```csharp
+var page = doc.GetPage();                                    // PdfPageSetup(Width, Height, MarginTop, ...), in points
+string? title = doc.GetMetadata(PdfMetadataField.Title);     // null when unset
+DateTimeOffset? created = doc.GetCreated();                  // keeps the offset it was set with; also GetModified()
+string? footer = doc.GetPageText(PdfPageSlot.FooterCenter);  // "Page {page}" as written, not expanded
+PdfBandStyle band = doc.GetPageBandStyle(PdfBand.Footer);    // band.Font is a PdfFont or the PdfCustomFont from AddFont; band.Size
+PdfPageNumbering n = doc.GetPageNumbering();                 // FirstPageNumber, SkipFirstPage
+PdfaLevel a = doc.GetPdfa(); PdfUaLevel ua = doc.GetPdfUa();
+PdfEncryptionInfo enc = doc.GetEncryption();                 // Enabled, Permissions; never the passwords
+string name = doc.GetFontName(PdfFont.HelveticaBold);        // "Helvetica-Bold"; an added font gives the name its file declares
+float w = doc.TextWidth("Hello", PdfFont.Helvetica, 12f);    // 27.336; also TextWidth(text, customFont, size)
+```
+
+`TextWidth` measures one line: a newline is one more character, and a character outside WinAnsi counts as `?`.
+
 ## Use from Python
 
 The wrapper in `python/pdfgen/` loads `libpdfgen_ffi.so` with `ctypes` (standard
@@ -1232,6 +1254,21 @@ The Python tests write every PDF to `python/test-output/` (git-ignored) and requ
 `qpdf --check` to pass on each. The Arlington and content-stream checks run
 separately over that directory with the `external_pdfs` test shown under Build and
 test.
+
+### Reading back
+
+```python
+doc.get_metadata(MetadataField.TITLE)    # "Report"; None when unset
+doc.get_created()                        # aware datetime, offset kept; None when unset (also get_modified())
+doc.get_page()                           # PageSetup(width, height, margin_top, margin_right, margin_bottom, margin_left)
+doc.get_page_text(PageSlot.HEADER_LEFT)  # text as set, {page} unexpanded; None when empty
+doc.get_page_band_style(Band.FOOTER)     # BandStyle(font=Font | CustomFont, size)
+doc.get_page_numbering()                 # PageNumbering(first_page_number, skip_first_page)
+doc.get_pdfa(); doc.get_pdfua()          # PdfaLevel / PdfUaLevel
+doc.get_encryption()                     # EncryptionInfo(enabled, permissions); passwords are not readable
+doc.font_name(Font.COURIER)              # "Courier"; also takes a CustomFont
+doc.text_width("Hello", Font.HELVETICA, 12)   # 27.336 points
+```
 
 ## Use from Java
 
@@ -1300,6 +1337,23 @@ Make the lock with the oldest Maven in use: 3.8.7 downloads one jar (`plexus-uti
 not, and a lock made with it passes on all three. POMs are not locked: a POM only chooses which jars come down, and a
 jar that is not in the lock fails. The check runs after the build, so it fails the run rather than stopping a plugin
 from running; Maven itself, the JDK and the machine are not covered.
+
+### Reading back
+
+```java
+PageSetup page = doc.getPage();                          // record: width, height, marginTop/Right/Bottom/Left
+String title = doc.getMetadata(MetadataField.TITLE);     // UTF-8 as stored; null if unset
+OffsetDateTime created = doc.getCreated();               // null if unset; keeps the offset (getModified() too)
+String footer = doc.getPageText(PageSlot.FOOTER_LEFT);   // as written: {page} is not expanded
+BandStyle band = doc.getPageBandStyle(PageBand.HEADER);  // font() is a Font or the CustomFont you added; size()
+PageNumbering n = doc.getPageNumbering();                // firstPageNumber (long), skipFirstPage
+PdfaLevel a = doc.getPdfa();   PdfUaLevel ua = doc.getPdfUa();
+EncryptionInfo e = doc.getEncryption();                  // enabled(), permissions() (empty when off); never the passwords
+String name = doc.fontName(Font.HELVETICA);              // "Helvetica"; fontName(customFont) is the name the file declares
+float w = doc.textWidth("Hello", Font.HELVETICA, 12f);   // 27.336; also (text, CustomFont, size) and (text) = 12 pt Helvetica
+```
+
+A drop-down selects nothing with `addDropdown(name, choices, OptionalInt.empty())` (`-1` still works).
 
 ## Use from Go
 
@@ -1394,6 +1448,18 @@ The Go tests write every PDF to `go/test-output/` (git-ignored) and require
 separately over that directory with the `external_pdfs` test shown under Build and
 test.
 
+### Reading back
+
+```go
+title, ok, _ := d.GetMetadata(pdfgen.MetadataTitle) // ok == false when unset
+created, ok, _ := d.GetCreated()                    // time.Time with its offset; ClearCreated() / ClearModified() unset it
+page, _ := d.GetPage()                              // PageSetup{Width, Height, Margin*}
+st, _ := d.GetPageBandStyle(pdfgen.BandFooter)      // st.Font, or st.CustomFont for a font from AddFont
+enc, _ := d.GetEncryption()                         // Enabled, Permissions; never the passwords
+name, _ := d.FontNameWithFont(f)                    // PostScript name of an added font
+w, _ := d.TextWidth("Hello", pdfgen.Helvetica, 12)  // 27.336; TextWidthWithFont for an added font
+```
+
 ## Use from Node.js
 
 The wrapper in `node/` loads `libpdfgen_ffi.so` through [koffi](https://koffi.dev)
@@ -1447,6 +1513,24 @@ The Node tests write every PDF to `node/test-output/` (git-ignored) and require
 `qpdf --check` to pass on each. The Arlington and content-stream checks are Rust
 code, so they run separately over that directory with the `external_pdfs` test shown
 under Build and test.
+
+### Reading back
+
+```js
+doc.getPage();                           // { width, height, marginTop, marginRight, marginBottom, marginLeft }
+doc.getMetadata(MetadataField.Title);    // string, or null if unset
+doc.getCreated();                        // Date or null (the instant; getMetadata(MetadataField.Created) keeps the +08:00 text)
+doc.getPageText(PageSlot.FooterCenter);  // string or null; '{page}' comes back as written
+doc.getPageBandStyle(Band.Header);       // { font, size }: a Font value, or the CustomFont addFont returned
+doc.getPageNumbering();                  // { firstPageNumber, skipFirstPage }
+doc.getPdfa(); doc.getPdfUa();           // PdfaLevel / PdfUaLevel values
+doc.getEncryption();                     // { enabled, permissions }; the passwords can not be read back
+doc.fontName(font);                      // 'Helvetica' ... or the name an added font declares
+doc.textWidth('Hello', Font.Helvetica, 12);   // 27.336 (points)
+doc.save('report.pdf');                  // render(), then write; a failed render creates or changes no file
+```
+
+A float comes back as a 32-bit value (`getPage()` returns `Math.fround(10.1)` for a margin set to 10.1).
 
 ## Threading
 
@@ -1541,6 +1625,10 @@ pointee types are not compared.
 | `pdfgen_doc_annotate_last(doc, kind, contents)` | annotate the last block (`PDFGEN_ANNOT_HIGHLIGHT`, `_UNDERLINE`, `_STRIKEOUT`, `_NOTE`) |
 | `pdfgen_doc_add_text_field(...)` / `pdfgen_doc_add_checkbox(...)` / `pdfgen_doc_add_radio(...)` / `pdfgen_doc_add_dropdown(...)` | add a form field as a block (`PDFGEN_FIELD_FLAG_*`) |
 | `pdfgen_doc_name_font(doc, name, font)` / `pdfgen_doc_add_html(doc, html, len, flags)` | name an added font for CSS `font-family`; add an HTML page (UTF-8, `len` bytes, at most 16 MiB; `PDFGEN_HTML_BOOKMARKS`) |
+| `pdfgen_doc_get_page(doc, &w, &h, &mt, &mr, &mb, &ml)` / `pdfgen_doc_get_pdfa(doc, &level)` / `pdfgen_doc_get_pdfua(doc, &level)` / `pdfgen_doc_get_encryption(doc, &level, &permissions)` | read back the page, the PDF/A and PDF/UA levels, the encryption level and permissions (the passwords are never readable) |
+| `pdfgen_doc_get_metadata(doc, field, &data, &len)` / `pdfgen_doc_get_page_text(doc, slot, &data, &len)` | read a metadata field or a header/footer slot as UTF-8 text; unset is `*data == NULL`, `*len == 0`; otherwise `*len` counts the NUL and the buffer is freed with `pdfgen_buffer_free(data, len)` |
+| `pdfgen_doc_get_page_band_style(doc, band, &font, &size)` / `pdfgen_doc_get_page_numbering(doc, &first, &skip_first)` | read the header or footer band's font code and size, and the page numbering |
+| `pdfgen_doc_font_name(doc, font, &data, &len)` / `pdfgen_doc_text_width(doc, text, font, size, &width)` | the PostScript name of a font code, and the width in points of one line of text exactly as `add_text` would set it (a character outside WinAnsi is measured as `?` in the built-in faces) |
 | `pdfgen_doc_render(doc, &data, &len)` / `pdfgen_buffer_free(data, len)` | produce the PDF bytes |
 
 ## Regenerating font data

@@ -2,6 +2,7 @@ package io.github.patcsy88.pdfgen;
 
 import java.io.IOException;
 import java.lang.foreign.Arena;
+import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
@@ -12,12 +13,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Set;
 
 /** A document being built. Close it when done. Not thread-safe: use one instance per thread. */
 public final class PdfDocument extends NativeHandle {
+    /** The fonts {@link #addFont(byte[])} handed out, by code. Guarded by the handle lock, like every native call. */
+    private final Map<Integer, CustomFont> fonts = new HashMap<>();
+
     public PdfDocument() {
         super("PdfDocument", create(), false);
     }
@@ -71,7 +78,7 @@ public final class PdfDocument extends NativeHandle {
     }
 
     /**
-     * Sets, or clears, one property of this document. There is no getter: keep the value if you need it again. Call it
+     * Sets, or clears, one property of this document; {@link #getMetadata(MetadataField)} reads it back. Call it
      * before {@link #render()}; the properties are written when the document is rendered, and a document that sets
      * none renders as it always did.
      *
@@ -103,6 +110,23 @@ public final class PdfDocument extends NativeHandle {
     }
 
     /**
+     * Reads one property of this document as {@link #setMetadata(MetadataField, String)} stored it: a text field
+     * exactly as set (UTF-8, so a character outside the Basic Multilingual Plane survives), a date as ISO 8601
+     * ({@code 2026-11-29T14:45:26+08:00}, with {@code Z} for a zero offset, which is also how a date set as
+     * {@code +00:00} reads). {@link #getCreated()} and {@link #getModified()} return the dates as
+     * {@link OffsetDateTime}.
+     *
+     * @return the value, or {@code null} if the field was never set or has been cleared
+     * @throws NullPointerException if {@code field} is null
+     */
+    public String getMetadata(MetadataField field) {
+        if (field == null) {
+            throw new NullPointerException("field must not be null");
+        }
+        return readText((doc, data, len) -> Native.get().docGetMetadata(doc, field.id, data, len));
+    }
+
+    /**
      * Sets the PDF/A level {@link #render()} conforms to: {@link PdfaLevel#OFF} (the default, an ordinary PDF 2.0 file)
      * or {@link PdfaLevel#A4}. A PDF/A file has an XMP stream with the PDF/A identification (even with no metadata),
      * no Info dictionary (the dates are in the XMP), an sRGB output intent and the Print flag on link annotations, and
@@ -125,6 +149,11 @@ public final class PdfDocument extends NativeHandle {
             PdfException.check(Native.get().docSetPdfa(h.handle, level.id));
         }
         return this;
+    }
+
+    /** The PDF/A level {@link #render()} conforms to; {@link PdfaLevel#OFF} until {@link #setPdfa(PdfaLevel)}. */
+    public PdfaLevel getPdfa() {
+        return PdfaLevel.ofId(readInt((doc, out) -> Native.get().docGetPdfa(doc, out)));
     }
 
     /**
@@ -151,6 +180,11 @@ public final class PdfDocument extends NativeHandle {
             PdfException.check(Native.get().docSetPdfua(h.handle, level.id));
         }
         return this;
+    }
+
+    /** The PDF/UA level {@link #render()} conforms to; {@link PdfUaLevel#OFF} until {@link #setPdfUa(PdfUaLevel)}. */
+    public PdfUaLevel getPdfUa() {
+        return PdfUaLevel.ofId(readInt((doc, out) -> Native.get().docGetPdfua(doc, out)));
     }
 
     /**
@@ -231,6 +265,25 @@ public final class PdfDocument extends NativeHandle {
                     MemorySegment.NULL, 0));
         }
         return this;
+    }
+
+    /**
+     * The encryption {@link #render()} applies, as {@link #setEncryption(String, String, Set)} set it: whether it is
+     * on, and the permissions exactly as passed ({@link Permission#ACCESSIBILITY} only if it was in the set; it has no
+     * effect either way). With encryption off, including after {@link #clearEncryption()}, the permissions are empty.
+     * A call that {@code setEncryption} refused leaves the earlier setting readable. The passwords are never
+     * returned: a secret the caller supplied is not something this library hands back.
+     */
+    public EncryptionInfo getEncryption() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLevel = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outPermissions = arena.allocate(ValueLayout.JAVA_INT);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docGetEncryption(h.handle, outLevel, outPermissions));
+            }
+            return new EncryptionInfo(outLevel.get(ValueLayout.JAVA_INT, 0) != Native.ENCRYPT_OFF,
+                    Permission.ofMask(outPermissions.get(ValueLayout.JAVA_INT, 0)));
+        }
     }
 
     private PdfDocument encrypt(String userPassword, String ownerPassword, int permissions) {
@@ -428,8 +481,10 @@ public final class PdfDocument extends NativeHandle {
 
     /**
      * Adds a drop-down of {@code choices} (1 to 256 strings of 1 to 256 bytes) as a block. {@code selected} is the
-     * index of the chosen choice, or -1 for none; another negative value throws {@link PdfException} with code -3,
-     * and one past the choices is reported by {@link #render()} (code -4). Errors as for
+     * index of the chosen choice, or -1 for none (an empty {@link OptionalInt} in
+     * {@link #addDropdown(String, List, OptionalInt, float, float, FieldOptions)} says the same without the number);
+     * another negative value throws {@link PdfException} with code -3, and one past the choices is reported by
+     * {@link #render()} (code -4). Errors as for
      * {@link #addTextField(String, String, float, float, FieldOptions)}.
      */
     public PdfDocument addDropdown(String name, List<String> choices, int selected, float width, float height,
@@ -454,16 +509,50 @@ public final class PdfDocument extends NativeHandle {
     }
 
     /**
+     * A 200 by 20 pt drop-down, as {@link #addDropdown(String, List, OptionalInt, float, float, FieldOptions)} with no
+     * options.
+     */
+    public PdfDocument addDropdown(String name, List<String> choices, OptionalInt selected) {
+        return addDropdown(name, choices, selected, 200f, 20f, FieldOptions.none());
+    }
+
+    /**
+     * As {@link #addDropdown(String, List, int, float, float, FieldOptions)}, with the chosen index as an
+     * {@link OptionalInt}: an empty one selects nothing, so no sentinel is needed. A present index must not be negative
+     * (one past the choices is still reported by {@link #render()}, code -4).
+     *
+     * @throws NullPointerException if {@code selected} is null, or as for the other overload
+     * @throws IllegalArgumentException if {@code selected} holds a negative index, or as for the other overload
+     */
+    public PdfDocument addDropdown(String name, List<String> choices, OptionalInt selected, float width, float height,
+            FieldOptions options) {
+        if (selected == null) {
+            throw new NullPointerException("selected must not be null");
+        }
+        return addDropdown(name, choices, selected.isPresent() ? unsigned(selected.getAsInt(), "selected") : -1, width,
+                height, options);
+    }
+
+    /**
      * Sets the creation date (the PDF {@code /CreationDate} and {@code xmp:CreateDate}), or clears it with
      * {@code null}. Fractional seconds are truncated, not rounded, and an offset with a seconds part is cut toward
      * zero to whole minutes while keeping the same instant. A zero offset is written as {@code Z}. A year outside 1 to
-     * 9999 is not special-cased: the native library rejects it. There is no getter; see
-     * {@link #setMetadata(MetadataField, String)}.
+     * 9999 is not special-cased: the native library rejects it. {@link #getCreated()} reads it back.
      *
      * @throws PdfException with code -3 if the date is rejected; the old value is kept
      */
     public PdfDocument setCreated(OffsetDateTime created) {
         return setMetadata(MetadataField.CREATED, iso8601(created));
+    }
+
+    /**
+     * The creation date, with the offset it was set with ({@code +08:00} stays {@code +08:00}; a zero offset reads as
+     * {@code Z}). The fractions of a second were cut off by {@link #setCreated}.
+     *
+     * @return the date, or {@code null} if none is set
+     */
+    public OffsetDateTime getCreated() {
+        return date(MetadataField.CREATED);
     }
 
     /**
@@ -474,6 +563,16 @@ public final class PdfDocument extends NativeHandle {
      */
     public PdfDocument setModified(OffsetDateTime modified) {
         return setMetadata(MetadataField.MODIFIED, iso8601(modified));
+    }
+
+    /** The modification date, as {@link #getCreated()} reads the creation date; {@code null} if none is set. */
+    public OffsetDateTime getModified() {
+        return date(MetadataField.MODIFIED);
+    }
+
+    private OffsetDateTime date(MetadataField field) {
+        String iso = getMetadata(field);
+        return iso == null ? null : OffsetDateTime.parse(iso);
     }
 
     /**
@@ -502,6 +601,20 @@ public final class PdfDocument extends NativeHandle {
             }
         }
         return this;
+    }
+
+    /**
+     * Reads the text of one header or footer slot as {@link #setPageText(PageSlot, String)} set it, with {@code {page}},
+     * {@code {pages}}, {@code {{} and {@code }}} as written, not expanded.
+     *
+     * @return the text, or {@code null} if the slot is empty
+     * @throws NullPointerException if {@code slot} is null
+     */
+    public String getPageText(PageSlot slot) {
+        if (slot == null) {
+            throw new NullPointerException("slot must not be null");
+        }
+        return readText((doc, data, len) -> Native.get().docGetPageText(doc, slot.id, data, len));
     }
 
     /**
@@ -547,6 +660,31 @@ public final class PdfDocument extends NativeHandle {
     }
 
     /**
+     * Reads the font and the size of the header or footer band (Helvetica, 9 pt until
+     * {@link #setPageBandStyle(PageBand, Font, float)} or {@link #setPageBandStyle(PageBand, CustomFont, float)}
+     * changes it). The font is what those methods took: a {@link Font}, or the same {@link CustomFont} object
+     * {@link #addFont(byte[])} returned.
+     *
+     * @throws NullPointerException if {@code band} is null
+     */
+    public BandStyle getPageBandStyle(PageBand band) {
+        if (band == null) {
+            throw new NullPointerException("band must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outFont = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outSize = arena.allocate(ValueLayout.JAVA_FLOAT);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docGetPageBandStyle(h.handle, band.id, outFont, outSize));
+                int code = outFont.get(ValueLayout.JAVA_INT, 0);
+                Font builtIn = Font.ofCode(code);
+                return new BandStyle(builtIn != null ? builtIn : fonts.get(code),
+                        outSize.get(ValueLayout.JAVA_FLOAT, 0));
+            }
+        }
+    }
+
+    /**
      * Sets the number {@code {page}} shows on the first page (default 1) and whether the first page is left without
      * header and footer (its number still counts).
      *
@@ -562,6 +700,19 @@ public final class PdfDocument extends NativeHandle {
             PdfException.check(Native.get().docSetPageNumbering(h.handle, (int) firstPageNumber, skipFirstPage ? 1 : 0));
         }
         return this;
+    }
+
+    /** The page numbering {@link #setPageNumbering(long, boolean)} set: first page number 1, no page skipped, until then. */
+    public PageNumbering getPageNumbering() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outFirst = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outSkip = arena.allocate(ValueLayout.JAVA_INT);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docGetPageNumbering(h.handle, outFirst, outSkip));
+            }
+            return new PageNumbering(Integer.toUnsignedLong(outFirst.get(ValueLayout.JAVA_INT, 0)),
+                    outSkip.get(ValueLayout.JAVA_INT, 0) != 0);
+        }
     }
 
     /**
@@ -586,6 +737,20 @@ public final class PdfDocument extends NativeHandle {
                     marginLeft));
         }
         return this;
+    }
+
+    /** The page size and the margins, in points: A4 with 50 points of margin until {@link #setPage} changes them. */
+    public PageSetup getPage() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(MemoryLayout.sequenceLayout(6, ValueLayout.JAVA_FLOAT));
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docGetPage(h.handle, out.asSlice(0, 4), out.asSlice(4, 4),
+                        out.asSlice(8, 4), out.asSlice(12, 4), out.asSlice(16, 4), out.asSlice(20, 4)));
+            }
+            return new PageSetup(out.getAtIndex(ValueLayout.JAVA_FLOAT, 0), out.getAtIndex(ValueLayout.JAVA_FLOAT, 1),
+                    out.getAtIndex(ValueLayout.JAVA_FLOAT, 2), out.getAtIndex(ValueLayout.JAVA_FLOAT, 3),
+                    out.getAtIndex(ValueLayout.JAVA_FLOAT, 4), out.getAtIndex(ValueLayout.JAVA_FLOAT, 5));
+        }
     }
 
     /**
@@ -738,9 +903,45 @@ public final class PdfDocument extends NativeHandle {
             MemorySegment out = arena.allocate(ValueLayout.JAVA_INT);
             try (Hold h = hold()) {
                 PdfException.check(Native.get().docAddFont(h.handle, data, ttf.length, out));
+                CustomFont font = new CustomFont(this, out.get(ValueLayout.JAVA_INT, 0));
+                fonts.put(font.code(), font);
+                return font;
             }
-            return new CustomFont(this, out.get(ValueLayout.JAVA_INT, 0));
         }
+    }
+
+    /**
+     * The PostScript name of a built-in face: {@code Helvetica}, {@code Helvetica-Bold}, {@code Courier} or
+     * {@code Courier-Bold}.
+     *
+     * @throws NullPointerException if {@code font} is null
+     */
+    public String fontName(Font font) {
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        return fontName(font.code);
+    }
+
+    /**
+     * The PostScript name a font from {@link #addFont(byte[])} declares, cut to the characters {@code A-Z a-z 0-9 _ -}
+     * and 40 of them, or {@code Embedded} if none is left. The font must belong to this document, otherwise
+     * {@link IllegalArgumentException} is thrown.
+     *
+     * @throws NullPointerException if {@code font} is null
+     */
+    public String fontName(CustomFont font) {
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        if (font.owner() != this) {
+            throw new IllegalArgumentException("font belongs to a different PdfDocument");
+        }
+        return fontName(font.code());
+    }
+
+    private String fontName(int fontCode) {
+        return readText((doc, data, len) -> Native.get().docFontName(doc, fontCode, data, len));
     }
 
     /**
@@ -772,6 +973,59 @@ public final class PdfDocument extends NativeHandle {
     /** Adds 12 pt Helvetica text. */
     public PdfDocument addText(String text) {
         return addText(text, Font.HELVETICA, 12f);
+    }
+
+    /**
+     * The width in points of {@code text} on one line in a built-in face: the sum of the advance widths of its
+     * characters times {@code size / 1000}. Text is measured as {@link #addText(String, Font, float)} draws it, in
+     * WinAnsi: printable ASCII and U+00A0 to U+00FF are themselves, and every other character (a control character,
+     * a newline included, U+0080 to U+009F, the euro sign, curly quotes, Cyrillic, CJK, an emoji) is drawn and
+     * measured as {@code ?}, once per Unicode character. There is no kerning and no wrapping; the empty string is 0.
+     * The result is a {@code float}, so compare it with a tolerance.
+     *
+     * @param size above 0 and finite
+     * @throws NullPointerException if {@code text} or {@code font} is null
+     * @throws IllegalArgumentException if {@code text} contains a NUL character
+     * @throws PdfException with code -3 if {@code size} is not finite and above 0, or so large that the width is not
+     *     finite
+     */
+    public float textWidth(String text, Font font, float size) {
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        return textWidth(text, font.code, size);
+    }
+
+    /**
+     * The width in points of {@code text} on one line in a font from {@link #addFont(byte[])}: the sum of the glyph
+     * advances times {@code size / 1000}, where a character the font has no glyph for counts as glyph 0 (as it is
+     * drawn) and none counts for less than 1/1000 em. The font must belong to this document, otherwise
+     * {@link IllegalArgumentException} is thrown. Errors as for {@link #textWidth(String, Font, float)}.
+     */
+    public float textWidth(String text, CustomFont font, float size) {
+        if (font == null) {
+            throw new NullPointerException("font must not be null");
+        }
+        if (font.owner() != this) {
+            throw new IllegalArgumentException("font belongs to a different PdfDocument");
+        }
+        return textWidth(text, font.code(), size);
+    }
+
+    /** The width of {@code text} in 12 pt Helvetica, as {@link #addText(String)} draws it. */
+    public float textWidth(String text) {
+        return textWidth(text, Font.HELVETICA, 12f);
+    }
+
+    private float textWidth(String text, int fontCode, float size) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment utf8 = utf8(arena, text, "text");
+            MemorySegment out = arena.allocate(ValueLayout.JAVA_FLOAT);
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docTextWidth(h.handle, utf8, fontCode, size, out));
+            }
+            return out.get(ValueLayout.JAVA_FLOAT, 0);
+        }
     }
 
     public PdfDocument addPageBreak() {
@@ -963,6 +1217,47 @@ public final class PdfDocument extends NativeHandle {
             MemorySegment data = outData.get(ValueLayout.ADDRESS, 0);
             try {
                 return data.reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
+            } finally {
+                Native.get().bufferFree(data, len);
+            }
+        }
+    }
+
+    private interface IntReader {
+        int read(MemorySegment doc, MemorySegment out);
+    }
+
+    private int readInt(IntReader reader) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(ValueLayout.JAVA_INT);
+            try (Hold h = hold()) {
+                PdfException.check(reader.read(h.handle, out));
+            }
+            return out.get(ValueLayout.JAVA_INT, 0);
+        }
+    }
+
+    private interface TextReader {
+        int read(MemorySegment doc, MemorySegment outData, MemorySegment outLen);
+    }
+
+    /**
+     * A text value of the native library: UTF-8 followed by one NUL, with the NUL counted in the length, or NULL and 0
+     * for a value that is not set (null). The buffer is copied, then released once with the length the call returned.
+     */
+    private String readText(TextReader reader) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outData = arena.allocate(ValueLayout.ADDRESS);
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_LONG);
+            try (Hold h = hold()) {
+                PdfException.check(reader.read(h.handle, outData, outLen));
+            }
+            MemorySegment data = outData.get(ValueLayout.ADDRESS, 0);
+            long len = outLen.get(ValueLayout.JAVA_LONG, 0);
+            try {
+                return data.equals(MemorySegment.NULL)
+                        ? null
+                        : new String(data.reinterpret(len - 1).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
             } finally {
                 Native.get().bufferFree(data, len);
             }

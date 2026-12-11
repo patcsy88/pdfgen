@@ -95,6 +95,16 @@ final class Native {
     private final MethodHandle docAddDropdown;
     private final MethodHandle docRender;
     private final MethodHandle bufferFree;
+    private final MethodHandle docGetPage;
+    private final MethodHandle docGetMetadata;
+    private final MethodHandle docGetPageText;
+    private final MethodHandle docGetPageBandStyle;
+    private final MethodHandle docGetPageNumbering;
+    private final MethodHandle docGetPdfa;
+    private final MethodHandle docGetPdfua;
+    private final MethodHandle docGetEncryption;
+    private final MethodHandle docFontName;
+    private final MethodHandle docTextWidth;
 
     private Native() {
         Path path = libraryPath();
@@ -170,6 +180,24 @@ final class Native {
                 JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG, JAVA_INT, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT, ADDRESS));
         docRender = handle("pdfgen_doc_render", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
         bufferFree = handle("pdfgen_buffer_free", FunctionDescriptor.ofVoid(ADDRESS, JAVA_LONG));
+        docGetPage = handle("pdfgen_doc_get_page", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS));
+        docGetMetadata = handle("pdfgen_doc_get_metadata",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS));
+        docGetPageText = handle("pdfgen_doc_get_page_text",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS));
+        docGetPageBandStyle = handle("pdfgen_doc_get_page_band_style",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS));
+        docGetPageNumbering = handle("pdfgen_doc_get_page_numbering",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
+        docGetPdfa = handle("pdfgen_doc_get_pdfa", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        docGetPdfua = handle("pdfgen_doc_get_pdfua", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        docGetEncryption = handle("pdfgen_doc_get_encryption",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
+        docFontName = handle("pdfgen_doc_font_name",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS));
+        docTextWidth = handle("pdfgen_doc_text_width",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_FLOAT, ADDRESS));
     }
 
     private MethodHandle handle(String name, FunctionDescriptor descriptor) {
@@ -532,6 +560,88 @@ final class Native {
     void bufferFree(MemorySegment data, long len) {
         try {
             bufferFree.invokeExact(data, len);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docGetPage(MemorySegment doc, MemorySegment outWidth, MemorySegment outHeight, MemorySegment outMarginTop,
+            MemorySegment outMarginRight, MemorySegment outMarginBottom, MemorySegment outMarginLeft) {
+        try {
+            return (int) docGetPage.invokeExact(doc, outWidth, outHeight, outMarginTop, outMarginRight,
+                    outMarginBottom, outMarginLeft);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docGetMetadata(MemorySegment doc, int field, MemorySegment outData, MemorySegment outLen) {
+        try {
+            return (int) docGetMetadata.invokeExact(doc, field, outData, outLen);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docGetPageText(MemorySegment doc, int slot, MemorySegment outData, MemorySegment outLen) {
+        try {
+            return (int) docGetPageText.invokeExact(doc, slot, outData, outLen);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docGetPageBandStyle(MemorySegment doc, int band, MemorySegment outFont, MemorySegment outSize) {
+        try {
+            return (int) docGetPageBandStyle.invokeExact(doc, band, outFont, outSize);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docGetPageNumbering(MemorySegment doc, MemorySegment outFirstPageNumber, MemorySegment outSkipFirstPage) {
+        try {
+            return (int) docGetPageNumbering.invokeExact(doc, outFirstPageNumber, outSkipFirstPage);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docGetPdfa(MemorySegment doc, MemorySegment outLevel) {
+        try {
+            return (int) docGetPdfa.invokeExact(doc, outLevel);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docGetPdfua(MemorySegment doc, MemorySegment outLevel) {
+        try {
+            return (int) docGetPdfua.invokeExact(doc, outLevel);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docGetEncryption(MemorySegment doc, MemorySegment outLevel, MemorySegment outPermissions) {
+        try {
+            return (int) docGetEncryption.invokeExact(doc, outLevel, outPermissions);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docFontName(MemorySegment doc, int font, MemorySegment outData, MemorySegment outLen) {
+        try {
+            return (int) docFontName.invokeExact(doc, font, outData, outLen);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docTextWidth(MemorySegment doc, MemorySegment text, int font, float size, MemorySegment outWidth) {
+        try {
+            return (int) docTextWidth.invokeExact(doc, text, font, size, outWidth);
         } catch (Throwable t) {
             throw rethrow(t);
         }

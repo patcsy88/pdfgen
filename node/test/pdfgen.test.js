@@ -4,7 +4,7 @@
 // qpdf is not a PDF 2.0 conformance validator; see README.md for what the checks cover.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { before, describe, it } from 'node:test';
@@ -142,6 +142,8 @@ describe('fonts', () => {
     const doc = new PdfDocument();
     try {
       assert.throws(() => doc.addText('x', 9, 12), (e) => e instanceof PdfError && e.code === -3 && /font/.test(e.message));
+      assert.throws(() => doc.addText('x', 1.5, 12), RangeError); // not cut to 1, the bold face
+      assert.throws(() => doc.setPageBandStyle(Band.Header, 1.5, 9), RangeError);
       assert.throws(() => doc.addText('x', Font.Helvetica, 0), (e) => e instanceof PdfError && e.code === -3);
       assert.throws(() => doc.addText('x', Font.Helvetica, Number.NaN), (e) => e instanceof PdfError && e.code === -3);
     } finally {
@@ -1986,6 +1988,419 @@ describe('annotations and forms', () => {
     assert.throws(() => doc.addCheckbox('c'), /disposed/);
     assert.throws(() => doc.addRadio('g', 'a'), /disposed/);
     assert.throws(() => doc.addDropdown('d', ['a']), /disposed/);
+  });
+});
+
+describe('save', () => {
+  it('writes the bytes render returns, to a path or a file URL, and returns nothing', () => {
+    const doc = new PdfDocument();
+    try {
+      doc.addText('saved');
+      const path = join(outDir, 'saved.pdf');
+      assert.strictEqual(doc.save(path), undefined);
+      assert.deepEqual(readFileSync(path), doc.render());
+      checked('saved_check.pdf', readFileSync(path));
+      const viaUrl = join(outDir, 'saved_url.pdf');
+      doc.save(pathToFileURL(viaUrl));
+      assert.deepEqual(readFileSync(viaUrl), doc.render());
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('keeps an existing file and creates none when the render fails', () => {
+    const kept = join(outDir, 'kept.pdf');
+    const fresh = join(outDir, 'never_created.pdf');
+    rmSync(fresh, { force: true });
+    const good = new PdfDocument();
+    try {
+      good.addText('kept').save(kept);
+    } finally {
+      good.dispose();
+    }
+    const before = readFileSync(kept);
+    for (const path of [kept, fresh]) {
+      const bad = new PdfDocument();
+      const table = new PdfTable([50]);
+      try {
+        table.addRow('a', 'b'); // more cells than columns: fails when the document is laid out
+        bad.addTable(table);
+        assert.throws(() => bad.save(path), (e) => e instanceof PdfError && e.code === -4);
+      } finally {
+        bad.dispose();
+        table.dispose();
+      }
+    }
+    assert.deepEqual(readFileSync(kept), before);
+    assert.equal(existsSync(fresh), false);
+  });
+
+  it('refuses a disposed document and a bad path, and reports a write that fails', () => {
+    const path = join(outDir, 'never_written.pdf');
+    rmSync(path, { force: true });
+    const gone = new PdfDocument();
+    gone.dispose();
+    assert.throws(() => gone.save(path), /disposed/);
+    assert.equal(existsSync(path), false);
+    const doc = new PdfDocument();
+    try {
+      for (const bad of [undefined, null, 5, {}, 'a\0b']) assert.throws(() => doc.save(bad), TypeError, String(bad));
+      assert.throws(() => doc.save(join(outDir, 'no-such-directory', 'x.pdf')), { code: 'ENOENT' });
+    } finally {
+      doc.dispose();
+    }
+  });
+});
+
+describe('reading back', () => {
+  const argError = (e) => e instanceof PdfError && e.code === -3;
+  const coreError = (e) => e instanceof PdfError && e.code === -4;
+  const withDoc = (fn) => {
+    const doc = new PdfDocument();
+    try {
+      return fn(doc);
+    } finally {
+      doc.dispose();
+    }
+  };
+  // The library measures in 32-bit floats: 27.336 comes back as 27.33600044...
+  const near = (got, want) => assert.ok(Math.abs(got - want) <= 0.001, `got ${got}, want ${want}`);
+
+  it('gives the defaults of a new document', () => {
+    withDoc((doc) => {
+      assert.deepEqual(doc.getPage(), {
+        width: 595, height: 842, marginTop: 50, marginRight: 50, marginBottom: 50, marginLeft: 50,
+      });
+      for (const [name, field] of Object.entries(MetadataField)) assert.strictEqual(doc.getMetadata(field), null, name);
+      assert.strictEqual(doc.getCreated(), null);
+      assert.strictEqual(doc.getModified(), null);
+      for (const [name, slot] of Object.entries(PageSlot)) assert.strictEqual(doc.getPageText(slot), null, name);
+      for (const band of Object.values(Band)) assert.deepEqual(doc.getPageBandStyle(band), { font: Font.Helvetica, size: 9 });
+      assert.deepEqual(doc.getPageNumbering(), { firstPageNumber: 1, skipFirstPage: false });
+      assert.strictEqual(doc.getPdfa(), PdfaLevel.Off);
+      assert.strictEqual(doc.getPdfUa(), PdfUaLevel.Off);
+      assert.deepEqual(doc.getEncryption(), { enabled: false, permissions: 0 });
+    });
+  });
+
+  it('reads back each text field as stored, and null once it is unset or cleared', () => {
+    withDoc((doc) => {
+      const values = {
+        Title: '\u{1F600} \u0422\u0435\u0441\u0442 \u65e5\u672c\u8a9e\nsecond line',
+        Author: 'An Author',
+        Subject: 'A Subject',
+        Keywords: 'one, two',
+        Creator: 'A Creator',
+        Producer: 'A Producer',
+        Language: 'en-GB',
+      };
+      for (const [name, value] of Object.entries(values)) doc.setMetadata(MetadataField[name], value);
+      for (const [name, value] of Object.entries(values)) assert.strictEqual(doc.getMetadata(MetadataField[name]), value, name);
+      assert.strictEqual(doc.getMetadata(MetadataField.Created), null);
+      assert.throws(() => doc.setMetadata(MetadataField.Title, 'bad\u0001title'), argError);
+      assert.strictEqual(doc.getMetadata(MetadataField.Title), values.Title, 'a rejected value keeps the old one');
+      for (const clear of [null, undefined, '']) {
+        doc.setMetadata(MetadataField.Title, 'x');
+        doc.setMetadata(MetadataField.Title, clear);
+        assert.strictEqual(doc.getMetadata(MetadataField.Title), null);
+      }
+      assert.strictEqual(doc.getMetadata(MetadataField.Author), 'An Author');
+    });
+  });
+
+  it('reads a large text again and again', () => {
+    withDoc((doc) => {
+      const title = '\u00e9'.repeat(30000); // 60000 bytes of UTF-8, below the 64 KiB limit
+      doc.setMetadata(MetadataField.Title, title);
+      for (let i = 0; i < 100; i++) assert.ok(doc.getMetadata(MetadataField.Title) === title);
+    });
+  });
+
+  it('reads a date back with the offset it was set with, and as the right instant', () => {
+    withDoc((doc) => {
+      doc.setMetadata(MetadataField.Created, '2026-11-29T14:45:26+08:00');
+      doc.setMetadata(MetadataField.Modified, '2026-11-29T14:45:26-05:30');
+      assert.strictEqual(doc.getMetadata(MetadataField.Created), '2026-11-29T14:45:26+08:00');
+      assert.strictEqual(doc.getMetadata(MetadataField.Modified), '2026-11-29T14:45:26-05:30');
+      // A Date is an instant: the offset is applied, so 14:45 at +08:00 is 06:45 UTC and 14:45 at -05:30 is 20:15 UTC.
+      assert.strictEqual(doc.getCreated().getTime(), Date.UTC(2026, 10, 29, 6, 45, 26));
+      assert.strictEqual(doc.getModified().getTime(), Date.UTC(2026, 10, 29, 20, 15, 26));
+      // Hours past midnight and past the last day of the year roll over: 9999-12-31T23:59:59-05:00 is in year 10000.
+      doc.setMetadata(MetadataField.Created, '9999-12-31T23:59:59-05:00');
+      assert.strictEqual(doc.getCreated().getTime(), Date.UTC(9999, 11, 31, 28, 59, 59));
+      const first = new Date(0);
+      first.setUTCFullYear(1, 0, 1);
+      first.setUTCHours(0, 0, 0, 0);
+      doc.setMetadata(MetadataField.Created, '0001-01-01T00:00:00Z');
+      assert.strictEqual(doc.getCreated().getTime(), first.getTime());
+    });
+  });
+
+  it('reads a zero offset as Z, accepts what it read, and reads a Date back with its milliseconds cut', () => {
+    withDoc((doc) => {
+      doc.setMetadata(MetadataField.Created, '2026-11-29T14:45:26+00:00');
+      assert.strictEqual(doc.getMetadata(MetadataField.Created), '2026-11-29T14:45:26Z');
+      doc.setMetadata(MetadataField.Modified, '2026-11-29T14:45:26+08:00');
+      doc.setMetadata(MetadataField.Modified, doc.getMetadata(MetadataField.Modified));
+      assert.strictEqual(doc.getMetadata(MetadataField.Modified), '2026-11-29T14:45:26+08:00');
+      const when = new Date(Date.UTC(2027, 0, 2, 3, 4, 5, 678));
+      doc.setCreated(when);
+      assert.strictEqual(doc.getMetadata(MetadataField.Created), '2027-01-02T03:04:05Z');
+      assert.strictEqual(doc.getCreated().getTime(), when.getTime() - 678);
+      doc.setCreated(null);
+      doc.setModified(undefined);
+      assert.strictEqual(doc.getCreated(), null);
+      assert.strictEqual(doc.getModified(), null);
+    });
+  });
+
+  it('reads back the text of each header and footer slot, placeholders as written', () => {
+    withDoc((doc) => {
+      const texts = {
+        HeaderLeft: 'Left {page}',
+        HeaderCenter: '\u{1F600} {{literal}}',
+        HeaderRight: 'of {pages}',
+        FooterLeft: 'F1',
+        FooterCenter: 'Page {page} of {pages}',
+        FooterRight: '\u65e5\u672c\u8a9e',
+      };
+      for (const [name, text] of Object.entries(texts)) doc.setPageText(PageSlot[name], text);
+      for (const [name, text] of Object.entries(texts)) assert.strictEqual(doc.getPageText(PageSlot[name]), text, name);
+      assert.throws(() => doc.setPageText(PageSlot.FooterLeft, '{bad}'), argError);
+      assert.strictEqual(doc.getPageText(PageSlot.FooterLeft), 'F1', 'a rejected text keeps the old one');
+      doc.setPageText(PageSlot.HeaderCenter, '');
+      assert.strictEqual(doc.getPageText(PageSlot.HeaderCenter), null);
+      assert.strictEqual(doc.getPageText(PageSlot.HeaderLeft), 'Left {page}');
+    });
+  });
+
+  it('reads back the band style: a built-in face by its value, an added font as the very CustomFont', () => {
+    withDoc((doc) => {
+      const font = doc.addFont(loadFixtureFont());
+      const other = doc.addFont(loadFixtureFont());
+      doc.setPageBandStyle(Band.Header, Font.CourierBold, 12.5);
+      doc.setPageBandStyle(Band.Footer, font, 7);
+      assert.deepEqual(doc.getPageBandStyle(Band.Header), { font: Font.CourierBold, size: 12.5 });
+      const footer = doc.getPageBandStyle(Band.Footer);
+      assert.strictEqual(footer.font, font);
+      assert.strictEqual(footer.size, 7);
+      doc.setPageBandStyle(Band.Footer, other, 7);
+      assert.strictEqual(doc.getPageBandStyle(Band.Footer).font, other, 'two added fonts are told apart');
+      assert.throws(() => doc.setPageBandStyle(Band.Footer, Font.Courier, 99), argError);
+      assert.strictEqual(doc.getPageBandStyle(Band.Footer).font, other, 'a rejected style keeps the old one');
+    });
+  });
+
+  it('reads back the page size and margins, and keeps them after a rejected page', () => {
+    withDoc((doc) => {
+      doc.setPage(612, 792, 36, 40.5, 72, 20.25);
+      const page = { width: 612, height: 792, marginTop: 36, marginRight: 40.5, marginBottom: 72, marginLeft: 20.25 };
+      assert.deepEqual(doc.getPage(), page);
+      assert.throws(() => doc.setPage(1, 1, 0, 0, 0, 0), argError);
+      assert.deepEqual(doc.getPage(), page);
+      doc.setPage(595, 842, 10.1, 50, 50, 50);
+      assert.strictEqual(doc.getPage().marginTop, Math.fround(10.1), 'the library keeps 32-bit floats');
+    });
+  });
+
+  it('reads back the page numbering', () => {
+    withDoc((doc) => {
+      doc.setPageNumbering(5, true);
+      assert.deepEqual(doc.getPageNumbering(), { firstPageNumber: 5, skipFirstPage: true });
+      doc.setPageNumbering(1000000, false);
+      assert.deepEqual(doc.getPageNumbering(), { firstPageNumber: 1000000, skipFirstPage: false });
+      assert.throws(() => doc.setPageNumbering(1000001, true), argError);
+      assert.deepEqual(doc.getPageNumbering(), { firstPageNumber: 1000000, skipFirstPage: false });
+    });
+  });
+
+  it('reads back the PDF/A and PDF/UA levels independently', () => {
+    withDoc((doc) => {
+      doc.setPdfa(PdfaLevel.A4);
+      assert.strictEqual(doc.getPdfa(), PdfaLevel.A4);
+      assert.strictEqual(doc.getPdfUa(), PdfUaLevel.Off);
+      doc.setPdfUa(PdfUaLevel.Ua2);
+      assert.strictEqual(doc.getPdfUa(), PdfUaLevel.Ua2);
+      assert.throws(() => doc.setPdfa(7), argError);
+      assert.throws(() => doc.setPdfUa(7), argError);
+      assert.strictEqual(doc.getPdfa(), PdfaLevel.A4);
+      assert.strictEqual(doc.getPdfUa(), PdfUaLevel.Ua2);
+      doc.setPdfa(PdfaLevel.Off);
+      doc.setPdfUa(PdfUaLevel.Off);
+      assert.strictEqual(doc.getPdfa(), PdfaLevel.Off);
+      assert.strictEqual(doc.getPdfUa(), PdfUaLevel.Off);
+    });
+  });
+
+  it('reads back the encryption level and permissions as passed, and nothing else', () => {
+    withDoc((doc) => {
+      // The result is exactly these two members: the passwords are secrets the library does not give back.
+      doc.setEncryption('user-secret', 'owner-secret', Permission.Print | Permission.Copy);
+      assert.deepEqual(doc.getEncryption(), { enabled: true, permissions: Permission.Print | Permission.Copy });
+      doc.setEncryption('user-secret', 'owner-secret');
+      assert.deepEqual(doc.getEncryption(), { enabled: true, permissions: Permission.All });
+      doc.setEncryption('user-secret', 'owner-secret', Permission.Print | Permission.Accessibility);
+      assert.deepEqual(doc.getEncryption(), { enabled: true, permissions: Permission.Print | Permission.Accessibility });
+      // Restricted permissions need an owner password of their own: refused, and the last values stay.
+      assert.throws(() => doc.setEncryption('user-secret', '', Permission.Print), coreError);
+      assert.deepEqual(doc.getEncryption(), { enabled: true, permissions: Permission.Print | Permission.Accessibility });
+      doc.clearEncryption();
+      assert.deepEqual(doc.getEncryption(), { enabled: false, permissions: 0 });
+      assert.throws(() => doc.setEncryption('', '', Permission.Print), coreError);
+      assert.deepEqual(doc.getEncryption(), { enabled: false, permissions: 0 });
+    });
+  });
+
+  it('reads without changing the document', () => {
+    withDoc((doc) => {
+      const font = doc.addFont(loadFixtureFont());
+      doc.addText('unchanged').setMetadata(MetadataField.Title, 'T').setPageText(PageSlot.FooterCenter, '{page}');
+      doc.setPageBandStyle(Band.Footer, font, 8);
+      const before = doc.render();
+      doc.getPage();
+      for (const field of Object.values(MetadataField)) doc.getMetadata(field);
+      doc.getCreated();
+      doc.getModified();
+      for (const slot of Object.values(PageSlot)) doc.getPageText(slot);
+      for (const band of Object.values(Band)) doc.getPageBandStyle(band);
+      doc.getPageNumbering();
+      doc.getPdfa();
+      doc.getPdfUa();
+      doc.getEncryption();
+      doc.fontName(font);
+      doc.textWidth('unchanged', font, 12);
+      assert.deepEqual(doc.render(), before);
+    });
+  });
+
+  it('refuses an unknown id with code -3 and a bad argument before any native call', () => {
+    withDoc((doc) => {
+      for (const bad of [9, -1]) {
+        assert.throws(() => doc.getMetadata(bad), argError, `field ${bad}`);
+        assert.throws(() => doc.getPageText(bad), argError, `slot ${bad}`);
+        assert.throws(() => doc.getPageBandStyle(bad), argError, `band ${bad}`);
+      }
+      assert.throws(() => doc.getPageText(6), argError);
+      assert.throws(() => doc.getPageBandStyle(2), argError);
+      for (const bad of [1.5, Number.NaN, '1', 2 ** 31, 1n, null, undefined]) {
+        assert.throws(() => doc.getMetadata(bad), RangeError, String(bad));
+        assert.throws(() => doc.getPageText(bad), RangeError, String(bad));
+        assert.throws(() => doc.getPageBandStyle(bad), RangeError, String(bad));
+      }
+    });
+  });
+
+  it('names the built-in faces and an added font', () => {
+    withDoc((doc) => {
+      const faces = [Font.Helvetica, Font.HelveticaBold, Font.Courier, Font.CourierBold];
+      assert.deepEqual(faces.map((f) => doc.fontName(f)), ['Helvetica', 'Helvetica-Bold', 'Courier', 'Courier-Bold']);
+      assert.strictEqual(doc.fontName(doc.addFont(loadFixtureFont())), 'PdfgenTest-Regular');
+    });
+  });
+
+  it('refuses a font of another document, an unknown code and a value that is not a code', () => {
+    const a = new PdfDocument();
+    const b = new PdfDocument();
+    try {
+      const font = a.addFont(loadFixtureFont());
+      const foreign = (e) => e instanceof TypeError && /different/.test(e.message);
+      assert.throws(() => b.fontName(font), foreign);
+      assert.throws(() => b.textWidth('A', font, 10), foreign);
+      // Its bare code is not a font of b: the library says so.
+      assert.throws(() => b.fontName(font.code), argError);
+      assert.throws(() => b.textWidth('A', font.code, 10), argError);
+      for (const bad of [9, -1, 2 ** 31 - 1]) {
+        assert.throws(() => a.fontName(bad), argError, `fontName ${bad}`);
+        assert.throws(() => a.textWidth('A', bad, 10), argError, `textWidth ${bad}`);
+      }
+      // A fraction is not cut to the font below it.
+      for (const bad of [1.5, Number.NaN, 2 ** 31]) {
+        assert.throws(() => a.fontName(bad), RangeError, `fontName ${bad}`);
+        assert.throws(() => a.textWidth('A', bad, 10), RangeError, `textWidth ${bad}`);
+      }
+      for (const bad of ['1', null, undefined, {}, 1n]) assert.throws(() => a.fontName(bad), TypeError, `fontName ${String(bad)}`);
+      for (const bad of ['1', null, {}, 1n]) assert.throws(() => a.textWidth('A', bad, 10), TypeError, `textWidth ${String(bad)}`);
+    } finally {
+      a.dispose();
+      b.dispose();
+    }
+  });
+
+  it('measures Hello in Helvetica at 12 pt as 27.336, and the other faces and sizes', () => {
+    withDoc((doc) => {
+      near(doc.textWidth('Hello', Font.Helvetica, 12), 27.336);
+      near(doc.textWidth('Hello'), 27.336); // the defaults of addText
+      near(doc.textWidth('Hello', Font.HelveticaBold, 10), 24.45);
+      near(doc.textWidth('Hello', Font.Courier, 10), 30);
+      near(doc.textWidth('Hello', Font.CourierBold, 20), 60);
+      near(doc.textWidth('Hello', Font.Helvetica, 0.5), 1.139);
+      assert.strictEqual(doc.textWidth(''), 0);
+    });
+  });
+
+  it('measures a character outside WinAnsi as ?, once per character, and Latin-1 as itself', () => {
+    withDoc((doc) => {
+      const q = doc.textWidth('?', Font.Helvetica, 1000);
+      near(q, 556);
+      near(doc.textWidth('?', Font.HelveticaBold, 1000), 611);
+      // The euro sign, a dash and curly quotes beyond ASCII, Cyrillic, CJK, an emoji (one character, two UTF-16 units),
+      // and the controls, newline included: each is one `?`.
+      for (const c of ['\u20ac', '\u2014', '\u201c', '\u0416', '\u4e2d', '\u{1F600}', '\n', '\t', '\u0085', '\u007f']) {
+        near(doc.textWidth(c, Font.Helvetica, 1000), q);
+        near(doc.textWidth(`${c}${c}`, Font.HelveticaBold, 1000), 2 * 611);
+      }
+      near(doc.textWidth('a\nb', Font.Courier, 1000), 3 * 600);
+      // y with a diaeresis is in Latin-1: it has the width of y (500 in Helvetica), not of `?`.
+      near(doc.textWidth('\u00ff', Font.Helvetica, 1000), doc.textWidth('y', Font.Helvetica, 1000));
+      assert.ok(Math.abs(doc.textWidth('\u00ff', Font.Helvetica, 1000) - q) > 1);
+    });
+  });
+
+  it('measures an added font by its own advances', () => {
+    withDoc((doc) => {
+      const font = doc.addFont(loadFixtureFont());
+      // The fixture font: A 600, B 650, C 700, space 300, W 1000, i 100, Cyrillic zhe 800, CJK zhong 1000, glyph 0 500.
+      near(doc.textWidth('ABC', font, 10), 19.5);
+      near(doc.textWidth('A W i', font, 1000), 600 + 300 + 1000 + 300 + 100);
+      near(doc.textWidth('\u0416\u4e2d', font, 1000), 1800);
+      near(doc.textWidth('Z', font, 1000), 500); // no glyph: the advance of glyph 0, not the `?` of a built-in face
+      assert.ok(Math.abs(doc.textWidth('ABC', Font.Helvetica, 10) - 19.5) > 0.1, 'the font argument selects the font');
+    });
+  });
+
+  it('refuses a bad text or size when measuring, and never returns a width that is not finite', () => {
+    withDoc((doc) => {
+      for (const size of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.throws(() => doc.textWidth('Hello', Font.Helvetica, size), argError, `size ${size}`);
+      }
+      assert.throws(() => doc.textWidth('Hello', Font.Helvetica, 3e38), (e) => argError(e) && /finite/.test(e.message));
+      for (const bad of [null, undefined, 5, 'a\0b']) assert.throws(() => doc.textWidth(bad), TypeError, String(bad));
+    });
+  });
+
+  it('behaves like any other call after the document is disposed', () => {
+    const doc = new PdfDocument();
+    const font = doc.addFont(loadFixtureFont());
+    doc.dispose();
+    for (const call of [
+      () => doc.getPage(),
+      () => doc.getMetadata(MetadataField.Title),
+      () => doc.getMetadata('not an id'),
+      () => doc.getCreated(),
+      () => doc.getModified(),
+      () => doc.getPageText(PageSlot.HeaderLeft),
+      () => doc.getPageBandStyle(Band.Header),
+      () => doc.getPageNumbering(),
+      () => doc.getPdfa(),
+      () => doc.getPdfUa(),
+      () => doc.getEncryption(),
+      () => doc.fontName(Font.Helvetica),
+      () => doc.fontName(font),
+      () => doc.textWidth('x'),
+      () => doc.textWidth(5, 'not a font', 'not a size'),
+    ]) {
+      assert.throws(call, /disposed/);
+    }
   });
 });
 

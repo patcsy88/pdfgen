@@ -473,6 +473,92 @@ int32_t pdfgen_doc_render(const PdfgenDoc *doc, uint8_t **out_data, size_t *out_
  * each buffer once. data may be NULL. */
 void pdfgen_buffer_free(uint8_t *data, size_t len);
 
+/* Reading back. The functions below read what a document holds (what the pdfgen_doc_set_* functions set) and
+ * measure text. They change nothing.
+ *
+ * What each one does with its pointers:
+ *  - A NULL doc or out pointer is PDFGEN_ERR_NULL; no out pointer is touched.
+ *  - An out pointer is written only on success. After an error it holds what the caller put there, so do not read
+ *    it. (pdfgen_doc_render() and pdfgen_doc_get_limit() clear theirs; these do not.)
+ *
+ * Text values (a metadata field, a header or footer slot, a font name) come back as a buffer, the way
+ * pdfgen_doc_render() returns the file: on success *out_data points to *out_len bytes to be released with
+ * pdfgen_buffer_free(*out_data, *out_len). The bytes are the UTF-8 text followed by one NUL, so *out_len counts the
+ * NUL (the text is *out_len - 1 bytes) and *out_data can be used as a NUL-terminated string. A text that is not
+ * set is *out_data == NULL and *out_len == 0 (and pdfgen_buffer_free(NULL, 0) is allowed); a text that is set is
+ * never empty (setting "" clears it), so the two cannot be confused. */
+
+/* Reads the page size and the margins in points, as set by pdfgen_doc_set_page(): 595 x 842 with 50 on every
+ * side until changed. All six out values are written.
+ * Errors: NULL doc or any out pointer (PDFGEN_ERR_NULL). */
+int32_t pdfgen_doc_get_page(const PdfgenDoc *doc, float *out_width, float *out_height, float *out_margin_top,
+                            float *out_margin_right, float *out_margin_bottom, float *out_margin_left);
+
+/* Reads one metadata field. field is a PDFGEN_META_* id. A field never set (or cleared) is not set: *out_data is
+ * NULL. A text field comes back exactly as stored (UTF-8). A date comes back as "YYYY-MM-DDTHH:MM:SS" followed by
+ * "Z" for a zero offset or "+HH:MM" / "-HH:MM", for example "2026-11-29T14:45:26+08:00"; a date set with
+ * "+00:00" comes back with "Z". The result is accepted by pdfgen_doc_set_metadata().
+ * Errors: NULL doc, out_data or out_len (PDFGEN_ERR_NULL); an unknown field id (PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_get_metadata(const PdfgenDoc *doc, int32_t field, uint8_t **out_data, size_t *out_len);
+
+/* Reads the text of one header or footer slot as set by pdfgen_doc_set_page_text(), with {page}, {pages}, {{ and
+ * }} as written, not expanded. slot is a PDFGEN_SLOT_* id. A slot with no text is not set: *out_data is NULL.
+ * Errors: NULL doc, out_data or out_len (PDFGEN_ERR_NULL); an unknown slot id (PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_get_page_text(const PdfgenDoc *doc, int32_t slot, uint8_t **out_data, size_t *out_len);
+
+/* Reads the font and the size in points of the header or the footer band (Helvetica, 9 until changed). band is
+ * a PDFGEN_BAND_* id. *out_font is a PDFGEN_FONT_* code or a code of pdfgen_doc_add_font() for this document.
+ * Errors: NULL doc, out_font or out_size (PDFGEN_ERR_NULL); an unknown band id (PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_get_page_band_style(const PdfgenDoc *doc, int32_t band, int32_t *out_font, float *out_size);
+
+/* Reads the numbering of pdfgen_doc_set_page_numbering(): *out_first_page_number is the number {page} shows on the
+ * first page (1 until changed) and *out_skip_first_page is 1 if the first page has no header and footer, else 0.
+ * Errors: NULL doc or any out pointer (PDFGEN_ERR_NULL). */
+int32_t pdfgen_doc_get_page_numbering(const PdfgenDoc *doc, uint32_t *out_first_page_number,
+                                      int32_t *out_skip_first_page);
+
+/* Reads the PDF/A level: PDFGEN_PDFA_OFF or PDFGEN_PDFA_4.
+ * Errors: NULL doc or out_level (PDFGEN_ERR_NULL). */
+int32_t pdfgen_doc_get_pdfa(const PdfgenDoc *doc, int32_t *out_level);
+
+/* Reads the PDF/UA level: PDFGEN_PDFUA_OFF or PDFGEN_PDFUA_2.
+ * Errors: NULL doc or out_level (PDFGEN_ERR_NULL). */
+int32_t pdfgen_doc_get_pdfua(const PdfgenDoc *doc, int32_t *out_level);
+
+/* Reads the encryption of pdfgen_doc_set_encryption(): *out_level is PDFGEN_ENCRYPT_OFF or PDFGEN_ENCRYPT_AES256,
+ * and *out_permissions the sum of PDFGEN_PERM_* flags as it was passed, PDFGEN_PERM_ACCESSIBILITY included only if
+ * it was passed (it has no effect either way). With encryption off *out_permissions is 0. The passwords can not
+ * be read back.
+ * Errors: NULL doc, out_level or out_permissions (PDFGEN_ERR_NULL). */
+int32_t pdfgen_doc_get_encryption(const PdfgenDoc *doc, int32_t *out_level, int32_t *out_permissions);
+
+/* Reads the PostScript name of a font: font is a PDFGEN_FONT_* code or a code from pdfgen_doc_add_font() for this
+ * document. A built-in face gives "Helvetica", "Helvetica-Bold", "Courier" or "Courier-Bold"; an added font gives
+ * the name its file declares, cut to the characters A-Z a-z 0-9 _ - and 40 of them, or "Embedded" if there is none.
+ * The text is returned as described above and is never NULL on success.
+ * Errors: NULL doc, out_data or out_len (PDFGEN_ERR_NULL); a font code that is not a built-in code or one of this
+ * document's added fonts (PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_font_name(const PdfgenDoc *doc, int32_t font, uint8_t **out_data, size_t *out_len);
+
+/* Measures text: *out_width is the width in points of text on one line in font at size, so a caller can lay out
+ * its own content (right-align a number, fit a label). font, text and size are the arguments of
+ * pdfgen_doc_add_text(), with the same codes (an added font's code works on the document that added it) and the
+ * same UTF-8 text; size must be finite and > 0.
+ *  - The width is the sum of the advance widths of the characters, times size / 1000. There is no kerning (the
+ *    library does none) and no wrapping: the text is one line, and a newline is just one more character.
+ *  - Built-in faces are measured as they are written, in WinAnsi: printable ASCII (U+0020 to U+007E) and U+00A0
+ *    to U+00FF are themselves, with the advance width of the face's Adobe AFM glyph for that WinAnsi code. Every other character
+ *    is written as "?" and measured as "?" (Helvetica and Helvetica-Bold: 556 and 611; Courier faces: 600 like any
+ *    character). That includes control characters (TAB and newline too), U+0080 to U+009F, the euro sign, curly
+ *    quotes, dashes beyond ASCII, every character outside Latin-1 (Cyrillic, CJK, emoji), and each of them
+ *    counts once.
+ *  - An added font is measured by its glyph advances: a character the font has no glyph for counts as the
+ *    advance of glyph 0, which is also what is drawn, and no character counts for less than 1/1000 em.
+ *  - The empty string is 0.
+ * Errors: NULL doc, text or out_width (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8); a bad font code or a
+ * size that is not finite and > 0, or one so large that the width is not finite (PDFGEN_ERR_ARG). */
+int32_t pdfgen_doc_text_width(const PdfgenDoc *doc, const char *text, int32_t font, float size, float *out_width);
+
 #ifdef __cplusplus
 }
 #endif

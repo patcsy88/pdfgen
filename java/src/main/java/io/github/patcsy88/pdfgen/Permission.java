@@ -43,6 +43,17 @@ public enum Permission {
         this.id = id;
     }
 
+    /** The permissions whose bits are set in {@code mask}. */
+    static Set<Permission> ofMask(int mask) {
+        EnumSet<Permission> set = EnumSet.noneOf(Permission.class);
+        for (Permission p : values()) {
+            if ((mask & p.id) != 0) {
+                set.add(p);
+            }
+        }
+        return set;
+    }
+
     /**
      * Every permission: the default of {@link PdfDocument#setEncryption(String, String)}. Not restricted: see
      * {@link PdfDocument#setEncryption(String, String, Set)}.
