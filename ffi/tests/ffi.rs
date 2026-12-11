@@ -1312,3 +1312,54 @@ fn name_font_through_the_c_abi() {
         pdfgen_doc_free(other);
     }
 }
+
+/// A length no slice or array can have is refused before anything is read. The pointers are valid but short, so a
+/// length used as it came would read far out of bounds, and `slice::from_raw_parts` forbids one above `isize::MAX`.
+#[test]
+fn lengths_no_array_can_have_are_refused_before_any_read() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let before = render(doc);
+        let bytes = [0u8; 4];
+        let one: *const c_char = cs("a").into_raw();
+        let cells = [one];
+        let mut font = 0i32;
+        for len in [usize::MAX, isize::MAX as usize + 1] {
+            assert_eq!(pdfgen_doc_add_font(doc, bytes.as_ptr(), len, &mut font), PDFGEN_ERR_ARG, "add_font {len}");
+            assert_eq!(font, -1, "the output font is cleared");
+            assert_eq!(pdfgen_doc_add_image_jpeg(doc, bytes.as_ptr(), len, 50.0), PDFGEN_ERR_ARG, "jpeg {len}");
+            assert_eq!(pdfgen_doc_add_image_png(doc, bytes.as_ptr(), len, 50.0), PDFGEN_ERR_ARG, "png {len}");
+            assert_eq!(pdfgen_doc_add_image_raw(doc, 1, 1, 3, bytes.as_ptr(), len, 50.0), PDFGEN_ERR_ARG, "raw {len}");
+            assert_eq!(pdfgen_doc_add_svg(doc, bytes.as_ptr(), len, 50.0), PDFGEN_ERR_ARG, "svg {len}");
+            assert_eq!(pdfgen_doc_add_html(doc, bytes.as_ptr(), len, 0), PDFGEN_ERR_ARG, "html {len}");
+            assert!(last_error().contains("larger than isize::MAX"), "{}", last_error());
+        }
+        // A count of cells: the widths, a header, a row and the options of a drop-down.
+        let widths = [10.0f32];
+        assert!(pdfgen_table_new(widths.as_ptr(), usize::MAX, 10.0).is_null());
+        let t = pdfgen_table_new(widths.as_ptr(), 1, 10.0);
+        assert_eq!(pdfgen_table_set_header(t, cells.as_ptr(), 1), PDFGEN_OK);
+        for n in [usize::MAX, isize::MAX as usize / std::mem::size_of::<*const c_char>() + 1] {
+            assert_eq!(pdfgen_table_set_header(t, cells.as_ptr(), n), PDFGEN_ERR_ARG, "header {n}");
+            assert_eq!(pdfgen_table_add_row(t, cells.as_ptr(), n), PDFGEN_ERR_ARG, "row {n}");
+            assert!(last_error().contains("cell count"), "{}", last_error());
+            assert_eq!(pdfgen_doc_add_dropdown(doc, cs("d").as_ptr(), cells.as_ptr(), n, -1, 100.0, 20.0, 0, ptr::null()), PDFGEN_ERR_ARG, "options {n}");
+        }
+        // The refusals changed neither the document nor the table: the header it had is still its header and it has no
+        // row, so it renders as a table made only of that header.
+        assert_eq!(render(doc), before, "a refused call changed the document");
+        assert_eq!(pdfgen_doc_add_table(doc, t), PDFGEN_OK);
+        let got = render(doc);
+        assert_ne!(got, before, "the table with its header was not added");
+        let reference_table = pdfgen_table_new(widths.as_ptr(), 1, 10.0);
+        assert_eq!(pdfgen_table_set_header(reference_table, cells.as_ptr(), 1), PDFGEN_OK);
+        let reference = pdfgen_doc_new();
+        assert_eq!(pdfgen_doc_add_table(reference, reference_table), PDFGEN_OK);
+        assert_eq!(got, render(reference), "a refused header or row changed the table");
+        drop(CString::from_raw(one as *mut c_char));
+        pdfgen_table_free(t);
+        pdfgen_table_free(reference_table);
+        pdfgen_doc_free(doc);
+        pdfgen_doc_free(reference);
+    }
+}

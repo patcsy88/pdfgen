@@ -132,23 +132,39 @@ unsafe fn bytes<'a>(p: *const u8, len: usize) -> Result<&'a [u8], i32> {
     Ok(if len == 0 { &[] } else { std::slice::from_raw_parts(p, len) })
 }
 
-/// Next unused font code, or `None` once the counter would pass `i32::MAX`. A compare-exchange loop rather
-/// than `fetch_update`, which newer toolchains deprecate and the minimum supported one lacks a replacement for.
-fn next_font_code() -> Option<i32> {
-    let mut cur = NEXT_FONT_CODE.load(Ordering::Relaxed);
+/// First code `pdfgen_doc_add_font` hands out; 0 to 3 are the built-in faces.
+const FIRST_FONT_CODE: i32 = Font::ALL.len() as i32;
+
+/// Next code from `counter`, which wraps from `i32::MAX` back to [`FIRST_FONT_CODE`] and so never runs out. A
+/// compare-exchange loop rather than `fetch_update`, which newer toolchains deprecate and the minimum supported one
+/// lacks a replacement for.
+fn next_font_code(counter: &AtomicI32) -> i32 {
+    let mut cur = counter.load(Ordering::Relaxed);
     loop {
-        let next = cur.checked_add(1)?;
-        match NEXT_FONT_CODE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return Some(cur),
+        let next = if cur == i32::MAX { FIRST_FONT_CODE } else { cur + 1 };
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return cur,
             Err(seen) => cur = seen,
         }
     }
 }
 
+/// A code for a font being added to a document that already holds `held`: the next from `counter` that it does not
+/// hold. A document holds at most 64 fonts, so this ends at once; the wrap of the counter would otherwise make
+/// two fonts of one document share a code after 2^31 fonts were added to the process.
+fn font_code_for<T>(counter: &AtomicI32, held: &[(i32, T)]) -> i32 {
+    loop {
+        let code = next_font_code(counter);
+        if !held.iter().any(|(c, _)| *c == code) {
+            return code;
+        }
+    }
+}
+
 /// Source of the codes `pdfgen_doc_add_font` hands out. Process-wide, not per document, so a code from one
-/// document is never valid in another: a wrapper (or a C caller) that mixes them up gets `PDFGEN_ERR_ARG`
-/// and not another document's font.
-static NEXT_FONT_CODE: AtomicI32 = AtomicI32::new(Font::ALL.len() as i32);
+/// document is not one of another's unless 2^31 fonts were added in between: a wrapper (or a C caller) that mixes
+/// them up gets `PDFGEN_ERR_ARG` and not another document's font.
+static NEXT_FONT_CODE: AtomicI32 = AtomicI32::new(FIRST_FONT_CODE);
 
 /// Built-in faces are codes 0 to 3; any other code must be one `pdfgen_doc_add_font` returned for this
 /// document.
@@ -246,9 +262,7 @@ pub unsafe extern "C" fn pdfgen_doc_add_font(doc: *mut PdfgenDoc, data: *const u
         }
         match doc.0.add_font(data.to_vec()) {
             Ok(id) => {
-                let Some(code) = next_font_code() else {
-                    return fail(PDFGEN_ERR_CORE, "font codes exhausted");
-                };
+                let code = font_code_for(&NEXT_FONT_CODE, &doc.1);
                 doc.1.push((code, id));
                 *out_font = code;
                 PDFGEN_OK
@@ -995,9 +1009,14 @@ pub unsafe extern "C" fn pdfgen_table_free(t: *mut PdfgenTable) {
     }
 }
 
+/// The strings of the `n` C strings at `cells`. An `n` that no array of pointers can have is `PDFGEN_ERR_ARG` before
+/// anything is read, as `check_len` does for a byte buffer: `cells.add(i)` may not pass `isize::MAX` bytes.
 unsafe fn cells(cells: *const *const c_char, n: usize) -> Result<Vec<String>, i32> {
     if cells.is_null() && n != 0 {
         return Err(fail(PDFGEN_ERR_NULL, "null cells pointer"));
+    }
+    if n > isize::MAX as usize / std::mem::size_of::<*const c_char>() {
+        return Err(fail(PDFGEN_ERR_ARG, "the cell count is larger than any array can be"));
     }
     (0..n).map(|i| cstr(*cells.add(i)).map(str::to_owned)).collect()
 }
@@ -1097,5 +1116,31 @@ pub unsafe extern "C" fn pdfgen_doc_render(doc: *const PdfgenDoc, out_data: *mut
 pub unsafe extern "C" fn pdfgen_buffer_free(data: *mut u8, len: usize) {
     if !data.is_null() {
         drop(Box::from_raw(ptr::slice_from_raw_parts_mut(data, len)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_font_code_counter_wraps_past_i32_max_to_the_first_added_code() {
+        let counter = AtomicI32::new(i32::MAX - 1);
+        let got: Vec<i32> = (0..4).map(|_| next_font_code(&counter)).collect();
+        // `i32::MAX` is a valid code; after it comes 4, never a built-in code (0 to 3) and never a negative.
+        assert_eq!(got, [i32::MAX - 1, i32::MAX, FIRST_FONT_CODE, FIRST_FONT_CODE + 1]);
+    }
+
+    #[test]
+    fn a_code_the_document_already_holds_is_skipped() {
+        let counter = AtomicI32::new(FIRST_FONT_CODE);
+        let held = [(FIRST_FONT_CODE, ()), (FIRST_FONT_CODE + 1, ())];
+        assert_eq!(font_code_for(&counter, &held), FIRST_FONT_CODE + 2);
+        // The skipped codes were used up, not given back.
+        assert_eq!(next_font_code(&counter), FIRST_FONT_CODE + 3);
+        // Across the wrap: the document holds the first code after it.
+        let counter = AtomicI32::new(i32::MAX);
+        let held = [(i32::MAX, ()), (FIRST_FONT_CODE, ())];
+        assert_eq!(font_code_for(&counter, &held), FIRST_FONT_CODE + 1);
     }
 }
