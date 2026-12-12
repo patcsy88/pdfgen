@@ -12,7 +12,7 @@ Facts about the code that bound the design:
 - A text block has one font and one size; there is no inline run, so bold or italic inside a paragraph cannot be drawn. Text is left-aligned and wrapped by `wrap`. No text colour exists (and so no link colour).
 - Tables are a grid of fixed widths and one font size, cells are plain text, no spans.
 - Blocks stack; spacing is the 0.4 em paragraph gap built into `Layout::text` and an 8 pt gap after images and SVG.
-- Fonts are the four built-in faces or fonts added with `add_font`; a `FontId` has no name.
+- Fonts are the built-in faces (four when this was written, twelve now: Helvetica, Courier and Times, each regular, bold and slanted) or fonts added with `add_font`; a `FontId` has no name.
 - Links, anchors and bookmarks attach to blocks (`link_last`, `add_anchor`, `add_bookmark`); roles (`heading_last`, `alt_last`) exist once PDF/UA lands; fields are blocks once forms land.
 - `core/src/svg/xml.rs` is a strict SVG-oriented XML parser; HTML needs its own tokenizer (void elements, entities, `<style>` raw text).
 
@@ -73,13 +73,14 @@ Sources: `<style>` (type, class, id selectors and comma lists only; rules apply 
 |---|---|---|
 | `font-size` | blocks | size in `px`, `pt`, `pc`, `mm`, `cm`, `in` (1 px = 0.75 pt); text 1 to 618 pt |
 | `font-weight` | blocks | `bold` or 600 to 900 selects the bold face of the family; `normal` or 100 to 500 the regular |
-| `font-family` | blocks | a list; the first name known to the document wins: `Helvetica`/`Arial`/`sans-serif` and `Courier`/`monospace` map to the built-in faces, any name registered with `Document::name_font` maps to that added font (bold and regular are two registrations, `Name` and `Name Bold`); an unknown first name falls to the next, and a list with no known name is an error |
+| `font-style` | blocks | `italic` or `oblique` selects the slanted face of the family (Oblique for Helvetica and Courier, Italic for Times); `normal` the upright one. A table ignores it, and a face added with `name_font` has no italic. `<i>`, `<em>`, `<cite>`, `<var>` and `<dfn>` set it on their block |
+| `font-family` | blocks | a list; the first name known to the document wins: `Helvetica`/`Arial`/`sans-serif`, `Courier`/`Courier New`/`monospace` and `Times`/`Times New Roman`/`Georgia`/`serif` map to the built-in faces, any name registered with `Document::name_font` maps to that added font (bold and regular are two registrations, `Name` and `Name Bold`); an unknown first name falls to the next, and a list with no known name is an error |
 | `width`, `height` | `img`, `svg`, `table`, form controls, `td`/`th` (width) | the length given |
 | `page-break-before`, `page-break-after`, `break-before`, `break-after` | any block | `always`, `page` (page break), `auto`, `avoid` (accepted, ignored) |
 | `display` | any | `none` (skipped with its subtree), `block`, `inline` (accepted on elements that are inline by default), others rejected |
 | `margin-top`, `margin-bottom`, `margin` | blocks | rejected: the paragraph gap is fixed (a blank-line spacer is not a thing in the flow) |
 
-Inheritance: `font-size`, `font-weight`, `font-family` inherit; the rest do not. `<b>`/`<strong>` set `font-weight: bold` on their parent block when they wrap all of it.
+Inheritance: `font-size`, `font-weight`, `font-style`, `font-family` inherit; the rest do not. `<b>`/`<strong>` set `font-weight: bold` on their parent block when they wrap all of it.
 
 ### 4. API
 
