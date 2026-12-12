@@ -553,8 +553,8 @@ viewer shows beside the pages. A document that uses none of this renders as befo
   links on part of a text, in table cells, headers or footers). A URI is 1 to 2048 bytes of printable ASCII
   (percent-encode a space or a non-ASCII character) with the scheme `http`, `https` or `mailto`; `javascript:`,
   `file:` and the rest are rejected. A link to an anchor may come before or after the anchor; `render` fails if there
-  is no such anchor. Nothing is drawn: a link has no colour or underline, so style the text yourself if it must look
-  clickable. In PDF/UA mode a link is tagged and its annotation carries `/Contents` (see [PDF/UA](#pdfua)).
+  is no such anchor. Nothing is drawn: a link has no colour or underline of its own, so style its block (`Document::style_last`
+  in Rust, `color` and `text-decoration` in `add_html`) if it must look clickable. In PDF/UA mode a link is tagged and its annotation carries `/Contents` (see [PDF/UA](#pdfua)).
 - **Bookmarks open the panel:** a document with bookmarks gets `/PageMode /UseOutlines`, and every bookmark with
   children is open.
 - The annotations and bookmarks count against the content limit (`max_content_bytes`).
@@ -928,7 +928,8 @@ annotation colours and fonts.
 Added in v0.7.1. `Document::add_html` turns a **strict, documented subset** of HTML and CSS into the blocks
 the document already lays out. It is a front end, not a browser and not a second layout engine (design:
 `docs/design/html-css.md`). pdfgen has one flow (text blocks at the left margin, tables, images, SVG, form fields and
-page breaks), one font per text block, no text colour and no horizontal layout. Whatever a page asks for that pdfgen
+page breaks), one font per text block, no inline runs and no horizontal layout; a text block as a whole can be
+coloured, aligned, underlined or struck through, letter-spaced and given a line height. Whatever a page asks for that pdfgen
 cannot draw is an error that names the element, attribute, property or value and its line: it is never ignored and
 never a silently wrong page. The tests compare the PDF of each element with the PDF of the hand-written calls byte
 for byte, and a document that never calls `add_html` renders byte for byte as before.
@@ -941,11 +942,12 @@ all five wrappers; their usage is below the Rust example.
 - Every element that is not void has its end tag (`</p>`, `</li>`, `</td>` and `</tr>` too), elements nest properly,
   and attribute values are quoted. This is a strict tokenizer, not the HTML5 parsing algorithm, so implied end tags
   are errors.
-- A text block has one font and no inline runs. `<b>`, `<strong>`, `<i>`, `<em>`, `<span>` and `<a>` are accepted only
+- A text block has one font and no inline runs. `<b>`, `<strong>`, `<i>`, `<em>`, `<cite>`, `<var>`, `<dfn>`, `<u>`,
+  `<ins>`, `<s>`, `<strike>`, `<del>`, `<span>` and `<a>` are accepted only
   when they wrap **all** the text of their paragraph (`<p><b>Total</b></p>`); `<p>Total: <b>12</b></p>` is an error
   that tells you to split the paragraph.
-- The CSS property table below is complete. There is no text colour, background, border, margin, padding,
-  `text-align`, `line-height`, float or position, and no `%`, `em` or `rem`.
+- The CSS property table below is complete. There is no background, border, margin, padding, float or position, and no
+  `%`, `em` or `rem` (except `em` in `letter-spacing` and `line-height`, and `%` in `line-height`).
 - Images come only from `data:` URIs.
 
 **Elements.** An element not in this table, and an attribute not listed for its element (besides `id`, `class` and
@@ -955,7 +957,8 @@ all five wrappers; their usage is below the Rust example.
 |---|---|
 | `h1` to `h6` | a bold text block of 24, 20, 16, 14, 12 or 11 pt (CSS can change the size), with the `heading_last(n)` role. With `HtmlOptions::bookmarks` also a bookmark of level n: a skipped level is raised to the level of the bookmark before it plus 1, and a second page continues the first. No image, SVG or control inside a heading. |
 | `p`, `div`, `blockquote`, `body`, `li` | text blocks. White space is collapsed as in a browser and `<br>` is a line break. `div`, `blockquote`, `body` and `li` may hold other blocks (they are transparent containers); `p` holds text, `br`, the inline wrappers, images, SVG and form controls. An image, SVG or control ends the text block at its place, so the text before and after it are two blocks. An empty paragraph produces no block. |
-| `b`, `strong`, `i`, `em`, `span` | no block of their own: they style the paragraph they wrap entirely. `b` and `strong` are bold; `i`, `em`, `cite`, `var` and `dfn` are italic (the slanted face of the block's family; a table ignores the slant, and a face added with `name_font` has no italic). `display: block` makes one a container. |
+| `b`, `strong`, `i`, `em`, `cite`, `var`, `dfn`, `u`, `ins`, `s`, `strike`, `del`, `span`, `center` | no block of their own: they style the paragraph they wrap entirely. `b` and `strong` are bold; `i`, `em`, `cite`, `var` and `dfn` are italic (the slanted face of the block's family; a table ignores the slant, and a face added with `name_font` has no italic); `u` and `ins` underline, and `s`, `strike` and `del` strike through; `center` is `text-align: center`. `display: block` makes one a container. |
+| `align` attribute | on `p`, `div` and `h1` to `h6` only: `left`, `center`, `right` or `justify`, the same as `text-align` (any other presentational attribute, such as `bgcolor` or `border`, is refused). |
 | `pre` | a text block that keeps line breaks and spaces, in Courier unless `font-family` says otherwise. Tabs go to 8-column stops. No image or control inside. |
 | `ul`, `ol`, `li` | one text block per `li`, prefixed `- ` or `1. `, `2. `, and so on. A nested list is indented by four no-break spaces (U+00A0) per level. Only `li` may be a child of a list. |
 | `hr` | a 0.5 pt grey (`#808080`) rule 495 pt wide, drawn as SVG and marked decorative. |
@@ -976,19 +979,34 @@ property outside this table is rejected by name, so `color: red` fails instead o
 | `font-size` | a length, 1 to 618 pt | inherited; the default is 12 pt (16 px) |
 | `font-weight` | `normal`, `bold`, or 100 to 900 (600 and up is bold) | inherited; selects the bold face of the family |
 | `font-family` | a list of names, quoted or not | inherited; the first name the document knows wins (see Fonts) |
+| `font-style` | `normal`, `italic`, `oblique` | inherited; `italic` and `oblique` pick the slanted face of the family (see Fonts) |
+| `text-align` | `left`, `center`, `right`, `justify`, `start`, `end` | inherited; `start` is `left` and `end` is `right` |
+| `color` | a colour name, `#rgb`, `#rrggbb` or `rgb(r, g, b)` | inherited; the colour of the text and of its underline or strike-through |
+| `text-decoration`, `text-decoration-line` | `none`, `underline`, `line-through`, or the last two together | added to the parent's: a decoration is drawn across its descendants and cannot be switched off inside them; `overline`, `blink`, and a style, colour or thickness are refused |
+| `letter-spacing` | `normal`, or a length (negative allowed) in `px`, `pt`, `pc`, `mm`, `cm`, `in` or `em` | inherited; clamped to -2 to 50 pt |
+| `line-height` | `normal`, a number, or a length in the units above or `%` (a negative one is refused) | inherited; clamped to 0.8 to 3 times the font size, and to what the page's text area holds |
 | `width`, `height` | a length above 0, at most 14400 pt | not inherited; `width` on `img`, `svg`, `table`, `th`, `td` and form controls, `height` on `img`, `svg` and form controls; refused by name elsewhere |
 | `page-break-before`, `page-break-after`, `break-before`, `break-after` | `always` or `page` (a page break); `auto` and `avoid` are accepted and do nothing | block elements only; the `page-break-*` and `break-*` spellings set the same thing |
 | `display` | `none` (the element and its subtree are skipped), `block`, `inline` | `inline` only on an element that is already inline; on a block element, `li`, or a part of a list, table or drop-down it is refused (there, only `none` is accepted) |
 
 - **Lengths** are a number with `px` (1 px = 0.75 pt), `pt`, `pc` (12 pt), `mm`, `cm` or `in`; a bare `0` is 0 pt. `%`,
-  `em`, `rem`, `vw`, a missing unit, a negative number and `auto` are rejected. A `width` or `height` attribute is a plain
-  number of CSS pixels (`%` and units are refused), and CSS wins over it.
+  `em`, `rem`, `vw`, a missing unit, a negative number and `auto` are rejected, except that `letter-spacing` takes `em`
+  and `line-height` takes `em`, `%` and a plain number, all of the element's own font size. A `width` or `height`
+  attribute is a plain number of CSS pixels (`%` and units are refused), and CSS wins over it.
+- **Text style.** `text-align`, `color`, `text-decoration`, `letter-spacing` and `line-height` style a whole text block
+  (a paragraph, heading, list item or `pre`), a block that is a link included, not a part of one: they are one
+  `TextStyle` per block, which the Rust core also offers as `Document::style_last` (the C ABI and the wrappers reach it
+  only through HTML). A table and a form field take none of them. An out-of-range `letter-spacing` or `line-height` is
+  clamped, not refused.
 - **Selectors** are one type (`p`), class (`.note`) or id (`#top`) selector per rule, in comma lists, at most 1000 in all.
   Combinators, compound selectors (`p.note`), attribute selectors, pseudo-classes, `*`, `@` rules (`@import`,
   `@media`, `@page`) and `!important` are rejected. `inherit`, `initial`, `unset` and `revert` are rejected too.
 - **Cascade.** Rules apply by specificity (id, then class, then type), then source order; the `style` attribute beats
-  every rule. `font-size`, `font-weight` and `font-family` inherit; the other properties do not. The built-in rules are
-  the heading sizes and bold, `b` and `strong` bold, and `pre` in monospace; an author rule on the same element wins.
+  every rule. `font-size`, `font-weight`, `font-style`, `font-family`, `text-align`, `color`, `letter-spacing` and
+  `line-height` inherit; the other properties do not (`text-decoration` is added to the parent's). The built-in rules
+  are the heading sizes and bold, `b` and `strong` bold, `i`, `em`, `cite`, `var` and `dfn` italic, `u` and `ins`
+  underlined, `s`, `strike` and `del` struck through, `center` centred, and `pre` in monospace; an author rule on the
+  same element wins.
 - **Sizes of images and SVG.** With no `width` or `height`, an image is its pixel width times 0.75 and an SVG its own
   width, at most the 495 pt text width. One of `width` and `height` fixes the other by the aspect ratio; given both, they
   must keep it within 5 %, or the page is refused.
@@ -1096,7 +1114,7 @@ messages for common mistakes, after `bad html: `:
 | Input | Error |
 |---|---|
 | `<p>Total: <b>12</b></p>` | `line 1: <b> formats only part of its paragraph, and pdfgen draws a paragraph in one font: split the paragraph so that <b> wraps all of one (for example <p><b>text</b></p>)` |
-| `<p style="color: red">x</p>` | `` line 1: property `color` is not supported (supported: font-size, font-weight, font-family, width, height, page-break-before, page-break-after, break-before, break-after, display) `` |
+| `<p style="float: left">x</p>` | `` line 1: property `float` is not supported (supported: font-size, font-weight, font-family, font-style, text-align, color, text-decoration, letter-spacing, line-height, width, height, page-break-before, page-break-after, break-before, break-after, display) `` |
 | `<p style="margin: 4pt">x</p>` | `` line 1: property `margin` is not supported (the paragraph gap is fixed; margins cannot be set) `` |
 | `<p style="font-size: 1.2em">x</p>` | `` line 1: unit `em` of font-size is not supported (use px, pt, pc, mm, cm or in) `` |
 | `div p { font-size: 9pt }` on line 3 of a `<style>` | `` line 3: selector `div p` is not supported: combinators (descendant, `>`, `+`, `~`) are not allowed `` |
@@ -1129,10 +1147,11 @@ mode. In PDF/UA and PDF/A mode every text block needs an added font, so register
 glyph for U+00A0 in that font. Form controls follow the rules of [Annotations and forms](#annotations-and-forms): PDF/A
 refuses every field, and PDF/UA a text field and a drop-down.
 
-Not supported, on purpose: HTML5 error recovery, inline formatting inside a paragraph (inline runs), text colour,
-backgrounds, borders, margins and padding, alignment, floats, positioning, flex and grid, columns, media queries,
-units other than `px`, `pt`, `pc`, `mm`, `cm` and `in`, cell spans, nested tables, scripts, external resources, and
-right-to-left text or shaping.
+Not supported, on purpose: HTML5 error recovery, inline formatting inside a paragraph (inline runs: text colour,
+alignment, decoration and the rest apply to a whole paragraph), backgrounds, borders, margins and padding, floats,
+positioning, flex and grid, columns, media queries, units other than `px`, `pt`, `pc`, `mm`, `cm` and `in` (`em` and `%`
+only where the CSS table says), styled tables and form fields, cell spans, nested tables, scripts, external resources,
+and right-to-left text or shaping.
 
 ### Encryption
 
