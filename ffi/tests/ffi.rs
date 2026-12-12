@@ -1164,6 +1164,138 @@ unsafe fn add_html(doc: *mut PdfgenDoc, html: &str, flags: i32) -> i32 {
 }
 
 #[test]
+fn list_boxes_push_buttons_and_signature_fields_through_the_c_abi() {
+    unsafe {
+        let doc = pdfgen_doc_new();
+        let n = cs("n");
+        let invalid = [0xffu8, 0];
+        let opts = [cs("a"), cs("b"), cs("c")];
+        let op: Vec<*const c_char> = opts.iter().map(|c| c.as_ptr()).collect();
+        let sel: [i32; 2] = [2, 0];
+        let url = cs("https://example.com/post");
+        let caption = cs("Send");
+        let tip = cs("tip");
+        let multi = PDFGEN_FIELD_FLAG_MULTISELECT;
+
+        // NULL and UTF-8 arguments.
+        let lb = |d, name, o: *const *const c_char, k, s: *const i32, ns, w, flags, t| pdfgen_doc_add_listbox(d, name, o, k, s, ns, w, 60.0, flags, t);
+        assert_eq!(lb(ptr::null_mut(), n.as_ptr(), op.as_ptr(), 3, sel.as_ptr(), 2, 100.0, multi, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(lb(doc, ptr::null(), op.as_ptr(), 3, sel.as_ptr(), 2, 100.0, multi, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(lb(doc, n.as_ptr(), ptr::null(), 3, sel.as_ptr(), 2, 100.0, multi, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(lb(doc, n.as_ptr(), op.as_ptr(), 3, ptr::null(), 2, 100.0, multi, ptr::null()), PDFGEN_ERR_NULL, "selected is NULL but n_selected is 2");
+        assert_eq!(lb(doc, n.as_ptr(), op.as_ptr(), 3, sel.as_ptr(), usize::MAX, 100.0, multi, ptr::null()), PDFGEN_ERR_ARG, "no array has that many elements");
+        let bad_opts: [*const c_char; 2] = [opts[0].as_ptr(), invalid.as_ptr().cast()];
+        assert_eq!(lb(doc, n.as_ptr(), bad_opts.as_ptr(), 2, ptr::null(), 0, 100.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+        assert_eq!(lb(doc, n.as_ptr(), op.as_ptr(), 3, ptr::null(), 0, 100.0, 0, invalid.as_ptr().cast()), PDFGEN_ERR_UTF8);
+        let pb = |d, name, c, a, t: *const c_char, w, flags, tt| pdfgen_doc_add_push_button(d, name, c, a, t, w, 24.0, flags, tt);
+        assert_eq!(pb(ptr::null_mut(), n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_SUBMIT, url.as_ptr(), 100.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pb(doc, ptr::null(), caption.as_ptr(), PDFGEN_BUTTON_SUBMIT, url.as_ptr(), 100.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pb(doc, n.as_ptr(), ptr::null(), PDFGEN_BUTTON_SUBMIT, url.as_ptr(), 100.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pb(doc, n.as_ptr(), invalid.as_ptr().cast(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+        assert_eq!(pb(doc, n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_URI, invalid.as_ptr().cast(), 100.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+        assert_eq!(pdfgen_doc_add_signature_field(ptr::null_mut(), n.as_ptr(), 100.0, 40.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_signature_field(doc, ptr::null(), 100.0, 40.0, 0, ptr::null()), PDFGEN_ERR_NULL);
+        assert_eq!(pdfgen_doc_add_signature_field(doc, invalid.as_ptr().cast(), 100.0, 40.0, 0, ptr::null()), PDFGEN_ERR_UTF8);
+
+        // Action ids and their targets.
+        for (action, target) in [(PDFGEN_BUTTON_NONE, &url), (PDFGEN_BUTTON_RESET, &url)] {
+            assert_eq!(pb(doc, n.as_ptr(), caption.as_ptr(), action, target.as_ptr(), 100.0, 0, ptr::null()), PDFGEN_ERR_ARG, "action {action} takes no target");
+        }
+        for action in [PDFGEN_BUTTON_SUBMIT, PDFGEN_BUTTON_URI] {
+            assert_eq!(pb(doc, n.as_ptr(), caption.as_ptr(), action, ptr::null(), 100.0, 0, ptr::null()), PDFGEN_ERR_NULL, "action {action} needs a target");
+        }
+        for action in [4, -1, i32::MAX, i32::MIN] {
+            assert_eq!(pb(doc, n.as_ptr(), caption.as_ptr(), action, ptr::null(), 100.0, 0, ptr::null()), PDFGEN_ERR_ARG, "action {action}");
+        }
+
+        // Sizes, flags and indexes.
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(lb(doc, n.as_ptr(), op.as_ptr(), 3, ptr::null(), 0, bad, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+            assert_eq!(pb(doc, n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), bad, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+            assert_eq!(pdfgen_doc_add_signature_field(doc, n.as_ptr(), bad, 40.0, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+            assert_eq!(pdfgen_doc_add_signature_field(doc, n.as_ptr(), 100.0, bad, 0, ptr::null()), PDFGEN_ERR_ARG, "{bad}");
+        }
+        for flags in [16, -1, 1 << 20, PDFGEN_FIELD_FLAG_MULTILINE] {
+            assert_eq!(lb(doc, n.as_ptr(), op.as_ptr(), 3, ptr::null(), 0, 100.0, flags, ptr::null()), PDFGEN_ERR_ARG, "list box {flags}");
+        }
+        for sel in [[-1i32, 0], [0, i32::MIN]] {
+            assert_eq!(lb(doc, n.as_ptr(), op.as_ptr(), 3, sel.as_ptr(), 2, 100.0, multi, ptr::null()), PDFGEN_ERR_ARG, "{sel:?}");
+        }
+        // MULTISELECT is for list boxes only.
+        assert_eq!(pdfgen_doc_add_text_field(doc, n.as_ptr(), ptr::null(), 100.0, 20.0, multi, ptr::null()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_checkbox(doc, n.as_ptr(), 0, 12.0, multi, ptr::null()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_radio(doc, n.as_ptr(), n.as_ptr(), 0, 12.0, multi, ptr::null()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_dropdown(doc, n.as_ptr(), op.as_ptr(), 3, -1, 100.0, 20.0, multi, ptr::null()), PDFGEN_ERR_ARG);
+        assert_eq!(pb(doc, n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, multi, ptr::null()), PDFGEN_ERR_ARG);
+        assert_eq!(pb(doc, n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, PDFGEN_FIELD_FLAG_MULTILINE, ptr::null()), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_signature_field(doc, n.as_ptr(), 100.0, 40.0, multi, ptr::null()), PDFGEN_ERR_ARG);
+        // None of the failures added a field.
+        assert!(!contains(&render(doc), "/AcroForm"));
+
+        // Valid ones, every action and flag.
+        let flags = PDFGEN_FIELD_FLAG_REQUIRED | PDFGEN_FIELD_FLAG_READONLY;
+        assert_eq!(lb(doc, cs("size").as_ptr(), op.as_ptr(), 3, sel.as_ptr(), 1, 100.0, 0, tip.as_ptr()), PDFGEN_OK, "{}", last_error());
+        assert_eq!(lb(doc, cs("extras").as_ptr(), op.as_ptr(), 3, sel.as_ptr(), 2, 100.0, multi | flags, ptr::null()), PDFGEN_OK);
+        assert_eq!(lb(doc, cs("none").as_ptr(), op.as_ptr(), 3, ptr::null(), 0, 100.0, 0, ptr::null()), PDFGEN_OK);
+        assert_eq!(pb(doc, cs("send").as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_SUBMIT, url.as_ptr(), 100.0, 0, tip.as_ptr()), PDFGEN_OK);
+        assert_eq!(pb(doc, cs("reset").as_ptr(), cs("Reset").as_ptr(), PDFGEN_BUTTON_RESET, ptr::null(), 100.0, flags, ptr::null()), PDFGEN_OK);
+        assert_eq!(pb(doc, cs("help").as_ptr(), cs("Help").as_ptr(), PDFGEN_BUTTON_URI, cs("https://example.com/h").as_ptr(), 100.0, 0, ptr::null()), PDFGEN_OK);
+        assert_eq!(pb(doc, cs("noop").as_ptr(), cs("Nothing").as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, 0, ptr::null()), PDFGEN_OK);
+        assert_eq!(pdfgen_doc_add_signature_field(doc, cs("sig").as_ptr(), 200.0, 50.0, PDFGEN_FIELD_FLAG_REQUIRED, tip.as_ptr()), PDFGEN_OK);
+        let bytes = render(doc);
+        let text = qdf_text("ffi_new_fields", &bytes);
+        let flat: String = text.split_whitespace().collect();
+        for want in [
+            "/FT/Ch", "/Ff2097154", "/I[02]", "/I[2]", "/TI0", "/FT/Btn", "/Ff65536", "/Ff65539", "/MK<</BC[0]/BG[0.75]/CA(Send)", "/S/SubmitForm", "/FS/URL",
+            "/F(https://example.com/post)", "/S/ResetForm", "/S/URI", "/URI(https://example.com/h)", "/FT/Sig", "/Ff2",
+        ] {
+            assert!(flat.contains(want), "{want} is not in\n{text}");
+        }
+        assert!(!flat.contains("/JavaScript") && !flat.contains("/JS") && !flat.contains("/SigFlags"));
+        pdfgen_doc_free(doc);
+
+        // Rules that only render sees: the core error, in pdfgen_last_error, and no output.
+        let broken = |build: &dyn Fn(*mut PdfgenDoc)| {
+            let d = pdfgen_doc_new();
+            build(d);
+            let mut data = ptr::null_mut();
+            let mut len = 0usize;
+            let rc = pdfgen_doc_render(d, &mut data, &mut len);
+            assert!(data.is_null() && len == 0);
+            pdfgen_doc_free(d);
+            rc
+        };
+        let many: Vec<CString> = (0..257).map(|i| cs(&format!("o{i}"))).collect();
+        let many_p: Vec<*const c_char> = many.iter().map(|c| c.as_ptr()).collect();
+        let ctrl = cs("Go\nnow");
+        let evil = [cs("javascript:app.alert(1)"), cs("file:///etc/passwd"), cs("data:text/html,x"), cs("https://example.com/a b")];
+        for (action, label) in [(PDFGEN_BUTTON_URI, "uri"), (PDFGEN_BUTTON_SUBMIT, "submit")] {
+            for u in &evil {
+                assert_eq!(broken(&|d| { pdfgen_doc_add_push_button(d, n.as_ptr(), caption.as_ptr(), action, u.as_ptr(), 100.0, 24.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "{label} {u:?}");
+                assert!(last_error().contains("bad field") && last_error().contains("button action"), "{}", last_error());
+            }
+        }
+        let mail = cs("mailto:a@example.com");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_push_button(d, n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_SUBMIT, mail.as_ptr(), 100.0, 24.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "submit to mailto");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_push_button(d, n.as_ptr(), ctrl.as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, 24.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "control character");
+        assert_eq!(broken(&|d| { pdfgen_doc_add_push_button(d, n.as_ptr(), cs("").as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, 24.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "empty caption");
+        assert_eq!(broken(&|d| { lb(d, n.as_ptr(), many_p.as_ptr(), 257, ptr::null(), 0, 100.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "257 options");
+        assert_eq!(broken(&|d| { lb(d, n.as_ptr(), op.as_ptr(), 3, [1, 1].as_ptr(), 2, 100.0, multi, ptr::null()); }), PDFGEN_ERR_CORE, "duplicate index");
+        assert_eq!(broken(&|d| { lb(d, n.as_ptr(), op.as_ptr(), 3, [3].as_ptr(), 1, 100.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "index out of range");
+        assert_eq!(broken(&|d| { lb(d, n.as_ptr(), op.as_ptr(), 3, [0, 1].as_ptr(), 2, 100.0, 0, ptr::null()); }), PDFGEN_ERR_CORE, "two selected without MULTISELECT");
+        assert_eq!(broken(&|d| {
+            pdfgen_doc_add_text_field(d, n.as_ptr(), ptr::null(), 100.0, 20.0, 0, ptr::null());
+            pdfgen_doc_add_signature_field(d, n.as_ptr(), 100.0, 40.0, 0, ptr::null());
+        }), PDFGEN_ERR_CORE, "a signature field named like a text field");
+        assert!(last_error().contains("used by another field"), "{}", last_error());
+        // PDF/A refuses every field; PDF/UA a list box and a push button, but not a signature field with a tooltip.
+        assert_eq!(broken(&|d| { pdfgen_doc_set_pdfa(d, PDFGEN_PDFA_4); pdfgen_doc_add_signature_field(d, n.as_ptr(), 100.0, 40.0, 0, tip.as_ptr()); }), PDFGEN_ERR_CORE, "pdfa");
+        assert_eq!(broken(&|d| { pdfgen_doc_set_pdfua(d, PDFGEN_PDFUA_2); pdfgen_doc_add_push_button(d, n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, 24.0, 0, tip.as_ptr()); }), PDFGEN_ERR_CORE, "ua button");
+        assert!(last_error().contains("Helvetica"), "{}", last_error());
+    }
+}
+
+#[test]
 fn html_through_the_c_abi() {
     unsafe {
         let doc = pdfgen_doc_new();

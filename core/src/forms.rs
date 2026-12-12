@@ -4,7 +4,8 @@
 //! [`Layout::plan_extras`] for the object numbers (after every object the other features write, so a document
 //! with neither annotations nor fields is byte-identical) and [`Layout::write_extras`] for the objects: the
 //! annotation dictionaries, their appearance streams, the widgets, the radio parents and the `AcroForm`.
-//! No action of any kind is written: a form is filled and saved by the viewer.
+//! The only actions written are those of a push button (`SubmitForm`, `ResetForm`, `URI`); a script is never
+//! written. A form is otherwise filled and saved by the viewer.
 
 use super::tagged::{Rec, Sk, NONE};
 use super::{pdf_text_string, winansi_code, wrap, Block, Error, Font, Layout, Writer};
@@ -29,6 +30,8 @@ pub const MAX_DROPDOWN_OPTIONS: usize = 256;
 pub const MAX_OPTION_BYTES: usize = 256;
 /// Most bytes of the tooltip of a field.
 pub const MAX_TOOLTIP_BYTES: usize = 256;
+/// Most bytes of the caption of a push button.
+pub const MAX_CAPTION_BYTES: usize = 128;
 
 /// The kind of an annotation added with `Document::annotate_last`.
 ///
@@ -87,6 +90,36 @@ pub enum FieldKind {
     Radio { group: String, export: String, selected: bool },
     /// A drop-down (combo) list.
     Dropdown { options: Vec<String>, selected: Option<usize> },
+    /// A list box: a scrolling list that shows several options at once. `options` follow the rules of a drop-down
+    /// (1 to [`MAX_DROPDOWN_OPTIONS`] options of 1 to [`MAX_OPTION_BYTES`] bytes, none repeated). `selected` holds
+    /// the indexes of the chosen options, in range and without repeats; without `multi_select` it holds at most
+    /// one. The widget shows as many options from the first as its height fits (12 pt type, 14 pt rows), the
+    /// chosen ones highlighted.
+    ListBox { options: Vec<String>, selected: Vec<usize>, multi_select: bool },
+    /// A push button with a `caption` (1 to [`MAX_CAPTION_BYTES`] bytes, no control character, blank not allowed),
+    /// drawn in Helvetica: a character outside WinAnsi is drawn (and measured) as `?`, like every built-in text.
+    PushButton { caption: String, action: ButtonAction },
+    /// An unsigned signature field: a dashed empty box that a viewer or an external signing tool (Acrobat,
+    /// pyHanko, LibreOffice) fills in. It has no value and the document has no `/SigFlags`.
+    Signature,
+}
+
+/// What a push button does when it is clicked. No script action exists: nothing here can write `/S /JavaScript`.
+///
+/// `ButtonAction` is `non_exhaustive`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ButtonAction {
+    /// Nothing.
+    None,
+    /// Submits the values of every field of the form to `url` in HTML form encoding (a `SubmitForm` action). `url`
+    /// is validated like a [`crate::Link::Uri`] (1 to [`crate::MAX_URI_BYTES`] bytes of printable ASCII) and its
+    /// scheme must be `http` or `https`.
+    Submit { url: String },
+    /// Resets every field of the form to its default value (a `ResetForm` action).
+    Reset,
+    /// Opens `uri` (a `URI` action), validated exactly like a [`crate::Link::Uri`].
+    Uri { uri: String },
 }
 
 /// A form field, laid out as a block (see `Document::add_field`) at the left margin, `width` by `height` points.
@@ -98,9 +131,9 @@ pub struct Field {
     /// 1 to [`MAX_FIELD_NAME_BYTES`] bytes of printable ASCII without `.`; unique in the document.
     pub name: String,
     pub kind: FieldKind,
-    /// Text field and drop-down: 8 to 495 pt, and at most the text width of the page; check box and radio button: 8 to 100 pt, and at most the text width.
+    /// Check box and radio button: 8 to 100 pt, and at most the text width; every other kind: 8 to 495 pt, and at most the text width of the page.
     pub width: f32,
-    /// Text field and drop-down: 8 to 700 pt, and at most the text height of the page; check box and radio button: 8 to 100 pt, and at most the text height.
+    /// Check box and radio button: 8 to 100 pt, and at most the text height; every other kind: 8 to 700 pt, and at most the text height of the page.
     pub height: f32,
     /// A description for assistive technology (`/TU`), 1 to [`MAX_TOOLTIP_BYTES`] bytes. PDF/UA mode requires one.
     pub tooltip: Option<String>,
@@ -152,6 +185,42 @@ fn check_ident(i: usize, what: &str, s: &str, max: usize, no_dot: bool) -> Resul
     }
     if s.trim().is_empty() {
         return Err(err(i, s, format!("{what} is blank")));
+    }
+    Ok(())
+}
+
+/// Checks the options of a drop-down or list box: 1 to [`MAX_DROPDOWN_OPTIONS`], each 1 to [`MAX_OPTION_BYTES`] bytes
+/// without a control character, none repeated.
+fn check_options(i: usize, label: &str, options: &[String]) -> Result<(), Error> {
+    if options.is_empty() || options.len() > MAX_DROPDOWN_OPTIONS {
+        return Err(err(i, label, format!("{} options, not 1 to {MAX_DROPDOWN_OPTIONS}", options.len())));
+    }
+    let mut seen = BTreeSet::new();
+    for (k, o) in options.iter().enumerate() {
+        if o.is_empty() || o.len() > MAX_OPTION_BYTES {
+            return Err(err(i, label, format!("option {k} is {} bytes, not 1 to {MAX_OPTION_BYTES}", o.len())));
+        }
+        if let Some(c) = o.chars().find(|&c| bad_char(c)) {
+            return Err(err(i, label, format!("option {k} holds the character U+{:04X}", c as u32)));
+        }
+        if !seen.insert(o.as_str()) {
+            return Err(err(i, label, format!("option {k} repeats an earlier option, so the selection would be ambiguous")));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the address of a push button action as a `Link::Uri` is checked; a submit address must also be `http` or
+/// `https` (a form is not posted to a mail address).
+fn check_action_url(i: usize, label: &str, u: &str, submit: bool) -> Result<(), Error> {
+    super::check_uri(u).map_err(|e| match e {
+        Error::BadLink(m) => err(i, label, format!("button action {m}")),
+        e => e,
+    })?;
+    // `check_uri` found a scheme.
+    let scheme = u.split(':').next().unwrap_or("");
+    if submit && !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return Err(err(i, label, format!("button action submit address has the scheme {scheme:?}, not http or https")));
     }
     Ok(())
 }
@@ -261,23 +330,44 @@ pub(crate) fn check_fields(blocks: &[Block], text_w: f32, text_h: f32) -> Result
                 }
             }
             FieldKind::Dropdown { options, selected } => {
-                if options.is_empty() || options.len() > MAX_DROPDOWN_OPTIONS {
-                    return Err(err(i, label, format!("{} options, not 1 to {MAX_DROPDOWN_OPTIONS}", options.len())));
-                }
-                let mut seen = BTreeSet::new();
-                for (k, o) in options.iter().enumerate() {
-                    if o.is_empty() || o.len() > MAX_OPTION_BYTES {
-                        return Err(err(i, label, format!("option {k} is {} bytes, not 1 to {MAX_OPTION_BYTES}", o.len())));
-                    }
-                    if let Some(c) = o.chars().find(|&c| bad_char(c)) {
-                        return Err(err(i, label, format!("option {k} holds the character U+{:04X}", c as u32)));
-                    }
-                    if !seen.insert(o.as_str()) {
-                        return Err(err(i, label, format!("option {k} repeats an earlier option, so the selection would be ambiguous")));
-                    }
-                }
+                check_options(i, label, options)?;
                 if let Some(s) = selected.filter(|s| *s >= options.len()) {
                     return Err(err(i, label, format!("selected option {s} is out of range (there are {})", options.len())));
+                }
+            }
+            FieldKind::ListBox { options, selected, multi_select } => {
+                check_options(i, label, options)?;
+                if !*multi_select && selected.len() > 1 {
+                    return Err(err(i, label, format!("{} options are selected in a list box that is not multi-select", selected.len())));
+                }
+                // More indexes than options cannot all be in range and distinct: say so before walking them.
+                if selected.len() > options.len() {
+                    return Err(err(i, label, format!("{} selected indexes for {} options: some are repeated or out of range", selected.len(), options.len())));
+                }
+                let mut seen = BTreeSet::new();
+                for &s in selected {
+                    if s >= options.len() {
+                        return Err(err(i, label, format!("selected option {s} is out of range (there are {})", options.len())));
+                    }
+                    if !seen.insert(s) {
+                        return Err(err(i, label, format!("selected option {s} is listed twice")));
+                    }
+                }
+            }
+            FieldKind::PushButton { caption, action } => {
+                if caption.is_empty() || caption.len() > MAX_CAPTION_BYTES {
+                    return Err(err(i, label, format!("caption is {} bytes, not 1 to {MAX_CAPTION_BYTES}", caption.len())));
+                }
+                if let Some(c) = caption.chars().find(|&c| bad_char(c)) {
+                    return Err(err(i, label, format!("caption holds the character U+{:04X}", c as u32)));
+                }
+                if caption.trim().is_empty() {
+                    return Err(err(i, label, "caption is blank"));
+                }
+                match action {
+                    ButtonAction::None | ButtonAction::Reset => {}
+                    ButtonAction::Submit { url } => check_action_url(i, label, url, true)?,
+                    ButtonAction::Uri { uri } => check_action_url(i, label, uri, false)?,
                 }
             }
             _ => {}
@@ -400,6 +490,60 @@ fn text_ap(w: f32, h: f32, value: &str, multiline: bool) -> String {
     c
 }
 
+/// Height of one row of a list box, and the size of its type.
+const LIST_ROW: f32 = 14.0;
+const LIST_SIZE: f32 = 12.0;
+
+/// Size of the type of a push button of height `h`.
+fn button_size(h: f32) -> f32 {
+    if h >= 24.0 {
+        12.0
+    } else {
+        10.0
+    }
+}
+
+/// A list box: the options from the first that the height fits (at least one), the selected ones on a light blue
+/// band, clipped to the box.
+fn listbox_ap(w: f32, h: f32, options: &[String], selected: &[usize]) -> String {
+    let mut c = frame(w, h);
+    let rows = (((h - 2.0) / LIST_ROW) as usize).max(1).min(options.len());
+    c.push_str(&format!("q 1 1 {} {} re W n\n", num(w - 2.0), num(h - 2.0)));
+    for (k, o) in options.iter().take(rows).enumerate() {
+        let bottom = h - 1.0 - (k + 1) as f32 * LIST_ROW;
+        if selected.contains(&k) {
+            c.push_str(&format!("0.6 0.76 0.95 rg 1 {} {} {} re f\n", num(bottom), num(w - 2.0), num(LIST_ROW)));
+        }
+        let v = visible_prefix(o, LIST_SIZE, w - 6.0);
+        c.push_str(&format!("BT /Helv {} Tf 0 g 3 {} Td {} Tj ET\n", num(LIST_SIZE), num(bottom + 3.6), winansi_lit(v)));
+    }
+    c.push_str("Q\n");
+    c
+}
+
+/// A push button: grey, bevelled (white top and left, dark grey bottom and right), black 1 pt outline, the caption
+/// centred (or from the left edge, clipped, when it is wider than the button).
+fn button_ap(w: f32, h: f32, caption: &str) -> String {
+    let (b, size) = (2.0, button_size(h));
+    let mut c = format!(
+        "0.75 g 0 0 {w} {h} re f\n1 g 0 0 m 0 {h} l {w} {h} l {} {} l {b} {} l {b} {b} l f\n0.4 g {w} {h} m {w} 0 l 0 0 l {b} {b} l {} {b} l {} {} l f\n0 G 1 w 0.5 0.5 {} {} re S\n",
+        num(w - b), num(h - b), num(h - b), num(w - b), num(w - b), num(h - b), num(w - 1.0), num(h - 1.0),
+        w = num(w), h = num(h), b = num(b),
+    );
+    let tw = Font::Helvetica.text_width(caption, size);
+    c.push_str(&format!(
+        "q 2 2 {} {} re W n BT /Helv {} Tf 0 g {} {} Td {} Tj ET Q\n",
+        num(w - 4.0), num(h - 4.0), num(size), num(((w - tw) / 2.0).max(3.0)), num((h - size) / 2.0 + 0.22 * size), winansi_lit(caption)
+    ));
+    c
+}
+
+/// An unsigned signature field: a thin dashed grey outline and nothing else. It draws no text, so it needs no font
+/// (a PDF/UA file may hold it).
+fn signature_ap(w: f32, h: f32) -> String {
+    format!("0.4 G 0.75 w [3 2] 0 d 0.4 0.4 {} {} re S\n", num(w - 0.8), num(h - 0.8))
+}
+
 fn dropdown_ap(w: f32, h: f32, shown_option: Option<&str>) -> String {
     let size = font_size(h);
     let mut c = frame(w, h);
@@ -445,8 +589,8 @@ fn radio_ap(w: f32, h: f32, on: bool) -> String {
     c
 }
 
-/// The appearance streams of a field: `(state name, content)`. Text fields and drop-downs have one with an empty
-/// state name; check boxes `Yes` and `Off`; radio buttons their export value and `Off`.
+/// The appearance streams of a field: `(state name, content)`. Every kind but a check box and a radio button has
+/// one with an empty state name; check boxes `Yes` and `Off`; radio buttons their export value and `Off`.
 pub(crate) fn appearances(f: &Field) -> Vec<(String, String)> {
     let (w, h) = (f.width, f.height);
     match &f.kind {
@@ -454,6 +598,9 @@ pub(crate) fn appearances(f: &Field) -> Vec<(String, String)> {
         FieldKind::Dropdown { options, selected } => {
             vec![(String::new(), dropdown_ap(w, h, selected.map(|s| options[s].as_str())))]
         }
+        FieldKind::ListBox { options, selected, .. } => vec![(String::new(), listbox_ap(w, h, options, selected))],
+        FieldKind::PushButton { caption, .. } => vec![(String::new(), button_ap(w, h, caption))],
+        FieldKind::Signature => vec![(String::new(), signature_ap(w, h))],
         FieldKind::Checkbox { .. } => vec![("Yes".into(), checkbox_ap(w, h, true)), ("Off".into(), checkbox_ap(w, h, false))],
         FieldKind::Radio { export, .. } => vec![(export.clone(), radio_ap(w, h, true)), ("Off".into(), radio_ap(w, h, false))],
     }
@@ -468,7 +615,15 @@ fn field_strings_bytes(f: &Field) -> usize {
         // The group's parent object is written once per group; charging it per button over-estimates.
         FieldKind::Radio { group, export, .. } => n += 192 + pdf_text_string(group).len() + 3 * export.len(),
         FieldKind::Dropdown { options, .. } => n += options.iter().map(|o| 2 * pdf_text_string(o).len()).sum::<usize>(),
-        FieldKind::Checkbox { .. } => {}
+        // `/Opt` and the chosen options again as `/V`; `/I` and the keys.
+        FieldKind::ListBox { options, selected, .. } => n += 64 + options.iter().map(|o| 3 * pdf_text_string(o).len()).sum::<usize>() + 12 * selected.len(),
+        FieldKind::PushButton { caption, action } => {
+            n += 192 + 2 * pdf_text_string(caption).len();
+            if let ButtonAction::Submit { url: u } | ButtonAction::Uri { uri: u } = action {
+                n += 64 + 2 * pdf_text_string(u).len();
+            }
+        }
+        FieldKind::Checkbox { .. } | FieldKind::Signature => {}
     }
     n
 }
@@ -887,6 +1042,51 @@ impl<'a> Layout<'a> {
                     }
                     d.push_str(&format!(" /DA (/Helv {} Tf 0 g) /AP << /N {} 0 R >>", num(size), wd.aps.start));
                     res = format!(" /Resources << /Font << /Helv {} 0 R >> >>", ex.helv);
+                }
+                FieldKind::ListBox { options, selected, multi_select } => {
+                    d.push_str(&format!(" /FT /Ch /Ff {} /T {} /Opt [", flags(f) | if *multi_select { 1 << 21 } else { 0 }, pdf_text_string(&f.name)));
+                    for (n, o) in options.iter().enumerate() {
+                        if n > 0 {
+                            d.push(' ');
+                        }
+                        d.push_str(&pdf_text_string(o));
+                    }
+                    d.push_str("] /TI 0");
+                    if !selected.is_empty() {
+                        // `/I` is ascending by the standard; `/V` follows it.
+                        let mut idx = selected.clone();
+                        idx.sort_unstable();
+                        let vals: Vec<String> = idx.iter().map(|&k| pdf_text_string(&options[k])).collect();
+                        if *multi_select {
+                            d.push_str(&format!(" /V [{}]", vals.join(" ")));
+                        } else {
+                            d.push_str(&format!(" /V {}", vals[0]));
+                        }
+                        let nums: Vec<String> = idx.iter().map(usize::to_string).collect();
+                        d.push_str(&format!(" /I [{}]", nums.join(" ")));
+                    }
+                    d.push_str(&format!(" /DA (/Helv {} Tf 0 g) /AP << /N {} 0 R >>", num(LIST_SIZE), wd.aps.start));
+                    res = format!(" /Resources << /Font << /Helv {} 0 R >> >>", ex.helv);
+                }
+                FieldKind::PushButton { caption, action } => {
+                    d.push_str(&format!(
+                        " /FT /Btn /Ff {} /T {} /MK << /CA {} /BC [0] /BG [0.75] >> /DA (/Helv {} Tf 0 g)",
+                        flags(f) | (1 << 16), pdf_text_string(&f.name), pdf_text_string(caption), num(button_size(f.height))
+                    ));
+                    match action {
+                        ButtonAction::None => {}
+                        // Flags 4 is ExportFormat: the values go out in HTML form encoding.
+                        ButtonAction::Submit { url } => {
+                            d.push_str(&format!(" /A << /S /SubmitForm /F << /Type /Filespec /FS /URL /F {} >> /Flags 4 >>", pdf_text_string(url)))
+                        }
+                        ButtonAction::Reset => d.push_str(" /A << /S /ResetForm >>"),
+                        ButtonAction::Uri { uri } => d.push_str(&format!(" /A << /S /URI /URI {} >>", pdf_text_string(uri))),
+                    }
+                    d.push_str(&format!(" /AP << /N {} 0 R >>", wd.aps.start));
+                    res = format!(" /Resources << /Font << /Helv {} 0 R >> >>", ex.helv);
+                }
+                FieldKind::Signature => {
+                    d.push_str(&format!(" /FT /Sig /Ff {} /T {} /AP << /N {} 0 R >>", flags(f), pdf_text_string(&f.name), wd.aps.start));
                 }
                 FieldKind::Checkbox { checked } => {
                     let st = if *checked { "/Yes" } else { "/Off" };

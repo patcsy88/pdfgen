@@ -355,7 +355,7 @@ pub(crate) fn item<E>(
     match &item.shape {
         Shape::Text { font, size, x, y, text } => {
             // Under the y flip text would be mirrored, so the text matrix flips it back.
-            let _ = write!(buf, "BT /F{} ", font.index() + 1);
+            let _ = write!(buf, "BT /{} ", font.res());
             num(buf, *size);
             buf.push_str(" Tf 1 0 0 -1 ");
             num(buf, *x);

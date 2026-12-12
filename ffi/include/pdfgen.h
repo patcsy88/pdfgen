@@ -332,6 +332,13 @@ int32_t pdfgen_doc_annotate_last(PdfgenDoc *doc, int32_t kind, const char *conte
 #define PDFGEN_FIELD_FLAG_REQUIRED  1
 #define PDFGEN_FIELD_FLAG_READONLY  2
 #define PDFGEN_FIELD_FLAG_MULTILINE 4 /* text fields only */
+#define PDFGEN_FIELD_FLAG_MULTISELECT 8 /* list boxes only */
+
+/* Actions of a push button, for pdfgen_doc_add_push_button(). */
+#define PDFGEN_BUTTON_NONE   0
+#define PDFGEN_BUTTON_SUBMIT 1
+#define PDFGEN_BUTTON_RESET  2
+#define PDFGEN_BUTTON_URI    3
 
 /* The functions below add an interactive form field as a block at the left margin, laid out like an image
  * (moved to a new page if it does not fit). A document with a field has an /AcroForm. width_pt and height_pt
@@ -339,13 +346,14 @@ int32_t pdfgen_doc_annotate_last(PdfgenDoc *doc, int32_t kind, const char *conte
  * (PDFGEN_ERR_ARG otherwise, and the document is unchanged). Every other rule is checked by pdfgen_doc_render(),
  * which fails with PDFGEN_ERR_CORE and the field in pdfgen_last_error(): a name of 1 to 128 printable ASCII
  * bytes without '.', unique in the document; a text value of at most 65536 bytes with no control character but
- * TAB, LF and CR (LF and CR only in a multiline field); a tooltip of 1 to 256 bytes; a text field or drop-down
- * 8 to 495 pt wide and 8 to 700 pt high (and at most the text width and height of the page), a check box or radio button 8 to 100 pt (same bound); a drop-down with 1 to 256
- * options of 1 to 256 bytes each and selected in range; a radio group of at most 64 buttons, each with its own
+ * TAB, LF and CR (LF and CR only in a multiline field); a tooltip of 1 to 256 bytes; any field but a check box or
+ * radio button 8 to 495 pt wide and 8 to 700 pt high (and at most the text width and height of the page), a check box or radio button 8 to 100 pt (same bound); a drop-down or list box with 1 to 256
+ * options of 1 to 256 bytes each and selected in range (a list box: no index repeated, one at most without MULTISELECT); a radio group of at most 64 buttons, each with its own
  * export value (1 to 64 printable ASCII bytes without '/'), at most one selected. In PDF/UA mode every field
- * needs a tooltip and a text field or drop-down is refused; in PDF/A mode every field is refused.
+ * needs a tooltip and a text field, drop-down, list box or push button is refused (their text is drawn in the
+ * unembedded Helvetica); a signature field and a check box or radio button are allowed; in PDF/A mode every field is refused.
  * A NULL value or tooltip means none. A field cannot be linked or annotated or given a PDF/UA role; an anchor or bookmark added before it resolves to its top.
- * Errors common to all four: NULL doc or a required string (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8). */
+ * Errors common to all of them: NULL doc or a required string (PDFGEN_ERR_NULL); invalid UTF-8 (PDFGEN_ERR_UTF8). */
 
 /* Adds a text field holding value (NULL: empty). */
 int32_t pdfgen_doc_add_text_field(PdfgenDoc *doc, const char *name, const char *value, float width_pt, float height_pt,
@@ -365,6 +373,32 @@ int32_t pdfgen_doc_add_radio(PdfgenDoc *doc, const char *group, const char *expo
 int32_t pdfgen_doc_add_dropdown(PdfgenDoc *doc, const char *name, const char *const *options, size_t n,
                                 int32_t selected, float width_pt, float height_pt, int32_t flags,
                                 const char *tooltip);
+
+/* Adds a list box of the n option strings in options (NULL only if n is 0), the same options as a drop-down.
+ * selected points to n_selected option indexes (NULL only if n_selected is 0): none, one, or several with
+ * PDFGEN_FIELD_FLAG_MULTISELECT (a negative index is PDFGEN_ERR_ARG; an index past the options, a repeated index,
+ * or several indexes without MULTISELECT fail pdfgen_doc_render()). The widget shows as many options from the first
+ * as its height fits (12 pt type, 14 pt rows), the selected ones highlighted. PDFGEN_FIELD_FLAG_MULTISELECT on any
+ * other field is PDFGEN_ERR_ARG, as is MULTILINE on a list box; the document is unchanged on every error. */
+int32_t pdfgen_doc_add_listbox(PdfgenDoc *doc, const char *name, const char *const *options, size_t n,
+                               const int32_t *selected, size_t n_selected, float width_pt, float height_pt,
+                               int32_t flags, const char *tooltip);
+
+/* Adds a push button with the caption (1 to 128 bytes of UTF-8, no control character, not blank; drawn in
+ * Helvetica, so a character outside WinAnsi shows as '?'). action is a PDFGEN_BUTTON_* id: NONE does nothing;
+ * SUBMIT sends the values of the form in HTML form encoding to target, an http or https address; RESET resets the
+ * form (no target); URI opens target, checked like a link address (1 to 2048 printable ASCII bytes, scheme http, https
+ * or mailto). target must be NULL for NONE and RESET (PDFGEN_ERR_ARG otherwise) and not NULL for SUBMIT and URI
+ * (PDFGEN_ERR_NULL); an unknown action is PDFGEN_ERR_ARG. A bad address or caption fails pdfgen_doc_render(). No
+ * script action can be made: nothing in the library writes JavaScript. */
+int32_t pdfgen_doc_add_push_button(PdfgenDoc *doc, const char *name, const char *caption, int32_t action,
+                                   const char *target, float width_pt, float height_pt, int32_t flags,
+                                   const char *tooltip);
+
+/* Adds an unsigned signature field (a dashed empty box, no value, no /SigFlags): the placeholder that a viewer or
+ * an external signing tool (Acrobat, pyHanko, LibreOffice) fills in. */
+int32_t pdfgen_doc_add_signature_field(PdfgenDoc *doc, const char *name, float width_pt, float height_pt,
+                                       int32_t flags, const char *tooltip);
 
 /* Starts a new page. */
 int32_t pdfgen_doc_add_page_break(PdfgenDoc *doc);

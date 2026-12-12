@@ -12,7 +12,7 @@ pass every pointer as an untyped one.
 
 Constants are compared for the C header against ffi/src/lib.rs: PDFGEN_OK and every PDFGEN_ERR_* against the
 `pub const` values, and every PDFGEN_FONT_* against the position of that font in `Font::ALL` in core/src/lib.rs.
-Each wrapper's own copy of the other header families (FONT, LIMIT, META, SLOT, BAND, PDFA, PDFUA, ANNOT, and the
+Each wrapper's own copy of the other header families (FONT, LIMIT, META, SLOT, BAND, PDFA, PDFUA, ANNOT, BUTTON, and the
 LINK, FIELD_FLAG and HTML flags where it names them) is then compared with the header: an enum, class or constant
 block must hold exactly the header's constants of its family, under a name that ends the same way, with the same
 value. A wrapper that passes a link kind, a field flag or the HTML bookmark flag as a literal at the call site
@@ -243,8 +243,8 @@ def constant_problems(root):
 
 
 # --- Wrapper constants -----------------------------------------------------------------------------------
-CONST_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT", "LINK", "FIELD_FLAG", "HTML", "PERM", "ENCRYPT"]
-ENUM_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT", "PERM"]
+CONST_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT", "BUTTON", "LINK", "FIELD_FLAG", "HTML", "PERM", "ENCRYPT"]
+ENUM_GROUPS = ["FONT", "LIMIT", "META", "SLOT", "BAND", "PDFA", "PDFUA", "ANNOT", "BUTTON", "PERM"]
 # Families of bit flags: a wrapper may declare a zero member (`None`), which the header has no constant for.
 FLAG_GROUPS = {"PERM"}
 # The enum (or class, Object.freeze or typed const block) each wrapper names for a header family.
@@ -257,6 +257,7 @@ ENUM_BLOCKS = {
     "PdfaLevel": "PDFA",
     "PdfUaLevel": "PDFUA",
     "AnnotKind": "ANNOT", "PdfAnnotKind": "ANNOT",
+    "ButtonAction": "BUTTON", "PdfButtonAction": "BUTTON",
     "Permission": "PERM", "PdfPermissions": "PERM",
 }
 # Families a wrapper declares as separate named integers, besides its enums.

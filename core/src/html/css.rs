@@ -2,8 +2,8 @@
 //!
 //! Sources are the text of `<style>` elements ([`Sheet::add`]) and `style` attributes
 //! ([`parse_inline`]). Everything outside the subset is an error naming the property,
-//! value, unit or selector and its line; nothing is ignored, so `color: red` fails instead
-//! of printing black text.
+//! value, unit or selector and its line; nothing is ignored, so `float: left` fails instead
+//! of laying nothing out.
 //!
 //! # Accepted
 //!
@@ -20,15 +20,23 @@
 //!   | `font-size` | length, 1 to 618 pt | `font_size` (pt), inherited |
 //!   | `font-weight` | `normal`, `bold`, 100 to 900 (600 and up is bold) | `bold`, inherited |
 //!   | `font-family` | comma list of names, quoted or not | `font_family`, inherited |
+//!   | `font-style` | `normal`, `italic`, `oblique` | `italic`, inherited |
+//!   | `text-align` | `left`, `center`, `right`, `justify`, `start`, `end` | `text_align`, inherited |
+//!   | `color` | a name, `#rgb`, `#rrggbb`, `rgb(r, g, b)` | `color` (`0xRRGGBB`), inherited |
+//!   | `text-decoration`, `text-decoration-line` | `none`, `underline`, `line-through`, or the last two together | `decoration` (bits), added to the parent's |
+//!   | `letter-spacing` | `normal`, or a length (may be negative) in `px`, `pt`, `pc`, `mm`, `cm`, `in` or `em` | `letter_spacing` (pt), inherited |
+//!   | `line-height` | `normal`, a number, or a length in the units above or `%` | `line_height`, inherited |
 //!   | `width`, `height` | length, above 0 and at most 14400 pt | `width`, `height` |
 //!   | `page-break-before`, `break-before` | `always`/`page` (break), `auto`/`avoid` (none) | `break_before` |
 //!   | `page-break-after`, `break-after` | same | `break_after` |
 //!   | `display` | `none`, `block`, `inline` | `display` |
 //!
 //! * Lengths: a number with `px` (1 px = 0.75 pt), `pt`, `pc` (12 pt), `mm`, `cm` or `in`;
-//!   a bare `0` is 0 pt. `%`, `em`, `rem`, `vw` and every other unit are rejected by name, as
-//!   are a missing unit, a negative number, `auto` and the keywords `inherit`, `initial`,
-//!   `unset`, `revert`.
+//!   a bare `0` is 0 pt. `%`, `em`, `rem`, `vw` and every other unit are rejected by name (but
+//!   `letter-spacing` takes `em` and `line-height` takes `em` and `%`, both of the element's own
+//!   font size), as are a missing unit, a negative number, `auto` and the keywords `inherit`,
+//!   `initial`, `unset`, `revert`. The values of `letter-spacing` and `line-height` are clamped
+//!   by the converter to what the core accepts (-2 to 50 pt; 0.8 to 3 times the font size).
 //! * The `page-break-*` and `break-*` spellings are aliases: they set the same field and the
 //!   later declaration wins. Values other than the four listed (`left`, `column`, ...) are
 //!   rejected.
@@ -37,8 +45,10 @@
 //!
 //! Rules apply by specificity (id, then class, then type), then source order (across all
 //! [`Sheet::add`] calls, in call order); the `style` attribute beats every rule; there is no
-//! `!important`. `font-size`, `font-weight` and `font-family` inherit from the parent's
-//! computed [`Style`]; the other properties do not.
+//! `!important`. `font-size`, `font-weight`, `font-family`, `font-style`, `text-align`, `color`,
+//! `letter-spacing` and `line-height` inherit from the parent's computed [`Style`]; the
+//! other properties do not. `text-decoration` is added to the parent's, as a decoration is
+//! drawn across its descendants and cannot be switched off inside them.
 //!
 //! The converter gets browser-like defaults by adding [`UA_CSS`] first:
 //!
@@ -65,6 +75,7 @@
 //! The parsers are iterative, linear, and never panic on any input.
 
 use crate::snippet::short;
+use crate::Align;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -97,6 +108,28 @@ pub(crate) enum Display {
     Inline,
 }
 
+/// `text-decoration` bit: `underline`.
+pub(crate) const UNDERLINE: u8 = 1;
+/// `text-decoration` bit: `line-through`.
+pub(crate) const STRIKE: u8 = 2;
+
+/// A `letter-spacing` value; `computed` turns `Em` into points of the element's own font size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Spacing {
+    Pt(f32),
+    Em(f32),
+}
+
+/// A `line-height` value: `Factor` is a bare number, `Em` (also `%`) and `Pt` are lengths. `computed` turns `Em`
+/// into points of the element's own font size, which descendants inherit as a length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LineHeight {
+    Normal,
+    Factor(f32),
+    Pt(f32),
+    Em(f32),
+}
+
 /// A set of property values; `None` means "not specified". As the result of
 /// [`Sheet::computed`] the inherited fields include the parent's values.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -107,6 +140,18 @@ pub(crate) struct Style {
     pub bold: Option<bool>,
     /// `font-family`: the names in order, quotes removed, as written (inherited).
     pub font_family: Option<Rc<[String]>>,
+    /// `font-style`: `true` for `italic` and `oblique` (inherited).
+    pub italic: Option<bool>,
+    /// `text-align` (inherited); `start` and `end` are `Left` and `Right`.
+    pub text_align: Option<Align>,
+    /// `color` as `0xRRGGBB` (inherited).
+    pub color: Option<u32>,
+    /// `text-decoration`: [`UNDERLINE`] and [`STRIKE`] bits; in a computed style the parent's bits are included.
+    pub decoration: Option<u8>,
+    /// `letter-spacing` (inherited). A computed style holds it in points.
+    pub letter_spacing: Option<Spacing>,
+    /// `line-height` (inherited). A computed style holds no `Em`.
+    pub line_height: Option<LineHeight>,
     /// `width` in points.
     pub width: Option<f32>,
     /// `height` in points.
@@ -124,6 +169,12 @@ impl Style {
         self.font_size = o.font_size.or(self.font_size);
         self.bold = o.bold.or(self.bold);
         self.font_family = o.font_family.clone().or_else(|| self.font_family.take());
+        self.italic = o.italic.or(self.italic);
+        self.text_align = o.text_align.or(self.text_align);
+        self.color = o.color.or(self.color);
+        self.decoration = o.decoration.or(self.decoration);
+        self.letter_spacing = o.letter_spacing.or(self.letter_spacing);
+        self.line_height = o.line_height.or(self.line_height);
         self.width = o.width.or(self.width);
         self.height = o.height.or(self.height);
         self.break_before = o.break_before.or(self.break_before);
@@ -191,6 +242,20 @@ impl Sheet {
         inline: Option<&Style>,
         parent: &Style,
     ) -> Style {
+        self.computed_with(name, classes, id, inline, parent, None)
+    }
+
+    /// [`Sheet::computed`] with `hint`, the values of presentational attributes (`align`): they count as the
+    /// weakest rule, below every rule of the sheet.
+    pub(crate) fn computed_with(
+        &self,
+        name: &str,
+        classes: &[&str],
+        id: Option<&str>,
+        inline: Option<&Style>,
+        parent: &Style,
+        hint: Option<&Style>,
+    ) -> Style {
         let mut hits: Vec<(u64, usize)> = Vec::new();
         // Each list is already in priority order, so one list needs no sort and several are runs for the
         // (run-adaptive) stable sort. A repeated class name must not add its rules twice.
@@ -219,13 +284,33 @@ impl Sheet {
             font_size: parent.font_size,
             bold: parent.bold,
             font_family: parent.font_family.clone(),
+            italic: parent.italic,
+            text_align: parent.text_align,
+            color: parent.color,
+            letter_spacing: parent.letter_spacing,
+            line_height: parent.line_height,
             ..Style::default()
         };
+        if let Some(h) = hint {
+            s.overlay(h);
+        }
         for &(_, b) in &hits {
             s.overlay(&self.blocks[b]);
         }
         if let Some(i) = inline {
             s.overlay(i);
+        }
+        // The parent's decorations stay, whatever this element says.
+        if parent.decoration.is_some() || s.decoration.is_some() {
+            s.decoration = Some(parent.decoration.unwrap_or(0) | s.decoration.unwrap_or(0));
+        }
+        // An `em` is this element's font size; descendants inherit the length, not the factor.
+        let size = s.font_size.unwrap_or(super::convert::DEFAULT_SIZE);
+        if let Some(Spacing::Em(e)) = s.letter_spacing {
+            s.letter_spacing = Some(Spacing::Pt(e * size));
+        }
+        if let Some(LineHeight::Em(e)) = s.line_height {
+            s.line_height = Some(LineHeight::Pt(e * size));
         }
         s
     }
@@ -500,6 +585,13 @@ impl Ctx<'_> {
                 | "break-before"
                 | "break-after"
                 | "display"
+                | "font-style"
+                | "text-align"
+                | "color"
+                | "text-decoration"
+                | "text-decoration-line"
+                | "letter-spacing"
+                | "line-height"
         );
         if !known {
             return Err(self.err(
@@ -508,7 +600,7 @@ impl Ctx<'_> {
                     format!("property `{name}` is not supported (the paragraph gap is fixed; margins cannot be set)")
                 } else {
                     format!(
-                        "property `{}` is not supported (supported: font-size, font-weight, font-family, width, height, page-break-before, page-break-after, break-before, break-after, display)",
+                        "property `{}` is not supported (supported: font-size, font-weight, font-family, font-style, text-align, color, text-decoration, letter-spacing, line-height, width, height, page-break-before, page-break-after, break-before, break-after, display)",
                         short(&name)
                     )
                 },
@@ -560,6 +652,57 @@ impl Ctx<'_> {
             }
             "font-weight" => st.bold = Some(self.weight(start, value)?),
             "font-family" => st.font_family = Some(self.families(start, value)?),
+            "font-style" => {
+                st.italic = Some(match value.to_ascii_lowercase().as_str() {
+                    "normal" => false,
+                    "italic" | "oblique" => true,
+                    _ => return Err(self.err(start, format!("font-style `{}` is not supported (use normal, italic or oblique)", short(value)))),
+                });
+            }
+            "text-align" => {
+                st.text_align = Some(match value.to_ascii_lowercase().as_str() {
+                    "left" | "start" => Align::Left,
+                    "center" => Align::Center,
+                    "right" | "end" => Align::Right,
+                    "justify" => Align::Justify,
+                    _ => {
+                        return Err(self.err(start, format!("text-align `{}` is not supported (use left, center, right, justify, start or end)", short(value))));
+                    }
+                });
+            }
+            "color" => {
+                // A valid colour is short; refusing a long value first keeps a hostile `rgb(` list from being split.
+                if value.len() > 64 {
+                    return Err(self.err(start, format!("color `{}` is too long to be a colour", short(value))));
+                }
+                st.color = Some(crate::svg::parse_css_color(value).map_err(|_| {
+                    self.err(start, format!("color `{}` is not supported (use a colour name, #rgb, #rrggbb or rgb(r, g, b))", short(value)))
+                })?);
+            }
+            "text-decoration" | "text-decoration-line" => st.decoration = Some(self.decoration(start, &name, value)?),
+            "letter-spacing" => {
+                st.letter_spacing = Some(if value.eq_ignore_ascii_case("normal") {
+                    Spacing::Pt(0.0)
+                } else {
+                    match self.quantity(start, &name, value)? {
+                        (n, unit) if unit.eq_ignore_ascii_case("em") => Spacing::Em(n as f32),
+                        (n, unit) => Spacing::Pt(self.points(start, &name, value, n, unit)? as f32),
+                    }
+                });
+            }
+            "line-height" => {
+                st.line_height = Some(if value.eq_ignore_ascii_case("normal") {
+                    LineHeight::Normal
+                } else {
+                    match self.quantity(start, &name, value)? {
+                        (n, _) if n < 0.0 => return Err(self.err(start, format!("line-height `{}` is negative", short(value)))),
+                        (n, "") => LineHeight::Factor(n as f32),
+                        (n, "%") => LineHeight::Em(n as f32 / 100.0),
+                        (n, unit) if unit.eq_ignore_ascii_case("em") => LineHeight::Em(n as f32),
+                        (n, unit) => LineHeight::Pt(self.points(start, &name, value, n, unit)? as f32),
+                    }
+                });
+            }
             "page-break-before" | "break-before" => st.break_before = Some(self.page_break(start, &name, value)?),
             "page-break-after" | "break-after" => st.break_after = Some(self.page_break(start, &name, value)?),
             _ => {
@@ -600,6 +743,72 @@ impl Ctx<'_> {
             }
         }
         None
+    }
+
+    /// `text-decoration`: `none`, or `underline` and `line-through` in either order.
+    fn decoration(&self, pos: usize, prop: &str, v: &str) -> Result<u8, String> {
+        let bad = |what: &str| Err(self.err(pos, format!("{prop} `{}` is not supported ({what})", short(v))));
+        let (mut bits, mut none) = (0u8, false);
+        for (n, word) in v.split(|c: char| c.is_ascii() && is_css_ws(c as u8)).filter(|w| !w.is_empty()).enumerate() {
+            if n >= 4 {
+                return bad("use none, underline, line-through, or the last two together");
+            }
+            match word.to_ascii_lowercase().as_str() {
+                "none" => none = true,
+                "underline" => bits |= UNDERLINE,
+                "line-through" => bits |= STRIKE,
+                "overline" | "blink" => return bad("pdfgen draws underline and line-through only"),
+                _ => return bad("use none, underline, line-through, or the last two together; a style, colour or thickness is not supported"),
+            }
+        }
+        if none && bits != 0 {
+            return bad("none cannot be combined with another value");
+        }
+        Ok(bits)
+    }
+
+    /// A signed number with a lower-case unit suffix (possibly empty) as one token. The magnitude is clamped to
+    /// 10^9, so no later arithmetic overflows however many digits it had.
+    fn quantity<'v>(&self, pos: usize, prop: &str, v: &'v str) -> Result<(f64, &'v str), String> {
+        let b = v.as_bytes();
+        if b.iter().any(|&c| is_css_ws(c)) {
+            return Err(self.err(pos, format!("{prop} `{}` must be a single value", short(v))));
+        }
+        let mut i = usize::from(matches!(b[0], b'+' | b'-'));
+        let digits_from = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        let mut digits = i - digits_from;
+        if b.get(i) == Some(&b'.') {
+            i += 1;
+            let frac = i;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            digits += i - frac;
+        }
+        if digits == 0 {
+            return Err(self.err(pos, format!("{prop} `{}` is not a number or length (use normal, a number, or a length with a unit)", short(v))));
+        }
+        let n = v[..i].parse::<f64>().map_or(0.0, |n| n.clamp(-1e9, 1e9));
+        Ok((n, &v[i..]))
+    }
+
+    /// `n` of an absolute `unit` in points; a bare 0 needs no unit.
+    fn points(&self, pos: usize, prop: &str, v: &str, n: f64, unit: &str) -> Result<f64, String> {
+        let factor = match unit.to_ascii_lowercase().as_str() {
+            "" if n == 0.0 => 0.0,
+            "" => return Err(self.err(pos, format!("{prop} `{}` needs a unit (use px, pt, pc, mm, cm or in)", short(v)))),
+            "px" => 0.75,
+            "pt" => 1.0,
+            "pc" => 12.0,
+            "mm" => 72.0 / 25.4,
+            "cm" => 72.0 / 2.54,
+            "in" => 72.0,
+            _ => return Err(self.err(pos, format!("unit `{}` of {prop} is not supported (use px, pt, pc, mm, cm or in)", short(unit)))),
+        };
+        Ok(n * factor)
     }
 
     /// A length of `prop` in points.

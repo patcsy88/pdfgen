@@ -13,6 +13,18 @@ mod xml;
 pub(crate) use emit::opacity;
 pub(crate) use value::Matrix;
 
+/// A colour as the HTML adapter's CSS reads it (a name of the 147 SVG 1.1 colours, `#rgb`, `#rrggbb` or
+/// `rgb(r, g, b)` with numbers or percentages, clamped) as `0xRRGGBB`. `none`, `currentColor` and `url(...)` are errors.
+pub(crate) fn parse_css_color(s: &str) -> Result<u32, String> {
+    match value::parse_paint(s)? {
+        value::Paint::Rgb(r, g, b) => {
+            let c = |v: f64| (v * 255.0).round() as u32;
+            Ok(c(r) << 16 | c(g) << 8 | c(b))
+        }
+        _ => Err(format!("\"{s}\" is not a colour")),
+    }
+}
+
 use crate::snippet::escaped;
 use crate::Error;
 use std::sync::Arc;
@@ -132,6 +144,15 @@ impl Svg {
     /// The root viewport in points at full precision, for layout.
     pub(crate) fn size(&self) -> (f64, f64) {
         (self.doc.width, self.doc.height)
+    }
+
+    /// A bit `1 << Font::index()` for each built-in face beyond the first four that an item's text is drawn in: the
+    /// faces whose font objects the page needs besides the four every file holds.
+    pub(crate) fn text_faces(&self) -> u16 {
+        self.doc.items.iter().fold(0, |m, i| match &i.shape {
+            build::Shape::Text { font, .. } if font.index() >= 4 => m | 1 << font.index(),
+            _ => m,
+        })
     }
 
     /// Whether any item is text, which is drawn in a built-in face.

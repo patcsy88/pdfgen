@@ -22,12 +22,15 @@
 //!   rounded attributes); one alone fixes the other.
 //! * Nested list items are indented with four no-break spaces per level: `wrap` drops the leading white space
 //!   of a line, and a no-break space is the only space it keeps. `<pre>` keeps spaces the same way.
-//! * A text-like markup the engine cannot draw is rejected, never ignored. `<i>` and `<em>` are accepted as the
-//!   note lists them but have no visible effect: there is no italic face.
+//! * A text-like markup the engine cannot draw is rejected, never ignored.
+//! * `<i>`, `<em>`, `<cite>`, `<var>`, `<dfn>` (and `font-style: italic | oblique`) pick the italic face of the
+//!   block's family (the oblique one for Helvetica and Courier); tables ignore the slant. `<u>`, `<ins>`, `<s>`,
+//!   `<strike>`, `<del>`, `text-align`, `align` on `p`, `div` and `h1` to `h6`, `<center>`, `color`,
+//!   `letter-spacing` and `line-height` style the whole block through [`Document::style_last`].
 
-use super::css::{self, Display, Sheet, Style};
+use super::css::{self, Display, LineHeight, Sheet, Spacing, Style};
 use super::tokenize::{self, Kind, Node, Tree, ROOT};
-use crate::{check_anchor_name, check_language, check_meta_text, Block, Document, Error, Field, FieldKind, Font, FontId, FontRef, HtmlOptions, Image, Link, Svg, Table};
+use crate::{check_anchor_name, check_language, check_meta_text, Align, Block, Document, Error, Family, Field, FieldKind, Font, FontId, FontRef, HtmlOptions, Image, Link, Svg, Table, TextStyle};
 use crate::snippet::short;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 type R<T> = Result<T, String>;
 
 /// The size of text with no `font-size`: 16 px.
-const DEFAULT_SIZE: f32 = 12.0;
+pub(super) const DEFAULT_SIZE: f32 = 12.0;
 /// Points per CSS pixel.
 const PX: f32 = 0.75;
 const NBSP: char = '\u{a0}';
@@ -57,7 +60,11 @@ fn hr_svg(w: f32) -> String {
     )
 }
 /// Browser defaults the base sheet [`css::UA_CSS`] does not have: `<b>` and `<strong>` are bold.
-const UA_INLINE: &str = "b { font-weight: bold }\nstrong { font-weight: bold }\n";
+const UA_INLINE: &str = "b { font-weight: bold }\nstrong { font-weight: bold }\n\
+i { font-style: italic }\nem { font-style: italic }\ncite { font-style: italic }\nvar { font-style: italic }\ndfn { font-style: italic }\n\
+u { text-decoration: underline }\nins { text-decoration: underline }\n\
+s { text-decoration: line-through }\nstrike { text-decoration: line-through }\ndel { text-decoration: line-through }\n\
+center { text-align: center }\n";
 
 /// The result of a conversion: the blocks and side lists in a scratch document (indices from 0) and the metadata
 /// the page offers.
@@ -93,6 +100,7 @@ pub(crate) fn convert(target: &Document, tree: &Tree, options: &HtmlOptions) -> 
         language: None,
         hr: None,
         text_w: target.page.text_w(),
+        text_h: target.page.text_h(),
         max_size: target.page.max_text_size(),
         image_left: target.image_room(),
         svg_held: target.svg_held,
@@ -130,6 +138,7 @@ fn allowed_attrs(name: &str) -> &'static [&'static str] {
         "label" => &["for"],
         "img" => &["src", "alt", "width", "height"],
         "table" | "th" | "td" => &["width"],
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => &["align"],
         "input" => &["type", "name", "value", "checked", "required", "readonly", "title"],
         "textarea" | "select" => &["name", "required", "readonly", "title"],
         "option" => &["value", "selected"],
@@ -138,9 +147,10 @@ fn allowed_attrs(name: &str) -> &'static [&'static str] {
 }
 
 fn check_attrs(n: &Node) -> R<()> {
-    const KNOWN: [&str; 40] = [
+    const KNOWN: [&str; 49] = [
         "html", "head", "body", "title", "meta", "style", "div", "blockquote", "b", "strong", "i", "em", "span", "p", "h1", "h2", "h3", "h4", "h5", "h6", "pre",
         "ul", "ol", "li", "hr", "table", "thead", "tbody", "tr", "th", "td", "a", "label", "br", "img", "input", "select", "textarea", "option", "svg",
+        "u", "ins", "s", "strike", "del", "var", "cite", "dfn", "center",
     ];
     // An element outside the subset is refused by name when it is reached, not for its attributes.
     if !KNOWN.contains(&n.name.as_str()) {
@@ -156,7 +166,7 @@ fn check_attrs(n: &Node) -> R<()> {
             "title" => " (only a form control takes a title, which becomes its tooltip)",
             "lang" => " (only <html lang> is read)",
             "align" | "valign" | "bgcolor" | "border" | "color" | "face" | "size" | "cellpadding" | "cellspacing" | "height" | "width" => {
-                " (presentational attributes are not supported; style it with CSS where pdfgen has the property)"
+                " (presentational attributes are not supported, except align on p, div and h1 to h6; style it with CSS where pdfgen has the property)"
             }
             a if a.starts_with("on") => " (scripts never run)",
             _ => "",
@@ -179,9 +189,8 @@ fn unsupported(name: &str) -> String {
         "script" | "template" | "noscript" => "scripts and templates are not supported",
         "section" | "article" | "header" | "footer" | "nav" | "main" | "aside" | "figure" | "figcaption" | "address" | "fieldset" | "legend"
         | "details" | "summary" | "dl" | "dt" | "dd" => "use <div>, <p> or <ul> instead",
-        "u" | "s" | "strike" | "del" | "ins" | "small" | "big" | "sub" | "sup" | "mark" | "code" | "kbd" | "samp" | "var" | "abbr" | "cite"
-        | "q" | "dfn" | "time" | "font" | "tt" | "center" => {
-            "inline formatting other than <b>, <strong>, <i>, <em> and <span> is not supported; use <span> with font-size, font-weight or font-family around a whole paragraph"
+        "small" | "big" | "sub" | "sup" | "mark" | "code" | "kbd" | "samp" | "abbr" | "q" | "time" | "font" | "tt" => {
+            "inline formatting other than <b>, <strong>, <i>, <em>, <cite>, <var>, <dfn>, <u>, <ins>, <s>, <strike>, <del> and <span> is not supported; use <span> with font-size, font-weight, font-family, font-style, color or text-decoration around a whole paragraph"
         }
         "optgroup" | "datalist" => "a drop-down holds <option> elements only",
         _ => "it is not part of the supported subset (see docs/design/html-css.md)",
@@ -256,7 +265,7 @@ fn classify(n: &Node, st: &Style) -> Class {
         _ => match n.name.as_str() {
             "style" => Class::Skip,
             "br" | "a" | "label" => Class::Inline,
-            "b" | "strong" | "i" | "em" | "span" => {
+            "b" | "strong" | "i" | "em" | "span" | "u" | "ins" | "s" | "strike" | "del" | "var" | "cite" | "dfn" => {
                 if st.display == Some(Display::Block) {
                     Class::Block
                 } else {
@@ -644,6 +653,8 @@ struct Conv<'a> {
     hr: Option<Svg>,
     /// The text width of the page: what an image, a rule and a table get by default.
     text_w: f32,
+    /// The height of the text area, which no line of text may pass.
+    text_h: f32,
     /// The largest text size the page can lay out.
     max_size: f32,
     /// Bytes of image data the document can still hold: `max_content_bytes` less the images it has and the
@@ -706,8 +717,22 @@ impl<'a> Conv<'a> {
             Some(t) => Some(css::parse_inline(t, n.line)?),
             None => None,
         };
+        // `align` is a presentational hint: it counts below every rule.
+        let hint = match n.attr("align") {
+            Some(v) if n.kind == Kind::Element => {
+                let text_align = match v.trim_matches(is_ws).to_ascii_lowercase().as_str() {
+                    "left" => Align::Left,
+                    "center" => Align::Center,
+                    "right" => Align::Right,
+                    "justify" => Align::Justify,
+                    _ => return err(n.line, format!("attribute align=\"{}\" of <{}> is not valid (use left, center, right or justify)", short(v), n.name)),
+                };
+                Some(Style { text_align: Some(text_align), ..Style::default() })
+            }
+            _ => None,
+        };
         let classes: Vec<&str> = n.classes().collect();
-        Ok(self.sheet.computed(&n.name, &classes, n.attr("id"), inline.as_ref(), parent))
+        Ok(self.sheet.computed_with(&n.name, &classes, n.attr("id"), inline.as_ref(), parent, hint.as_ref()))
     }
 
     /// Checks the `id` of an element and returns it (the page's ids are unique anchors).
@@ -758,7 +783,7 @@ impl<'a> Conv<'a> {
     }
 
     /// The face of `font-family` name `name`, if the document knows it.
-    fn lookup(&self, name: &str, bold: bool, line: u32) -> R<Option<FontRef>> {
+    fn lookup(&self, name: &str, bold: bool, italic: bool, line: u32) -> R<Option<FontRef>> {
         let key = super::normalise_name(name);
         if let Some(id) = self.named(&key) {
             if !bold || key.ends_with(" bold") {
@@ -772,31 +797,60 @@ impl<'a> Conv<'a> {
                 ),
             };
         }
-        Ok(match key.as_str() {
-            "helvetica" | "arial" | "sans-serif" => Some(FontRef::Standard(if bold { Font::HelveticaBold } else { Font::Helvetica })),
-            "courier" | "monospace" => Some(FontRef::Standard(if bold { Font::CourierBold } else { Font::Courier })),
-            _ => None,
-        })
+        let family = match key.as_str() {
+            "helvetica" | "arial" | "sans-serif" => Family::Sans,
+            "courier" | "courier new" | "monospace" => Family::Mono,
+            "times" | "times new roman" | "georgia" | "serif" => Family::Serif,
+            _ => return Ok(None),
+        };
+        Ok(Some(FontRef::Standard(Font::of_family(family, bold, italic))))
     }
 
-    /// The face of a text block: the first name of `font-family` the document knows.
-    fn face(&self, st: &Style, line: u32) -> R<FontRef> {
+    /// The face of a text block: the first name of `font-family` the document knows. A face added with `name_font`
+    /// has no italic: `italic` only picks among the built-in ones.
+    fn face(&self, st: &Style, italic: bool, line: u32) -> R<FontRef> {
         let bold = st.bold.unwrap_or(false);
         let Some(list) = &st.font_family else {
-            return Ok(FontRef::Standard(if bold { Font::HelveticaBold } else { Font::Helvetica }));
+            return Ok(FontRef::Standard(Font::of_family(Family::Sans, bold, italic)));
         };
         for name in list.iter() {
-            if let Some(f) = self.lookup(name, bold, line)? {
+            if let Some(f) = self.lookup(name, bold, italic, line)? {
                 return Ok(f);
             }
         }
         err(
             line,
             format!(
-                "font-family `{}` has no name this document knows; register a font with name_font, or use Helvetica, Arial, sans-serif, Courier or monospace",
+                "font-family `{}` has no name this document knows; register a font with name_font, or use Helvetica, Arial, sans-serif, Courier, Courier New, monospace, Times, Times New Roman, Georgia or serif",
                 list.join(", ")
             ),
         )
+    }
+
+    /// The [`TextStyle`] of a block of `size` pt whose computed style is `st`: what the core's `style_last` takes.
+    /// Out-of-range spacing and line height are clamped, never refused.
+    fn text_style(&self, st: &Style, size: f32) -> TextStyle {
+        let decoration = st.decoration.unwrap_or(0);
+        let letter_spacing = match st.letter_spacing {
+            Some(Spacing::Pt(p)) => p,
+            Some(Spacing::Em(e)) => e * size,
+            None => 0.0,
+        };
+        // A line may not be taller than the text area (`max_size` keeps `size * 1.2` inside it).
+        let fit = |f: f32| f.clamp(TextStyle::MIN_LINE_HEIGHT, TextStyle::MAX_LINE_HEIGHT).min(self.text_h / size);
+        let line_height = match st.line_height {
+            None | Some(LineHeight::Normal) => 0.0,
+            Some(LineHeight::Factor(f)) | Some(LineHeight::Em(f)) => fit(f),
+            Some(LineHeight::Pt(p)) => fit(p / size),
+        };
+        TextStyle {
+            align: st.text_align.unwrap_or(Align::Left),
+            color: st.color.unwrap_or(0),
+            underline: decoration & css::UNDERLINE != 0,
+            strike: decoration & css::STRIKE != 0,
+            letter_spacing: letter_spacing.clamp(TextStyle::MIN_LETTER_SPACING, TextStyle::MAX_LETTER_SPACING),
+            line_height,
+        }
     }
 
     // ----- flow ----------------------------------------------------------------------------------------------
@@ -983,7 +1037,7 @@ impl<'a> Conv<'a> {
         if let Some(s) = st.font_size.filter(|s| *s > self.max_size) {
             return err(line, format!("font-size {s} pt is larger than the {} pt this page can hold", self.max_size));
         }
-        let font = self.face(st, line)?;
+        let font = self.face(st, st.italic.unwrap_or(false), line)?;
         let size = st.font_size.unwrap_or(DEFAULT_SIZE);
         self.anchors();
         if let (Some(level), true) = (fl.heading, self.bookmarks) {
@@ -1012,6 +1066,10 @@ impl<'a> Conv<'a> {
         if let Some(level) = fl.heading {
             self.doc.heading_last(level).map_err(|e| core(line, "heading", e))?;
         }
+        let style = self.text_style(st, size);
+        if style != TextStyle::default() {
+            self.doc.style_last(style).map_err(|e| core(line, "text style", e))?;
+        }
         self.link(link)
     }
 
@@ -1039,7 +1097,7 @@ impl<'a> Conv<'a> {
         let known = structural
             || matches!(
                 name,
-                "div" | "blockquote" | "b" | "strong" | "i" | "em" | "span" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "ul" | "ol" | "hr" | "table"
+                "div" | "blockquote" | "b" | "strong" | "i" | "em" | "span" | "center" | "u" | "ins" | "s" | "strike" | "del" | "var" | "cite" | "dfn" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "ul" | "ol" | "hr" | "table"
             );
         if known && !structural && !fl.blocks {
             let container = &tree.nodes[n.parent];
@@ -1047,7 +1105,9 @@ impl<'a> Conv<'a> {
         }
         let inside = |ok_parent: &dyn Fn(&Node) -> bool| ok_parent(&tree.nodes[n.parent]);
         match name {
-            "div" | "blockquote" | "b" | "strong" | "i" | "em" | "span" => self.container(idx, st, Flow::flow(n.line)),
+            "div" | "blockquote" | "b" | "strong" | "i" | "em" | "span" | "center" | "u" | "ins" | "s" | "strike" | "del" | "var" | "cite" | "dfn" => {
+                self.container(idx, st, Flow::flow(n.line))
+            }
             "p" => self.container(idx, st, Flow::para(n.line)),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = n.name.as_bytes()[1] - b'0';
@@ -1344,10 +1404,10 @@ impl<'a> Conv<'a> {
         if st.bold == Some(true) {
             return err(line, "a table cannot be bold as a whole: its header cells are drawn bold and its body cells regular; use font-weight: normal on the table");
         }
-        match self.face(st, line)? {
+        match self.face(st, false, line)? {
             FontRef::Custom(f) => Ok(Some(f)),
             FontRef::Standard(Font::Helvetica) => Ok(None),
-            FontRef::Standard(_) => err(line, "a table is drawn in Helvetica or an added font; Courier is not available for tables"),
+            FontRef::Standard(_) => err(line, "a table is drawn in Helvetica or an added font; Courier and Times are not available for tables"),
         }
     }
 

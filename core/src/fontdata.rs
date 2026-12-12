@@ -9,7 +9,7 @@ pub struct Metrics {
     pub ascent: i32,
     pub descent: i32,
     pub cap_height: i32,
-    pub italic_angle: i32,
+    pub italic_angle: f32,
     pub stem_v: i32,
 }
 
@@ -33,7 +33,7 @@ pub static HELVETICA: Metrics = Metrics {
         556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
     ],
     bbox: [-166, -225, 1000, 931], ascent: 718, descent: -207,
-    cap_height: 718, italic_angle: 0, stem_v: 88,
+    cap_height: 718, italic_angle: 0.0, stem_v: 88,
 };
 
 pub static HELVETICA_BOLD: Metrics = Metrics {
@@ -56,7 +56,7 @@ pub static HELVETICA_BOLD: Metrics = Metrics {
         611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
     ],
     bbox: [-170, -228, 1003, 962], ascent: 718, descent: -207,
-    cap_height: 718, italic_angle: 0, stem_v: 140,
+    cap_height: 718, italic_angle: 0.0, stem_v: 140,
 };
 
 pub static COURIER: Metrics = Metrics {
@@ -79,7 +79,7 @@ pub static COURIER: Metrics = Metrics {
         600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600,
     ],
     bbox: [-23, -250, 715, 805], ascent: 629, descent: -157,
-    cap_height: 562, italic_angle: 0, stem_v: 51,
+    cap_height: 562, italic_angle: 0.0, stem_v: 51,
 };
 
 pub static COURIER_BOLD: Metrics = Metrics {
@@ -102,10 +102,9 @@ pub static COURIER_BOLD: Metrics = Metrics {
         600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600,
     ],
     bbox: [-113, -250, 749, 801], ascent: 629, descent: -157,
-    cap_height: 562, italic_angle: 0, stem_v: 106,
+    cap_height: 562, italic_angle: 0.0, stem_v: 106,
 };
 
-#[allow(dead_code)] // not used by lib.rs yet; wiring its Font variant drops this
 pub static HELVETICA_OBLIQUE: Metrics = Metrics {
     widths: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -126,10 +125,9 @@ pub static HELVETICA_OBLIQUE: Metrics = Metrics {
         556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
     ],
     bbox: [-170, -225, 1116, 931], ascent: 718, descent: -207,
-    cap_height: 718, italic_angle: -12, stem_v: 88,
+    cap_height: 718, italic_angle: -12.0, stem_v: 88,
 };
 
-#[allow(dead_code)] // not used by lib.rs yet; wiring its Font variant drops this
 pub static HELVETICA_BOLD_OBLIQUE: Metrics = Metrics {
     widths: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -150,10 +148,9 @@ pub static HELVETICA_BOLD_OBLIQUE: Metrics = Metrics {
         611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
     ],
     bbox: [-174, -228, 1114, 962], ascent: 718, descent: -207,
-    cap_height: 718, italic_angle: -12, stem_v: 140,
+    cap_height: 718, italic_angle: -12.0, stem_v: 140,
 };
 
-#[allow(dead_code)] // not used by lib.rs yet; wiring its Font variant drops this
 pub static COURIER_OBLIQUE: Metrics = Metrics {
     widths: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -174,10 +171,9 @@ pub static COURIER_OBLIQUE: Metrics = Metrics {
         600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600,
     ],
     bbox: [-27, -250, 849, 805], ascent: 629, descent: -157,
-    cap_height: 562, italic_angle: -12, stem_v: 51,
+    cap_height: 562, italic_angle: -12.0, stem_v: 51,
 };
 
-#[allow(dead_code)] // not used by lib.rs yet; wiring its Font variant drops this
 pub static COURIER_BOLD_OBLIQUE: Metrics = Metrics {
     widths: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -198,10 +194,9 @@ pub static COURIER_BOLD_OBLIQUE: Metrics = Metrics {
         600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600,
     ],
     bbox: [-57, -250, 869, 801], ascent: 629, descent: -157,
-    cap_height: 562, italic_angle: -12, stem_v: 106,
+    cap_height: 562, italic_angle: -12.0, stem_v: 106,
 };
 
-#[allow(dead_code)] // not used by lib.rs yet; wiring its Font variant drops this
 pub static TIMES_ROMAN: Metrics = Metrics {
     widths: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -222,10 +217,9 @@ pub static TIMES_ROMAN: Metrics = Metrics {
         500, 500, 500, 500, 500, 500, 500, 564, 500, 500, 500, 500, 500, 500, 500, 500,
     ],
     bbox: [-168, -218, 1000, 898], ascent: 683, descent: -217,
-    cap_height: 662, italic_angle: 0, stem_v: 84,
+    cap_height: 662, italic_angle: 0.0, stem_v: 84,
 };
 
-#[allow(dead_code)] // not used by lib.rs yet; wiring its Font variant drops this
 pub static TIMES_BOLD: Metrics = Metrics {
     widths: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -246,10 +240,9 @@ pub static TIMES_BOLD: Metrics = Metrics {
         500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 500, 556, 500,
     ],
     bbox: [-168, -218, 1000, 935], ascent: 683, descent: -217,
-    cap_height: 676, italic_angle: 0, stem_v: 139,
+    cap_height: 676, italic_angle: 0.0, stem_v: 139,
 };
 
-#[allow(dead_code)] // not used by lib.rs yet; wiring its Font variant drops this
 pub static TIMES_ITALIC: Metrics = Metrics {
     widths: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -270,10 +263,9 @@ pub static TIMES_ITALIC: Metrics = Metrics {
         500, 500, 500, 500, 500, 500, 500, 675, 500, 500, 500, 500, 500, 444, 500, 444,
     ],
     bbox: [-169, -217, 1010, 883], ascent: 683, descent: -217,
-    cap_height: 653, italic_angle: -16, stem_v: 76,
+    cap_height: 653, italic_angle: -15.5, stem_v: 76,
 };
 
-#[allow(dead_code)] // not used by lib.rs yet; wiring its Font variant drops this
 pub static TIMES_BOLD_ITALIC: Metrics = Metrics {
     widths: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -294,5 +286,5 @@ pub static TIMES_BOLD_ITALIC: Metrics = Metrics {
         500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 444, 500, 444,
     ],
     bbox: [-200, -218, 996, 921], ascent: 683, descent: -217,
-    cap_height: 669, italic_angle: -15, stem_v: 121,
+    cap_height: 669, italic_angle: -15.0, stem_v: 121,
 };

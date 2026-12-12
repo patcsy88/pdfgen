@@ -9,7 +9,7 @@
 //! - Panics never cross the boundary; they become `PDFGEN_ERR_PANIC`.
 
 use pdfgen_core::{
-    AnnotKind, Block, Document, Encryption, EncryptionLevel, Error, Field, FieldKind, Font, FontId, FontRef, HeaderFooter, HtmlOptions, Image, Link, PdfaLevel, PdfuaLevel, Permissions, Svg,
+    AnnotKind, Block, ButtonAction, Document, Encryption, EncryptionLevel, Error, Field, FieldKind, Font, FontId, FontRef, HeaderFooter, HtmlOptions, Image, Link, PdfaLevel, PdfuaLevel, Permissions, Svg,
     Table, Timestamp, MAX_BOOKMARK_LEVEL, MAX_PASSWORD_BYTES,
 };
 use std::borrow::Cow;
@@ -93,6 +93,13 @@ pub const PDFGEN_ANNOT_NOTE: i32 = 3;
 pub const PDFGEN_FIELD_FLAG_REQUIRED: i32 = 1;
 pub const PDFGEN_FIELD_FLAG_READONLY: i32 = 2;
 pub const PDFGEN_FIELD_FLAG_MULTILINE: i32 = 4;
+pub const PDFGEN_FIELD_FLAG_MULTISELECT: i32 = 8;
+
+/// Actions for `pdfgen_doc_add_push_button`.
+pub const PDFGEN_BUTTON_NONE: i32 = 0;
+pub const PDFGEN_BUTTON_SUBMIT: i32 = 1;
+pub const PDFGEN_BUTTON_RESET: i32 = 2;
+pub const PDFGEN_BUTTON_URI: i32 = 3;
 
 /// Flags for `pdfgen_doc_add_html`.
 pub const PDFGEN_HTML_BOOKMARKS: i32 = 1;
@@ -648,13 +655,13 @@ pub unsafe extern "C" fn pdfgen_doc_annotate_last(doc: *mut PdfgenDoc, kind: i32
 }
 
 /// Checks a field size argument and the flags. The limits of the sizes are checked by `pdfgen_doc_render`.
-fn check_field_args(width_pt: f32, height_pt: f32, flags: i32, multiline_ok: bool) -> Result<(), i32> {
+fn check_field_args(width_pt: f32, height_pt: f32, flags: i32, extra: i32) -> Result<(), i32> {
     if !(width_pt.is_finite() && width_pt > 0.0 && height_pt.is_finite() && height_pt > 0.0) {
         return Err(fail(PDFGEN_ERR_ARG, "field size must be positive and finite"));
     }
-    let known = PDFGEN_FIELD_FLAG_REQUIRED | PDFGEN_FIELD_FLAG_READONLY | if multiline_ok { PDFGEN_FIELD_FLAG_MULTILINE } else { 0 };
+    let known = PDFGEN_FIELD_FLAG_REQUIRED | PDFGEN_FIELD_FLAG_READONLY | extra;
     if flags & !known != 0 {
-        return Err(fail(PDFGEN_ERR_ARG, if multiline_ok { "unknown field flag" } else { "unknown field flag (multiline is for text fields only)" }));
+        return Err(fail(PDFGEN_ERR_ARG, "unknown field flag (MULTILINE is for text fields only, MULTISELECT for list boxes only)"));
     }
     Ok(())
 }
@@ -700,7 +707,7 @@ pub unsafe extern "C" fn pdfgen_doc_add_text_field(
         let name = tri!(cstr(name));
         let value = tri!(opt_cstr(value)).unwrap_or("");
         let tooltip = tri!(opt_cstr(tooltip));
-        tri!(check_field_args(width_pt, height_pt, flags, true));
+        tri!(check_field_args(width_pt, height_pt, flags, PDFGEN_FIELD_FLAG_MULTILINE));
         let kind = FieldKind::Text { value: value.to_owned(), multiline: flags & PDFGEN_FIELD_FLAG_MULTILINE != 0 };
         push_field(doc, name, kind, width_pt, height_pt, flags, tooltip)
     })
@@ -723,7 +730,7 @@ pub unsafe extern "C" fn pdfgen_doc_add_checkbox(
         let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
         let name = tri!(cstr(name));
         let tooltip = tri!(opt_cstr(tooltip));
-        tri!(check_field_args(size_pt, size_pt, flags, false));
+        tri!(check_field_args(size_pt, size_pt, flags, 0));
         push_field(doc, name, FieldKind::Checkbox { checked: checked != 0 }, size_pt, size_pt, flags, tooltip)
     })
 }
@@ -749,7 +756,7 @@ pub unsafe extern "C" fn pdfgen_doc_add_radio(
         let group = tri!(cstr(group));
         let export = tri!(cstr(export_value));
         let tooltip = tri!(opt_cstr(tooltip));
-        tri!(check_field_args(size_pt, size_pt, flags, false));
+        tri!(check_field_args(size_pt, size_pt, flags, 0));
         let kind = FieldKind::Radio { group: group.to_owned(), export: export.to_owned(), selected: selected != 0 };
         push_field(doc, group, kind, size_pt, size_pt, flags, tooltip)
     })
@@ -786,8 +793,114 @@ pub unsafe extern "C" fn pdfgen_doc_add_dropdown(
                 Err(_) => return fail(PDFGEN_ERR_ARG, "selected must be -1 or an option index"),
             },
         };
-        tri!(check_field_args(width_pt, height_pt, flags, false));
+        tri!(check_field_args(width_pt, height_pt, flags, 0));
         push_field(doc, name, FieldKind::Dropdown { options, selected }, width_pt, height_pt, flags, tooltip)
+    })
+}
+
+/// Adds a list box as a block. `options` points to `n` NUL-terminated strings; `selected` points to `n_selected`
+/// option indexes (NULL only if `n_selected` is 0; a negative index is `PDFGEN_ERR_ARG`, an index past the options,
+/// a repeated one, or several without `PDFGEN_FIELD_FLAG_MULTISELECT` is checked by `pdfgen_doc_render`).
+///
+/// # Safety
+/// `doc` valid handle; `name` valid NUL-terminated string; `options` points to `n` valid NUL-terminated strings
+/// (may be NULL when `n` is 0); `selected` points to `n_selected` readable `int32_t` (may be NULL when
+/// `n_selected` is 0); `tooltip` NULL or a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_add_listbox(
+    doc: *mut PdfgenDoc,
+    name: *const c_char,
+    options: *const *const c_char,
+    n: usize,
+    selected: *const i32,
+    n_selected: usize,
+    width_pt: f32,
+    height_pt: f32,
+    flags: i32,
+    tooltip: *const c_char,
+) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let name = tri!(cstr(name));
+        let options = tri!(cells(options, n));
+        if selected.is_null() && n_selected != 0 {
+            return fail(PDFGEN_ERR_NULL, "null selected pointer");
+        }
+        if n_selected > isize::MAX as usize / std::mem::size_of::<i32>() {
+            return fail(PDFGEN_ERR_ARG, "the selected count is larger than any array can be");
+        }
+        let tooltip = tri!(opt_cstr(tooltip));
+        let mut idx = Vec::with_capacity(n_selected);
+        for k in 0..n_selected {
+            match usize::try_from(*selected.add(k)) {
+                Ok(i) => idx.push(i),
+                Err(_) => return fail(PDFGEN_ERR_ARG, "a selected index is negative"),
+            }
+        }
+        tri!(check_field_args(width_pt, height_pt, flags, PDFGEN_FIELD_FLAG_MULTISELECT));
+        let multi_select = flags & PDFGEN_FIELD_FLAG_MULTISELECT != 0;
+        push_field(doc, name, FieldKind::ListBox { options, selected: idx, multi_select }, width_pt, height_pt, flags, tooltip)
+    })
+}
+
+/// Adds a push button as a block. `action` is a `PDFGEN_BUTTON_*` id; `target` is the address of `PDFGEN_BUTTON_SUBMIT`
+/// and `PDFGEN_BUTTON_URI` (required, NULL is `PDFGEN_ERR_NULL`) and must be NULL for `PDFGEN_BUTTON_NONE` and
+/// `PDFGEN_BUTTON_RESET` (`PDFGEN_ERR_ARG` otherwise). The field rules are checked by `pdfgen_doc_render`.
+///
+/// # Safety
+/// `doc` valid handle; `name` and `caption` valid NUL-terminated strings; `target` and `tooltip` NULL or valid
+/// NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_add_push_button(
+    doc: *mut PdfgenDoc,
+    name: *const c_char,
+    caption: *const c_char,
+    action: i32,
+    target: *const c_char,
+    width_pt: f32,
+    height_pt: f32,
+    flags: i32,
+    tooltip: *const c_char,
+) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let name = tri!(cstr(name));
+        let caption = tri!(cstr(caption));
+        let target = tri!(opt_cstr(target));
+        let tooltip = tri!(opt_cstr(tooltip));
+        let action = match (action, target) {
+            (PDFGEN_BUTTON_NONE, None) => ButtonAction::None,
+            (PDFGEN_BUTTON_RESET, None) => ButtonAction::Reset,
+            (PDFGEN_BUTTON_NONE | PDFGEN_BUTTON_RESET, Some(_)) => return fail(PDFGEN_ERR_ARG, "target must be NULL for the actions NONE and RESET"),
+            (PDFGEN_BUTTON_SUBMIT, Some(t)) => ButtonAction::Submit { url: t.to_owned() },
+            (PDFGEN_BUTTON_URI, Some(t)) => ButtonAction::Uri { uri: t.to_owned() },
+            (PDFGEN_BUTTON_SUBMIT | PDFGEN_BUTTON_URI, None) => return fail(PDFGEN_ERR_NULL, "null target for the actions SUBMIT and URI"),
+            _ => return fail(PDFGEN_ERR_ARG, "unknown button action id"),
+        };
+        tri!(check_field_args(width_pt, height_pt, flags, 0));
+        push_field(doc, name, FieldKind::PushButton { caption: caption.to_owned(), action }, width_pt, height_pt, flags, tooltip)
+    })
+}
+
+/// Adds an unsigned signature field as a block: a placeholder that a viewer or an external signing tool fills in.
+///
+/// # Safety
+/// `doc` valid handle; `name` valid NUL-terminated string; `tooltip` NULL or a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn pdfgen_doc_add_signature_field(
+    doc: *mut PdfgenDoc,
+    name: *const c_char,
+    width_pt: f32,
+    height_pt: f32,
+    flags: i32,
+    tooltip: *const c_char,
+) -> i32 {
+    guard(|| {
+        let doc = tri!(doc.as_mut().ok_or_else(|| fail(PDFGEN_ERR_NULL, "null doc")));
+        let name = tri!(cstr(name));
+        let tooltip = tri!(opt_cstr(tooltip));
+        tri!(check_field_args(width_pt, height_pt, flags, 0));
+        push_field(doc, name, FieldKind::Signature, width_pt, height_pt, flags, tooltip)
     })
 }
 

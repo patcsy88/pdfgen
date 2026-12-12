@@ -4,7 +4,7 @@
 
 use lopdf::{Dictionary, Object, ObjectId};
 use pdfgen_core::{
-    AnnotKind, Document, Error, Field, FieldKind, Font, FontId, Image, Limits, Link, Metadata, PdfaLevel, PdfuaLevel, MAX_DROPDOWN_OPTIONS,
+    AnnotKind, ButtonAction, Document, Encryption, Error, Field, FieldKind, Font, FontId, Image, Limits, Link, Metadata, PdfaLevel, Permissions, PdfuaLevel, MAX_DROPDOWN_OPTIONS,
     MAX_FIELD_NAME_BYTES, MAX_FIELD_VALUE_BYTES, MAX_RADIO_BUTTONS, MAX_TOOLTIP_BYTES,
 };
 use std::collections::BTreeSet;
@@ -1247,4 +1247,377 @@ fn nothing_in_the_sample_is_unreached_by_the_checker() {
     // The merged-model rule must not hide an object from the walk: every object is reached.
     let errs = common::arlington_errors(&sample().render().unwrap());
     assert!(errs.iter().all(|e| !e.contains("not reachable")), "{errs:?}");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// List box, push button, signature field
+// ---------------------------------------------------------------------------------------------------------
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+fn listbox(name: &str, options: &[&str], selected: &[usize], multi_select: bool) -> Field {
+    field(name, FieldKind::ListBox { options: strs(options), selected: selected.to_vec(), multi_select }, 150.0, 60.0)
+}
+
+fn button(name: &str, caption: &str, action: ButtonAction) -> Field {
+    field(name, FieldKind::PushButton { caption: caption.into(), action }, 120.0, 24.0)
+}
+
+fn signature(name: &str) -> Field {
+    field(name, FieldKind::Signature, 200.0, 50.0)
+}
+
+/// One of every new kind, in this order: single list box, multi-select list box, four buttons, signature.
+fn new_kind_fields() -> Vec<Field> {
+    vec![
+        Field { tooltip: Some("Pick a size".into()), ..listbox("size", &["S", "M", "L", "XL"], &[1], false) },
+        Field { required: true, ..listbox("extras", &["Gift wrap", "Card", "Rush", "Insure"], &[2, 0], true) },
+        button("send", "Send (now)", ButtonAction::Submit { url: "https://example.com/form?a=1&b=2".into() }),
+        button("clear", "Clear", ButtonAction::Reset),
+        button("help", "Help", ButtonAction::Uri { uri: "https://example.com/help".into() }),
+        Field { read_only: true, ..button("noop", "Nothing", ButtonAction::None) },
+        Field { required: true, tooltip: Some("Sign here".into()), ..signature("sig") },
+    ]
+}
+
+fn new_kinds() -> Document {
+    let mut d = Document::new();
+    d.add_text("Order form", Font::Helvetica, 12.0);
+    for f in new_kind_fields() {
+        d.add_field(f);
+    }
+    d
+}
+
+/// Content-stream conformance and `qpdf --check`. The Arlington models of a push button, a signature field, an
+/// action and `/MK` are not vendored (see `tests/arlington/SOURCE.txt`), so these files are not walked against them.
+fn check_new(name: &str, bytes: &[u8]) {
+    let errs = common::content::content_errors(bytes);
+    assert!(errs.is_empty(), "{name}: {errs:#?}");
+    common::qpdf_check(&format!("form_{name}"), bytes);
+}
+
+fn dict<'a>(d: &'a lopdf::Document, a: &'a Dictionary, k: &str) -> &'a Dictionary {
+    deref(d, a.get(k.as_bytes()).unwrap_or_else(|_| panic!("no /{k}"))).as_dict().unwrap()
+}
+
+#[test]
+fn the_new_kinds_are_valid_and_have_the_right_types_and_flags() {
+    let b = new_kinds().render().unwrap();
+    check_new("new_kinds", &b);
+    let d = load(&b);
+    let tops = top_fields(&d);
+    assert_eq!(tops.len(), 7);
+    let t = |n: usize| &tops[n].1;
+    // Single list box: a choice field, not a combo (bit 18), not multi-select (bit 22), top index 0, /V a string.
+    assert_eq!((nm(t(0), "FT"), int(t(0), "Ff")), ("Ch".into(), 0));
+    assert_eq!(s(t(0).get(b"T").unwrap()), b"size");
+    assert_eq!(t(0).get(b"Opt").unwrap().as_array().unwrap().iter().map(s).collect::<Vec<_>>(), [b"S".to_vec(), b"M".to_vec(), b"L".to_vec(), b"XL".to_vec()]);
+    assert_eq!(int(t(0), "TI"), 0);
+    assert_eq!(s(t(0).get(b"V").unwrap()), b"M");
+    assert_eq!(t(0).get(b"I").unwrap().as_array().unwrap().iter().map(|o| o.as_i64().unwrap()).collect::<Vec<_>>(), [1]);
+    assert_eq!(s(t(0).get(b"TU").unwrap()), b"Pick a size");
+    // Multi-select: bit 22 and required (bit 2), /I ascending, /V the matching strings.
+    assert_eq!((nm(t(1), "FT"), int(t(1), "Ff")), ("Ch".into(), (1 << 21) | 2));
+    assert_eq!(t(1).get(b"I").unwrap().as_array().unwrap().iter().map(|o| o.as_i64().unwrap()).collect::<Vec<_>>(), [0, 2]);
+    assert_eq!(t(1).get(b"V").unwrap().as_array().unwrap().iter().map(s).collect::<Vec<_>>(), [b"Gift wrap".to_vec(), b"Rush".to_vec()]);
+    // Push buttons: /Btn with the pushbutton bit (17), caption in /MK.
+    for (n, caption) in [(2, "Send (now)"), (3, "Clear"), (4, "Help"), (5, "Nothing")] {
+        assert_eq!(nm(t(n), "FT"), "Btn");
+        assert_eq!(int(t(n), "Ff") & (1 << 16), 1 << 16, "pushbutton flag of field {n}");
+        assert_eq!(int(t(n), "Ff") & !(1 << 16), if n == 5 { 1 } else { 0 });
+        assert_eq!(s(dict(&d, t(n), "MK").get(b"CA").unwrap()), caption.as_bytes());
+        assert!(t(n).get(b"V").is_err());
+    }
+    // Actions.
+    let send = dict(&d, t(2), "A");
+    assert_eq!(nm(send, "S"), "SubmitForm");
+    let target = dict(&d, send, "F");
+    assert_eq!(nm(target, "FS"), "URL");
+    assert_eq!(s(target.get(b"F").unwrap()), b"https://example.com/form?a=1&b=2");
+    assert_eq!(int(send, "Flags"), 4, "ExportFormat: HTML form encoding");
+    assert_eq!(nm(dict(&d, t(3), "A"), "S"), "ResetForm");
+    let uri = dict(&d, t(4), "A");
+    assert_eq!((nm(uri, "S"), s(uri.get(b"URI").unwrap())), ("URI".into(), b"https://example.com/help".to_vec()));
+    assert!(t(5).get(b"A").is_err());
+    // Signature: /Sig, unsigned, with an appearance, and the form has no /SigFlags.
+    assert_eq!((nm(t(6), "FT"), int(t(6), "Ff")), ("Sig".into(), 2));
+    assert!(t(6).get(b"V").is_err() && t(6).get(b"Lock").is_err() && t(6).get(b"SV").is_err());
+    assert!(acroform(&d).get(b"SigFlags").is_err());
+    assert_eq!(s(t(6).get(b"TU").unwrap()), b"Sign here");
+    // Placed like an image: left margin, going down, 8 pt apart (the 12 pt text line sits above).
+    let r = rect(&d, t(6));
+    assert!(near(r[0], 50.0) && near(r[2] - r[0], 200.0) && near(r[3] - r[1], 50.0), "{r:?}");
+    let r5 = rect(&d, t(5));
+    assert!(near(r5[1] - 8.0, r[3]), "{r5:?} {r:?}");
+    // Every widget has an appearance stream with a BBox of its size.
+    for (id, w) in page_annots(&d, 1) {
+        let ap = deref(&d, dict(&d, &w, "AP").get(b"N").unwrap()).as_stream().unwrap_or_else(|_| panic!("{id:?} has no appearance"));
+        let rr = rect(&d, &w);
+        assert_eq!(nums(&d, ap.dict.get(b"BBox").unwrap()), [0.0, 0.0, rr[2] - rr[0], rr[3] - rr[1]]);
+    }
+}
+
+#[test]
+fn a_selection_round_trips_through_qpdf() {
+    let b = new_kinds().render().unwrap();
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/test-pdfs/form_new_kinds_json.pdf");
+    std::fs::write(&path, &b).unwrap();
+    let out = Command::new("qpdf").args(["--json", "--json-key=acroform", path.to_str().unwrap()]).output().expect("qpdf must be installed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let j = String::from_utf8_lossy(&out.stdout).into_owned();
+    let compact: String = j.chars().filter(|c| !c.is_whitespace()).collect();
+    for want in [
+        r#""fullname":"size""#,
+        r#""fullname":"extras""#,
+        r#""fullname":"send""#,
+        r#""fullname":"sig""#,
+        r#""ispushbutton":true"#,
+        r#""choices":["S","M","L","XL"]"#,
+        r#""value":"u:M""#,
+    ] {
+        assert!(compact.contains(want), "qpdf does not report {want}:\n{j}");
+    }
+    assert_eq!(compact.matches(r#""fieldtype":"/Ch""#).count(), 2);
+    assert_eq!(compact.matches(r#""fieldtype":"/Btn""#).count(), 4);
+    assert_eq!(compact.matches(r#""fieldtype":"/Sig""#).count(), 1);
+}
+
+#[test]
+fn no_script_is_ever_written() {
+    let mut everything = new_kinds();
+    everything.add_field(button("js", "javascript:alert(1)", ButtonAction::Uri { uri: "https://example.com/".into() }));
+    let b = everything.render().unwrap();
+    let t = String::from_utf8_lossy(&b);
+    for k in ["/JavaScript", "/JS", "/AA", "/Launch", "/ImportData", "/Rendition", "/GoToR"] {
+        assert!(!t.contains(k), "{k}");
+    }
+    let d = load(&b);
+    let mut subtypes = BTreeSet::new();
+    for (_, o) in &d.objects {
+        if let Ok(a) = o.as_dict().and_then(|x| x.get(b"A")).and_then(|a| a.as_dict()) {
+            subtypes.insert(nm(a, "S"));
+        }
+    }
+    assert_eq!(subtypes, BTreeSet::from(["SubmitForm".to_string(), "ResetForm".to_string(), "URI".to_string()]));
+}
+
+#[test]
+fn hostile_and_invalid_input_is_refused_with_a_bad_field_error() {
+    let many: Vec<String> = (0..257).map(|i| format!("o{i}")).collect();
+    let long_url = format!("https://example.com/{}", "a".repeat(2048));
+    let cases: Vec<(Field, &str)> = vec![
+        (button("b", "Go", ButtonAction::Uri { uri: "javascript:alert(1)".into() }), "scheme"),
+        (button("b", "Go", ButtonAction::Uri { uri: "JavaScript:alert(1)".into() }), "scheme"),
+        (button("b", "Go", ButtonAction::Uri { uri: "file:///etc/passwd".into() }), "scheme"),
+        (button("b", "Go", ButtonAction::Uri { uri: "data:text/html;base64,AAAA".into() }), "scheme"),
+        (button("b", "Go", ButtonAction::Uri { uri: "https://example.com/a b".into() }), "0x20"),
+        (button("b", "Go", ButtonAction::Uri { uri: "https://example.com/\u{e9}".into() }), "byte"),
+        (button("b", "Go", ButtonAction::Uri { uri: String::new() }), "bytes"),
+        (button("b", "Go", ButtonAction::Uri { uri: "https:".into() }), "nothing after"),
+        (button("b", "Go", ButtonAction::Submit { url: "javascript:alert(1)".into() }), "scheme"),
+        (button("b", "Go", ButtonAction::Submit { url: "file:///etc/passwd".into() }), "scheme"),
+        (button("b", "Go", ButtonAction::Submit { url: "mailto:a@example.com".into() }), "http or https"),
+        (button("b", "Go", ButtonAction::Submit { url: "ftp://example.com/".into() }), "scheme"),
+        (button("b", "Go", ButtonAction::Submit { url: long_url }), "bytes"),
+        (button("b", "Go\nnow", ButtonAction::None), "U+000A"),
+        (button("b", "Go\tnow", ButtonAction::None), "U+0009"),
+        (button("b", "Go\u{0}", ButtonAction::None), "U+0000"),
+        (button("b", "Go\u{7f}", ButtonAction::None), "U+007F"),
+        (button("b", "", ButtonAction::None), "caption"),
+        (button("b", "   ", ButtonAction::None), "blank"),
+        (button("b", &"x".repeat(129), ButtonAction::None), "caption"),
+        (field("l", FieldKind::ListBox { options: many, selected: vec![], multi_select: false }, 100.0, 50.0), "257 options"),
+        (field("l", FieldKind::ListBox { options: vec![], selected: vec![], multi_select: false }, 100.0, 50.0), "0 options"),
+        (field("l", FieldKind::ListBox { options: vec!["a".into(), "a".into()], selected: vec![], multi_select: false }, 100.0, 50.0), "repeats"),
+        (field("l", FieldKind::ListBox { options: vec!["a\nb".into()], selected: vec![], multi_select: false }, 100.0, 50.0), "U+000A"),
+        (listbox("l", &["a", "b", "c"], &[1, 1], true), "twice"),
+        (listbox("l", &["a", "b", "c"], &[0, 1, 2, 0], true), "repeated"),
+        (listbox("l", &["a", "b", "c"], &[3], true), "out of range"),
+        (listbox("l", &["a", "b", "c"], &[usize::MAX], false), "out of range"),
+        (listbox("l", &["a", "b", "c"], &[0, 1], false), "not multi-select"),
+        (Field { width: 7.0, ..signature("s") }, "width"),
+        (Field { height: 701.0, ..signature("s") }, "height"),
+        (Field { tooltip: Some(String::new()), ..signature("s") }, "tooltip"),
+        (signature("a.b"), "name"),
+        (signature(""), "name"),
+    ];
+    for (f, want) in cases {
+        let what = format!("{:?}", f.kind);
+        let m = bad(&doc(vec![f]));
+        assert!(m.contains("block 0") && m.contains(want), "{what}: {m}");
+    }
+    // A name shared by a signature field and a text field, in either order, or by a button and a radio group.
+    for (a, b) in [(signature("x"), text("x", "")), (text("x", ""), signature("x")), (button("x", "Go", ButtonAction::None), listbox("x", &["a"], &[], false))] {
+        let m = bad(&doc(vec![a, b]));
+        assert!(m.contains("block 1") && m.contains("used by another field"), "{m}");
+    }
+    let m = bad(&doc(vec![radio("x", "a", false), signature("x")]));
+    assert!(m.contains("radio group"), "{m}");
+    // A mailto address is a valid Uri action, as it is a valid link target.
+    doc(vec![button("b", "Mail", ButtonAction::Uri { uri: "mailto:a@example.com".into() })]).render().unwrap();
+    // The limits themselves are valid.
+    let max: Vec<String> = (0..256).map(|i| format!("{i:0>256}")).collect();
+    let all: Vec<usize> = (0..256).collect();
+    doc(vec![field("l", FieldKind::ListBox { options: max, selected: all, multi_select: true }, 400.0, 600.0)]).render().unwrap();
+    doc(vec![button("b", &"x".repeat(128), ButtonAction::Submit { url: format!("https://e.com/{}", "a".repeat(2048 - 14)) })]).render().unwrap();
+}
+
+#[test]
+fn a_caption_outside_winansi_is_drawn_as_a_question_mark() {
+    let b = doc(vec![button("b", "OK \u{4e2d}\u{20ac}", ButtonAction::None)]).render().unwrap();
+    let d = load(&b);
+    let (_, f) = &top_fields(&d)[0];
+    let ap = deref(&d, dict(&d, f, "AP").get(b"N").unwrap());
+    let content = stream_text(&d, ap);
+    assert!(content.contains("(OK ??) Tj"), "{content}");
+}
+
+#[test]
+fn a_push_button_shows_its_caption_and_a_list_box_highlights_its_selection() {
+    let b = doc(vec![
+        field("ok", FieldKind::PushButton { caption: "OK".into(), action: ButtonAction::None }, 120.0, 24.0),
+        listbox("l", &["ABC", "DEF", "GHI", "JKL", "MNO"], &[1], false),
+        listbox("none", &["ABC", "DEF"], &[], false),
+    ])
+    .render()
+    .unwrap();
+    let Some(r) = gs::render(&b, "form_px_new_kinds") else { return };
+    // Button: x 50..170, pixel rows 50..74. Grey face, centred dark caption of about 17 pt.
+    let face = r.px(60, 62);
+    assert!(face[0] > 170 && face[0] < 210 && face[0] == face[1] && face[1] == face[2], "{face:?}");
+    assert_eq!(dark_count(&r, 54, 54, 94, 70), 0, "nothing left of the caption");
+    assert_eq!(dark_count(&r, 126, 54, 166, 70), 0, "nothing right of it");
+    let cols: Vec<usize> = (94..126).filter(|&x| dark_count(&r, x, 54, x + 1, 70) > 0).collect();
+    assert!(dark_count(&r, 94, 54, 126, 70) >= 15, "the caption has ink");
+    let (lo, hi) = (*cols.first().unwrap(), *cols.last().unwrap());
+    assert!(((lo + hi) as f32 / 2.0 - 110.0).abs() < 4.0, "centred: {lo}..{hi}");
+    // List box: x 50..200, rows 82..142 (8 pt below the button). Row k of the 4 that fit is 14 pt: row 1 is 97..111.
+    let hl = r.px(190, 104);
+    assert!(hl[2] > 230 && hl[0] < 170 && hl[1] > 170, "the selected row is blue: {hl:?}");
+    assert_eq!(r.px(190, 90), [255, 255, 255], "the first row is not");
+    assert_eq!(r.px(190, 118), [255, 255, 255], "nor the third");
+    assert!(dark_count(&r, 53, 98, 80, 110) >= 10, "the selected option's text is drawn on it");
+    assert!(dark_count(&r, 53, 84, 80, 96) >= 10, "and the others'");
+    // The empty selection: no band anywhere in the second list box (rows 150..210).
+    assert!((153..207).all(|y| r.px(190, y) == [255, 255, 255]), "nothing is highlighted");
+}
+
+#[test]
+fn a_signature_field_is_an_empty_dashed_box() {
+    let b = doc(vec![signature("sig")]).render().unwrap();
+    let d = load(&b);
+    let (_, f) = &top_fields(&d)[0];
+    let ap = deref(&d, dict(&d, f, "AP").get(b"N").unwrap());
+    let st = ap.as_stream().unwrap();
+    assert!(st.dict.get(b"Resources").unwrap().as_dict().unwrap().is_empty(), "it draws no text, so it names no font");
+    let Some(r) = gs::render(&b, "form_px_signature") else { return };
+    // Box x 50..250, rows 50..100: ink on the border, white inside, and the border is dashed (gaps).
+    let top: Vec<bool> = (52..248).map(|x| r.ink(x, 50)).collect();
+    assert!(top.iter().any(|&b| b) && top.iter().any(|&b| !b), "a dashed top edge");
+    assert!((52..98).all(|y| (52..248).all(|x| r.px(x, y) == [255, 255, 255])), "empty inside");
+}
+
+#[test]
+fn a_document_with_every_kind_of_field_is_valid() {
+    let mut d = sample();
+    for f in new_kind_fields() {
+        d.add_field(f);
+    }
+    check_new("every_kind", &d.render().unwrap());
+}
+
+#[test]
+fn the_new_kinds_in_encrypted_files_are_encrypted_and_decrypt_to_the_same_form() {
+    let mut d = new_kinds();
+    d.set_encryption(Some(Encryption::new("secret", "owner", Permissions::ALL))).unwrap();
+    let b = d.render().unwrap();
+    let t = String::from_utf8_lossy(&b);
+    for clear in ["https://example.com/help", "Send (now)", "Gift wrap", "Sign here", "ResetForm"] {
+        assert!(!t.contains(clear) || clear == "ResetForm", "{clear} is in the clear");
+    }
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/test-pdfs");
+    let (enc, dec) = (dir.join("form_new_kinds_enc.pdf"), dir.join("form_new_kinds_dec.pdf"));
+    std::fs::write(&enc, &b).unwrap();
+    let r = Command::new("qpdf").args(["--check", "--password=secret", enc.to_str().unwrap()]).output().unwrap();
+    assert!(r.status.success(), "{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+    let r = Command::new("qpdf").args(["--decrypt", "--password=secret", enc.to_str().unwrap(), dec.to_str().unwrap()]).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let plain = load(&std::fs::read(&dec).unwrap());
+    let tops = top_fields(&plain);
+    assert_eq!(tops.len(), 7);
+    assert_eq!(s(tops[0].1.get(b"V").unwrap()), b"M");
+    assert_eq!(s(dict(&plain, &tops[2].1, "MK").get(b"CA").unwrap()), b"Send (now)");
+    assert_eq!(s(dict(&plain, dict(&plain, &tops[2].1, "A"), "F").get(b"F").unwrap()), b"https://example.com/form?a=1&b=2");
+    assert_eq!(nm(&tops[6].1, "FT"), "Sig");
+    // The appearance streams are encrypted too: the caption is not in the raw bytes, and decrypted it is.
+    let ap = deref(&plain, dict(&plain, &tops[2].1, "AP").get(b"N").unwrap());
+    assert!(stream_text(&plain, ap).contains("(Send \\(now\\)) Tj"));
+}
+
+#[test]
+fn the_new_kinds_in_pdf_ua_and_pdf_a_modes() {
+    // PDF/UA: a list box and a push button draw their text in the unembedded Helvetica: refused, like a text field.
+    for f in [tip(listbox("l", &["a"], &[], false)), tip(button("b", "Go", ButtonAction::Reset))] {
+        let (mut d, _) = ua();
+        d.add_field(tip(checkbox("ok", false)));
+        d.add_field(f);
+        let m = match d.render() {
+            Err(Error::BadPdfUa(m)) => m,
+            other => panic!("{:?}", other.map(|b| b.len())),
+        };
+        assert!(m.contains("block 1") && m.contains("Helvetica"), "{m}");
+        d.set_pdfua(None);
+        d.render().unwrap();
+    }
+    // An unsigned signature field draws no text, so it is allowed with a tooltip, and passes veraPDF and Arlington.
+    let (mut d, f) = ua();
+    d.add_text(TEXT, f, 12.0);
+    d.add_field(tip(signature("sig")));
+    let b = d.render().unwrap();
+    check_new("ua_signature", &b);
+    let failed = verapdf::validate(&b, "ua2", "form_ua_signature_ua2");
+    assert!(failed.is_empty(), "veraPDF ua2: {failed:#?}");
+    let doc = load(&b);
+    assert_eq!(common::objr_refs(&doc).iter().filter(|r| r.1 == "Form").count(), 1);
+    // Without a tooltip it is refused, like every field.
+    let (mut d, _) = ua();
+    d.add_field(signature("sig"));
+    match d.render() {
+        Err(Error::BadPdfUa(m)) => assert!(m.contains("block 0") && m.contains("tooltip"), "{m}"),
+        other => panic!("{:?}", other.map(|b| b.len())),
+    }
+    // PDF/A: every field is refused, the new kinds too.
+    let mut d = Document::new();
+    let f = d.add_font(FONT.to_vec()).unwrap();
+    d.set_pdfa(Some(PdfaLevel::A4));
+    d.add_text(TEXT, f, 12.0);
+    for fld in [listbox("l", &["a"], &[0], false), button("b", "Go", ButtonAction::None), signature("s")] {
+        let mut x = d.clone();
+        x.add_field(fld);
+        match x.render() {
+            Err(Error::BadPdfa(m)) => assert!(m.contains("block 1") && m.contains("field"), "{m}"),
+            other => panic!("{:?}", other.map(|b| b.len())),
+        }
+    }
+}
+
+#[test]
+fn the_new_kinds_count_toward_the_content_cap() {
+    let options: Vec<String> = (0..256).map(|i| format!("{i:0>256}")).collect();
+    let big = |n: usize| {
+        let mut d = Document::new();
+        for i in 0..n {
+            d.add_field(field(&format!("l{i}"), FieldKind::ListBox { options: options.clone(), selected: vec![1], multi_select: false }, 400.0, 600.0));
+        }
+        d
+    };
+    big(2).render().unwrap();
+    let mut capped = big(2);
+    let mut l = Limits::default();
+    l.max_content_bytes = 100_000;
+    capped.set_limits(l).unwrap();
+    assert!(matches!(capped.render(), Err(Error::TooLarge(_))), "the options of a list box count toward the cap");
 }

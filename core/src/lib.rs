@@ -2,7 +2,8 @@
 //! annotations (highlights, underlines, strike-outs and notes), interactive form fields, explicit page breaks, and an
 //! HTML/CSS front end (`Document::add_html`) that builds all of these blocks from a documented subset of HTML.
 //!
-//! Text uses the PDF base-14 faces Helvetica, Helvetica-Bold, Courier and Courier-Bold with WinAnsi encoding
+//! Text uses the twelve Latin faces of the PDF base 14 (Helvetica, Courier and Times, each regular, bold, oblique or
+//! italic, and bold oblique or bold italic) with WinAnsi encoding
 //! (ASCII and Latin-1; other characters render as `?`), or a TrueType font added with `Document::add_font`.
 //! The base-14 faces are not embedded; their widths and descriptor metrics come from the Adobe core-14 AFM
 //! files vendored in `core/afm/`. An added font is subset to the glyphs used and embedded, and any character
@@ -30,7 +31,7 @@ pub use svg::{
     MAX_SVG_SEGMENTS,
 };
 pub use forms::{
-    AnnotKind, Field, FieldKind, MAX_ANNOTS_PER_BLOCK, MAX_ANNOT_CONTENTS_BYTES, MAX_DROPDOWN_OPTIONS, MAX_FIELD_EXPORT_BYTES, MAX_FIELD_NAME_BYTES,
+    AnnotKind, ButtonAction, Field, FieldKind, MAX_ANNOTS_PER_BLOCK, MAX_ANNOT_CONTENTS_BYTES, MAX_CAPTION_BYTES, MAX_DROPDOWN_OPTIONS, MAX_FIELD_EXPORT_BYTES, MAX_FIELD_NAME_BYTES,
     MAX_FIELD_VALUE_BYTES, MAX_OPTION_BYTES, MAX_RADIO_BUTTONS, MAX_TOOLTIP_BYTES,
 };
 pub use crypt::{Encryption, EncryptionLevel, Permissions, MAX_PASSWORD_BYTES};
@@ -69,7 +70,8 @@ const MAX_FONTS: usize = 64;
 const MAX_EXTGSTATES: usize = 256;
 /// Most distinct gradient patterns one document may hold; each is one object.
 const MAX_PATTERNS: usize = 4096;
-/// Resource number of the first added font on a page (`/F5`); `/F1` to `/F4` are the built-in faces.
+/// Resource number of the first added font on a page (`/F5`); `/F1` to `/F4` are the four built-in faces every file
+/// holds and the other eight are `/FS4` to `/FS11` (see [`FontRes`]).
 const CUSTOM_FONT_FIRST: usize = 5;
 // The xref writes every offset in the 10 digits the format fixes, so a file may not reach 10^10 bytes (`MAX_FILE_BYTES`,
 // refused by `Writer::finish`). The output is the deflated page content plus the image data and the font files text
@@ -703,24 +705,87 @@ impl Metadata {
     }
 }
 
+/// A built-in face: one of the twelve Latin faces of the PDF core 14 (Symbol and ZapfDingbats are not offered). The
+/// discriminants are the face codes of the C ABI, so they never change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Font {
     Helvetica,
     HelveticaBold,
     Courier,
     CourierBold,
+    HelveticaOblique,
+    HelveticaBoldOblique,
+    CourierOblique,
+    CourierBoldOblique,
+    TimesRoman,
+    TimesBold,
+    TimesItalic,
+    TimesBoldItalic,
+}
+
+/// The family of a built-in face, for [`Font::of_family`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Family {
+    Sans,
+    Mono,
+    Serif,
+}
+
+/// The name a built-in face has in a page's font resources: `F1` to `F4` for the four faces every file (outside
+/// PDF/A and PDF/UA mode) holds, `FS` and the face code (`FS4` to `FS11`) for the eight others, which are written
+/// only when text uses them. Added fonts are `F5` and up, so no two names meet.
+pub(crate) struct FontRes(Font);
+
+impl fmt::Display for FontRes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.index() {
+            i @ 0..=3 => write!(f, "F{}", i + 1),
+            i => write!(f, "FS{i}"),
+        }
+    }
 }
 
 impl Font {
-    pub const ALL: [Font; 4] = [
+    pub const ALL: [Font; 12] = [
         Font::Helvetica,
         Font::HelveticaBold,
         Font::Courier,
         Font::CourierBold,
+        Font::HelveticaOblique,
+        Font::HelveticaBoldOblique,
+        Font::CourierOblique,
+        Font::CourierBoldOblique,
+        Font::TimesRoman,
+        Font::TimesBold,
+        Font::TimesItalic,
+        Font::TimesBoldItalic,
     ];
 
     fn index(self) -> usize {
         self as usize
+    }
+
+    /// The resource name of this face in a page's `/Font` dictionary.
+    pub(crate) fn res(self) -> FontRes {
+        FontRes(self)
+    }
+
+    /// The face of `family` with the given weight and slant.
+    pub(crate) fn of_family(family: Family, bold: bool, italic: bool) -> Font {
+        match (family, bold, italic) {
+            (Family::Sans, false, false) => Font::Helvetica,
+            (Family::Sans, true, false) => Font::HelveticaBold,
+            (Family::Sans, false, true) => Font::HelveticaOblique,
+            (Family::Sans, true, true) => Font::HelveticaBoldOblique,
+            (Family::Mono, false, false) => Font::Courier,
+            (Family::Mono, true, false) => Font::CourierBold,
+            (Family::Mono, false, true) => Font::CourierOblique,
+            (Family::Mono, true, true) => Font::CourierBoldOblique,
+            (Family::Serif, false, false) => Font::TimesRoman,
+            (Family::Serif, true, false) => Font::TimesBold,
+            (Family::Serif, false, true) => Font::TimesItalic,
+            (Family::Serif, true, true) => Font::TimesBoldItalic,
+        }
     }
 
     pub fn base_name(self) -> &'static str {
@@ -729,6 +794,14 @@ impl Font {
             Font::HelveticaBold => "Helvetica-Bold",
             Font::Courier => "Courier",
             Font::CourierBold => "Courier-Bold",
+            Font::HelveticaOblique => "Helvetica-Oblique",
+            Font::HelveticaBoldOblique => "Helvetica-BoldOblique",
+            Font::CourierOblique => "Courier-Oblique",
+            Font::CourierBoldOblique => "Courier-BoldOblique",
+            Font::TimesRoman => "Times-Roman",
+            Font::TimesBold => "Times-Bold",
+            Font::TimesItalic => "Times-Italic",
+            Font::TimesBoldItalic => "Times-BoldItalic",
         }
     }
 
@@ -738,6 +811,14 @@ impl Font {
             Font::HelveticaBold => &fontdata::HELVETICA_BOLD,
             Font::Courier => &fontdata::COURIER,
             Font::CourierBold => &fontdata::COURIER_BOLD,
+            Font::HelveticaOblique => &fontdata::HELVETICA_OBLIQUE,
+            Font::HelveticaBoldOblique => &fontdata::HELVETICA_BOLD_OBLIQUE,
+            Font::CourierOblique => &fontdata::COURIER_OBLIQUE,
+            Font::CourierBoldOblique => &fontdata::COURIER_BOLD_OBLIQUE,
+            Font::TimesRoman => &fontdata::TIMES_ROMAN,
+            Font::TimesBold => &fontdata::TIMES_BOLD,
+            Font::TimesItalic => &fontdata::TIMES_ITALIC,
+            Font::TimesBoldItalic => &fontdata::TIMES_BOLD_ITALIC,
         }
     }
 
@@ -1287,6 +1368,99 @@ pub enum PdfuaLevel {
     Ua2,
 }
 
+/// How the lines of a text block sit between the margins, for [`TextStyle::align`].
+///
+/// `Justify` widens the spaces of every line of a paragraph but its last, and of no line that ends at a line break
+/// (`\n`): a line with no space, and a paragraph whose only line is its last, stay at the left margin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+/// A colour as `0xRRGGBB` (bits above the 24th must be 0).
+pub type Rgb = u32;
+
+/// The look of one text block, set with [`Document::style_last`]. `TextStyle::default()` is the rendering of a block
+/// that was never styled.
+///
+/// A line's width is its glyph advances plus `letter_spacing` after every character, the last one included (what a
+/// PDF viewer advances by). `Center` and `Right` place a line by that width; `underline` and `strike` are as long as it
+/// (the full text width for a justified line).
+///
+/// ```
+/// # use pdfgen_core::{Align, Document, Font, TextStyle};
+/// let mut doc = Document::new();
+/// doc.add_text("Title", Font::TimesBold, 24.0);
+/// doc.style_last(TextStyle { align: Align::Center, color: 0x1F4E79, underline: true, ..TextStyle::default() }).unwrap();
+/// assert!(doc.render().unwrap().starts_with(b"%PDF-"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    pub align: Align,
+    /// Text and decoration colour, `0xRRGGBB`; the default `0` is black.
+    pub color: Rgb,
+    /// A rule under the text: `0.05 * size` thick (at least 0.5 pt), `0.12 * size` below the baseline.
+    pub underline: bool,
+    /// A rule through the text, `0.28 * size` above the baseline, as thick as an underline.
+    pub strike: bool,
+    /// Points added after each character: finite, from [`TextStyle::MIN_LETTER_SPACING`] to
+    /// [`TextStyle::MAX_LETTER_SPACING`]. Default 0.
+    pub letter_spacing: f32,
+    /// Line height as a factor of the font size: `0` is the default (1.2), otherwise finite, from
+    /// [`TextStyle::MIN_LINE_HEIGHT`] to [`TextStyle::MAX_LINE_HEIGHT`], and a line must fit the text area of the page.
+    pub line_height: f32,
+}
+
+impl Default for TextStyle {
+    fn default() -> TextStyle {
+        TextStyle { align: Align::Left, color: 0, underline: false, strike: false, letter_spacing: 0.0, line_height: 0.0 }
+    }
+}
+
+impl TextStyle {
+    pub const MIN_LETTER_SPACING: f32 = -2.0;
+    pub const MAX_LETTER_SPACING: f32 = 50.0;
+    pub const MIN_LINE_HEIGHT: f32 = 0.8;
+    pub const MAX_LINE_HEIGHT: f32 = 3.0;
+
+    /// Fails with [`Error::BadDimension`], naming the value, unless every field is in range.
+    fn check(&self) -> Result<(), Error> {
+        if self.color >> 24 != 0 {
+            return Err(Error::BadDimension(format!("text color must be 0xRRGGBB (24 bits), got {:#x}", self.color)));
+        }
+        let ls = self.letter_spacing;
+        if !(ls.is_finite() && (Self::MIN_LETTER_SPACING..=Self::MAX_LETTER_SPACING).contains(&ls)) {
+            return Err(Error::BadDimension(format!(
+                "letter spacing must be between {} and {} pt, got {ls}",
+                Self::MIN_LETTER_SPACING,
+                Self::MAX_LETTER_SPACING
+            )));
+        }
+        let lh = self.line_height;
+        if !(lh == 0.0 || (lh.is_finite() && (Self::MIN_LINE_HEIGHT..=Self::MAX_LINE_HEIGHT).contains(&lh))) {
+            return Err(Error::BadDimension(format!(
+                "line height must be 0 (the default) or between {} and {} times the font size, got {lh}",
+                Self::MIN_LINE_HEIGHT,
+                Self::MAX_LINE_HEIGHT
+            )));
+        }
+        Ok(())
+    }
+
+    /// The line height factor in force: the default 1.2 for 0.
+    fn leading(&self) -> f32 {
+        if self.line_height == 0.0 {
+            LEADING
+        } else {
+            self.line_height
+        }
+    }
+}
+
 /// Most bytes of the alternative text of [`Document::alt_last`].
 pub const MAX_ALT_BYTES: usize = 1024;
 
@@ -1387,6 +1561,8 @@ pub struct Document {
     annots: Vec<(usize, AnnotKind, String)>,
     /// `(normalised name, font)` of [`Document::name_font`], for the CSS `font-family` of [`Document::add_html`].
     font_names: Vec<(String, FontId)>,
+    /// `(block index, style)` of [`Document::style_last`], ascending by index, at most one per block.
+    styles: Vec<(usize, TextStyle)>,
     /// Set by [`Document::set_encryption`]; `render` encrypts the file with it.
     encryption: Option<Encryption>,
 }
@@ -1680,6 +1856,28 @@ impl Document {
         Ok(())
     }
 
+    /// Styles the most recently added text block (a [`Block::Text`] or [`Block::FontText`], with `add_text` or HTML):
+    /// alignment, colour, underline, strike-through, letter spacing and line height. A second call on the same block
+    /// replaces the first. Header and footer bands, tables and form fields are not styled.
+    ///
+    /// Fails with [`Error::BadDimension`], leaving the document unchanged, if a value of `style` is out of range
+    /// (see [`TextStyle`]), there is no block, or the last block is not text. `render` checks the values again, and
+    /// fails with [`Error::BadDimension`] for a line height that makes one line taller than the text area.
+    pub fn style_last(&mut self, style: TextStyle) -> Result<&mut Self, Error> {
+        style.check()?;
+        let Some(i) = self.blocks.len().checked_sub(1) else {
+            return Err(Error::BadDimension("style_last: there is no block".into()));
+        };
+        if !matches!(self.blocks[i], Block::Text { .. } | Block::FontText { .. }) {
+            return Err(Error::BadDimension(format!("style_last: the last block (block {i}) is not a text block")));
+        }
+        match self.styles.last_mut() {
+            Some((b, s)) if *b == i => *s = style,
+            _ => self.styles.push((i, style)),
+        }
+        Ok(self)
+    }
+
     /// Adds a decoded [`Image`], `width` points wide. Its data counts toward `max_content_bytes` when the document
     /// renders, not now; [`Document::add_png`] checks a PNG against the limit before it decodes it.
     pub fn add_image(&mut self, image: Image, width: f32) -> &mut Self {
@@ -1798,11 +1996,14 @@ impl Document {
         Ok(())
     }
 
-    /// Adds a form field as a block: a text field, check box, radio button, or drop-down list, `width` by `height`
-    /// points, at the left margin (on a new page if it does not fit), with 8 pt below it. Radio buttons with the
-    /// same group name form one group. Every field has an appearance stream, so it looks right in any viewer, and
-    /// `render` writes the `AcroForm` dictionary. The rules (see [`Field`] and [`Error::BadField`]) are checked by
-    /// `render`. No action or script is ever written. A field cannot be linked, anchored or annotated.
+    /// Adds a form field as a block: a text field, check box, radio button, drop-down list, list box, push button or
+    /// signature field, `width` by `height` points, at the left margin (on a new page if it does not fit), with 8 pt
+    /// below it. Radio buttons with the same group name form one group. Every field has an appearance stream, so it
+    /// looks right in any viewer, and `render` writes the `AcroForm` dictionary. The rules (see [`Field`] and
+    /// [`Error::BadField`]) are checked by `render`. The only actions written are those of a push button
+    /// ([`ButtonAction`]: submit, reset, open a URI); a script is never written. A signature field is an unsigned
+    /// placeholder that a viewer or an external signing tool (Acrobat, pyHanko, LibreOffice) fills in. A field
+    /// cannot be linked, anchored or annotated.
     pub fn add_field(&mut self, field: Field) -> &mut Self {
         self.add(Block::Field(field))
     }
@@ -1977,8 +2178,8 @@ impl Document {
                     FieldKind::Radio { group, .. } => group,
                     _ => &f.name,
                 };
-                if matches!(f.kind, FieldKind::Text { .. } | FieldKind::Dropdown { .. }) {
-                    return bad(format!("block {i} (field {name:?}) is a text field or drop-down, whose text is drawn (and typed) in the built-in face Helvetica, which PDF/UA requires to be embedded and pdfgen does not embed; use a check box or radio button, or turn PDF/UA off"));
+                if matches!(f.kind, FieldKind::Text { .. } | FieldKind::Dropdown { .. } | FieldKind::ListBox { .. } | FieldKind::PushButton { .. }) {
+                    return bad(format!("block {i} (field {name:?}) is a text field, drop-down, list box or push button, whose text is drawn (and typed) in the built-in face Helvetica, which PDF/UA requires to be embedded and pdfgen does not embed; use a check box, radio button or signature field, or turn PDF/UA off"));
                 }
                 if f.tooltip.is_none() {
                     return bad(format!("block {i} (field {name:?}) has no tooltip; PDF/UA requires a description for a form field (set Field::tooltip)"));
@@ -2103,6 +2304,19 @@ impl Document {
                 Block::Field(_) => {}
             }
         }
+        for (i, s) in &self.styles {
+            s.check()?;
+            if let Block::Text { size, .. } | Block::FontText { size, .. } = &self.blocks[*i] {
+                let line = size * s.leading();
+                if s.line_height != 0.0 && line > self.page.text_h() {
+                    return Err(Error::BadDimension(format!(
+                        "block {i}: a line of {size} pt text at line height {} is {line} pt, taller than the {} pt text area",
+                        s.leading(),
+                        self.page.text_h()
+                    )));
+                }
+            }
+        }
         let fonts = self
             .fonts
             .iter()
@@ -2117,7 +2331,12 @@ impl Document {
         }
         let (mut next_link, mut next_role) = (0, 0);
         let mut next_annot = 0;
+        let (mut next_style, plain) = (0, TextStyle::default());
         for (i, b) in self.blocks.iter().enumerate() {
+            let style = self.styles.get(next_style).filter(|(at, _)| *at == i).map_or(&plain, |(_, s)| {
+                next_style += 1;
+                s
+            });
             let role = self.roles.get(next_role).filter(|(at, _)| *at == i).map(|(_, r)| {
                 next_role += 1;
                 r
@@ -2151,12 +2370,12 @@ impl Document {
                 }
             }
             match b {
-                Block::Text { text, font, size } => lay.text(text, Face::Std(*font), *size)?,
+                Block::Text { text, font, size } => lay.text(text, Face::Std(*font), *size, style)?,
                 Block::FontText { text, font, size } => {
                     if lay.pdfa || lay.ua {
                         lay.at = format!("block {i} (text)");
                     }
-                    lay.text(text, Face::Custom(self.font_index(*font)?), *size)?
+                    lay.text(text, Face::Custom(self.font_index(*font)?), *size, style)?
                 }
                 Block::Table(t) => lay.table(t, None)?,
                 Block::FontTable { table, font } => {
@@ -2302,6 +2521,46 @@ enum Mc {
     Footer,
 }
 
+/// How one line of styled text is drawn (see [`Layout::styled_line`]); [`Extra::NONE`] draws a line as it always was.
+#[derive(Clone, Copy)]
+struct Extra {
+    /// Fill colour `0xRRGGBB`; `None` leaves the default black.
+    rgb: Option<u32>,
+    /// Letter spacing in points (`Tc`).
+    tc: f32,
+    /// Points added to every space of the line.
+    space: f32,
+}
+
+impl Extra {
+    const NONE: Extra = Extra { rgb: None, tc: 0.0, space: 0.0 };
+
+    /// Whether the line needs its own `q` .. `Q`.
+    fn wraps(&self) -> bool {
+        self.rgb.is_some() || self.tc != 0.0 || self.space != 0.0
+    }
+
+    /// The `q` and colour operators before the line, if any.
+    fn open(&self, out: &mut String) {
+        if self.wraps() {
+            out.push_str("q ");
+            if let Some(c) = self.rgb {
+                push_rg(out, c);
+            }
+        }
+    }
+}
+
+/// Appends `r g b rg ` for `0xRRGGBB`, each component with at most three decimals.
+fn push_rg(out: &mut String, rgb: u32) {
+    for shift in [16u32, 8, 0] {
+        let s = format!("{:.3}", f32::from((rgb >> shift) as u8) / 255.0);
+        out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+        out.push(' ');
+    }
+    out.push_str("rg ");
+}
+
 /// An added font during one `render`: glyph lookup plus what the pages used of it.
 struct FontRt<'a> {
     data: &'a [u8],
@@ -2404,6 +2663,9 @@ struct Layout<'a> {
     fields: Vec<forms::FieldPlace<'a>>,
     /// A buffer the drawing code takes, fills and puts back, so an operator string costs no allocation per cell.
     scratch: String,
+    /// Bit `Font::index()` is set for each of the eight built-in faces beyond the first four that text or an SVG has
+    /// used: only those get a font object (see `finish`).
+    std_faces: u16,
 }
 
 impl<'a> Layout<'a> {
@@ -2446,6 +2708,7 @@ impl<'a> Layout<'a> {
             note_pending: false,
             fields: Vec::new(),
             scratch: String::new(),
+            std_faces: 0,
         }
     }
 
@@ -2628,12 +2891,31 @@ impl<'a> Layout<'a> {
 
     /// Writes `s` in built-in `font` to page `page`.
     fn put_text(&mut self, page: usize, x: f32, y: f32, font: Font, size: f32, s: &str) -> Result<(), Error> {
-        const TAIL: &[u8] = b") Tj ET\n";
+        self.put_text_ex(page, x, y, font, size, s, &Extra::NONE)
+    }
+
+    /// [`Layout::put_text`] with a colour, letter spacing and extra word spacing (`Tc`, `Tw`) for the line, all inside
+    /// `q` and `Q` so nothing leaks to the next line. With `Extra::NONE` the bytes are those of `put_text`.
+    #[allow(clippy::too_many_arguments)]
+    fn put_text_ex(&mut self, page: usize, x: f32, y: f32, font: Font, size: f32, s: &str, ex: &Extra) -> Result<(), Error> {
+        let tail: &[u8] = if ex.wraps() { b") Tj ET Q\n" } else { b") Tj ET\n" };
         use fmt::Write as _;
         let (pre, post) = self.mc_wrap(page);
         let mut head = std::mem::take(&mut self.scratch);
         head.clear();
-        let _ = write!(head, "{pre}BT /F{} {} Tf {:.2} {:.2} Td (", font.index() + 1, size, x, y);
+        head.push_str(&pre);
+        ex.open(&mut head);
+        let _ = write!(head, "BT /{} {} Tf ", font.res(), size);
+        if ex.tc != 0.0 {
+            let _ = write!(head, "{:.3} Tc ", ex.tc);
+        }
+        if ex.space != 0.0 {
+            let _ = write!(head, "{:.3} Tw ", ex.space);
+        }
+        let _ = write!(head, "{:.2} {:.2} Td (", x, y);
+        if font.index() >= 4 {
+            self.std_faces |= 1 << font.index();
+        }
         // Exact output length, so the cap is checked before a byte is written.
         let body: usize = s
             .chars()
@@ -2643,7 +2925,7 @@ impl<'a> Layout<'a> {
                 _ => 1,
             })
             .sum();
-        let total = head.len() + body + TAIL.len() + post.len();
+        let total = head.len() + body + tail.len() + post.len();
         if let Err(e) = self.room(total) {
             self.scratch = head;
             return Err(e);
@@ -2666,18 +2948,45 @@ impl<'a> Layout<'a> {
                 _ => c.push(b),
             }
         }
-        c.extend_from_slice(TAIL);
+        c.extend_from_slice(tail);
         c.extend_from_slice(post.as_bytes());
         Ok(())
     }
 
     /// Writes `s` in added font `i` as two-byte glyph ids (Identity-H) and records the glyphs it uses.
     fn put_custom(&mut self, page: usize, x: f32, y: f32, i: usize, size: f32, s: &str) -> Result<(), Error> {
-        const TAIL: &[u8] = b"> Tj ET\n";
+        self.put_custom_ex(page, x, y, i, size, s, &Extra::NONE)
+    }
+
+    /// [`Layout::put_custom`] with a colour and letter spacing, and for `ex.space > 0` the words moved apart by that
+    /// many points per space: a Type0 font ignores `Tw` (it applies to the one-byte code 32 only), so the line is
+    /// shown with `TJ` and a number after each space glyph.
+    #[allow(clippy::too_many_arguments)]
+    fn put_custom_ex(&mut self, page: usize, x: f32, y: f32, i: usize, size: f32, s: &str, ex: &Extra) -> Result<(), Error> {
         let (pre, post) = self.mc_wrap(page);
-        let head = format!("{pre}BT /F{} {} Tf {:.2} {:.2} Td <", CUSTOM_FONT_FIRST + i, size, x, y);
-        // Every character is four hex digits, so the output length is known before anything is written.
-        let total = head.len() + 4 * s.chars().count() + TAIL.len() + post.len();
+        let mut head = pre;
+        ex.open(&mut head);
+        {
+            use fmt::Write as _;
+            let _ = write!(head, "BT /F{} {} Tf ", CUSTOM_FONT_FIRST + i, size);
+            if ex.tc != 0.0 {
+                let _ = write!(head, "{:.3} Tc ", ex.tc);
+            }
+            let _ = write!(head, "{:.2} {:.2} Td ", x, y);
+        }
+        // The number after a space glyph, in thousandths of the font size (positive moves the next glyph left).
+        let (adj, spaces) = if ex.space > 0.0 { (format!("{:.3}", -ex.space * 1000.0 / size), s.chars().filter(|&c| c == ' ').count()) } else { (String::new(), 0) };
+        let tj = spaces > 0;
+        let tail: &[u8] = match (tj, ex.wraps()) {
+            (false, false) => b"> Tj ET\n",
+            (false, true) => b"> Tj ET Q\n",
+            (true, false) => b">] TJ ET\n",
+            (true, true) => b">] TJ ET Q\n",
+        };
+        head.push_str(if tj { "[<" } else { "<" });
+        // Every character is four hex digits and every space of a TJ line adds its number and two delimiters, so the
+        // output length is known before anything is written.
+        let total = head.len() + 4 * s.chars().count() + spaces * (adj.len() + 2) + tail.len() + post.len();
         self.room(total)?;
         if page + 1 < self.pages.len() {
             self.done_bytes += total;
@@ -2702,8 +3011,13 @@ impl<'a> Layout<'a> {
             for shift in [12u32, 8, 4, 0] {
                 c.push(b"0123456789ABCDEF"[usize::from((gid >> shift) & 0xF)]);
             }
+            if tj && ch == ' ' {
+                c.push(b'>');
+                c.extend_from_slice(adj.as_bytes());
+                c.push(b'<');
+            }
         }
-        c.extend_from_slice(TAIL);
+        c.extend_from_slice(tail);
         c.extend_from_slice(post.as_bytes());
         Ok(())
     }
@@ -2717,25 +3031,34 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn text(&mut self, text: &str, face: Face, size: f32) -> Result<(), Error> {
-        let lh = size * LEADING;
+    /// Lays out one text block. A `style` other than the default changes how each line is placed and drawn (see
+    /// [`Layout::styled_line`]); the default style writes exactly the bytes a block always had.
+    fn text(&mut self, text: &str, face: Face, size: f32, style: &TextStyle) -> Result<(), Error> {
+        let styled = *style != TextStyle::default();
+        let lh = size * style.leading();
+        // Half the difference to the default line, so the glyphs stay centred in a taller or shorter line.
+        let lead = (lh - size * LEADING) / 2.0;
         // More lines than the remaining pages can hold make `new_page` fail with `TooLarge`, so wrapping
         // further would only allocate lines that are never placed.
         let per_page = (self.page.text_h() / lh) as usize + 1;
         let max_lines = (self.limits.max_pages - self.pages.len() + 1) * per_page + 1;
         let max_w = self.page.text_w();
+        let justify = style.align == Align::Justify;
+        let mut ends = Vec::new();
+        let ends_out = justify.then_some(&mut ends);
+        let ls = style.letter_spacing;
         let lines = match face {
-            Face::Std(font) => wrap(text, size, max_w, max_lines, |c| font.char_width(c)),
+            Face::Std(font) => wrap_ex(text, size, ls, max_w, max_lines, |c| font.char_width(c), ends_out),
             Face::Custom(i) => {
                 self.use_font(i);
                 self.check_size()?;
                 let g = &mut self.fonts[i].glyphs;
                 // A zero advance still counts as 1/1000 em, so a font whose every advance is 0 cannot put a whole
                 // paragraph on one line.
-                wrap(text, size, max_w, max_lines, |c| g.glyph(c).1.max(1))
+                wrap_ex(text, size, ls, max_w, max_lines, |c| g.glyph(c).1.max(1), ends_out)
             }
         };
-        for line in lines {
+        for (n, line) in lines.into_iter().enumerate() {
             if self.y - lh < self.page.margin_bottom && !self.at_top() {
                 self.new_page()?;
             }
@@ -2745,7 +3068,12 @@ impl<'a> Layout<'a> {
             }
             self.note_here(self.last(), top);
             self.y -= lh;
-            let y = self.y + size * 0.2;
+            let y = self.y + size * 0.2 + lead;
+            if styled {
+                self.styled_line(face, size, style, &line, justify && !ends[n], y, top)?;
+                self.check_size()?;
+                continue;
+            }
             if !(self.ua && line.is_empty()) {
                 match face {
                     Face::Std(font) => self.put_text(self.last(), self.page.margin_left, y, font, size, &line)?,
@@ -2767,6 +3095,82 @@ impl<'a> Layout<'a> {
             self.check_size()?;
         }
         self.y -= size * 0.4; // paragraph gap
+        Ok(())
+    }
+
+    /// Draws one line of a styled text block whose baseline is `y` and whose box spans `self.y` to `top`: places it by
+    /// the alignment, and draws its colour, letter spacing, decorations, and the quad of a link or markup annotation
+    /// at the place it ends up. `stretch` is set for a justified line that is not the last of its paragraph; one with
+    /// no space stays where a left-aligned line is.
+    #[allow(clippy::too_many_arguments)]
+    fn styled_line(&mut self, face: Face, size: f32, st: &TextStyle, line: &str, stretch: bool, y: f32, top: f32) -> Result<(), Error> {
+        if line.is_empty() {
+            return Ok(());
+        }
+        let (mut units, mut chars, mut spaces) = (0u64, 0u64, 0u64);
+        match face {
+            Face::Std(font) => {
+                for c in line.chars() {
+                    units += u64::from(font.char_width(c));
+                    chars += 1;
+                    spaces += u64::from(c == ' ');
+                }
+            }
+            Face::Custom(i) => {
+                let g = &mut self.fonts[i].glyphs;
+                for c in line.chars() {
+                    units += u64::from(g.glyph(c).1.max(1));
+                    chars += 1;
+                    spaces += u64::from(c == ' ');
+                }
+            }
+        }
+        let w = units as f32 * size / 1000.0 + chars as f32 * st.letter_spacing;
+        let (left, max_w) = (self.page.margin_left, self.page.text_w());
+        let mut space = 0.0;
+        let (x, drawn) = match st.align {
+            Align::Left => (left, w),
+            Align::Center => (left + ((max_w - w) / 2.0).max(0.0), w),
+            Align::Right => (left + (max_w - w).max(0.0), w),
+            Align::Justify if stretch && spaces > 0 && max_w > w => {
+                space = (max_w - w) / spaces as f32;
+                (left, max_w)
+            }
+            Align::Justify => (left, w),
+        };
+        let ex = Extra { rgb: (st.color != 0).then_some(st.color), tc: st.letter_spacing, space };
+        let page = self.last();
+        match face {
+            Face::Std(font) => self.put_text_ex(page, x, y, font, size, line, &ex)?,
+            Face::Custom(i) => self.put_custom_ex(page, x, y, i, size, line, &ex)?,
+        }
+        if (st.underline || st.strike) && drawn > 0.0 {
+            // Thickness and offsets from the font size; each rule is centred on its offset.
+            let t = (size * 0.05).max(0.5);
+            let mut op = String::new();
+            // Rules are artifacts, drawn after (and outside) the marked content of the text.
+            if self.mc != Mc::Off {
+                op.push_str("/Artifact BMC\n");
+            }
+            op.push_str("q ");
+            if let Some(c) = ex.rgb {
+                push_rg(&mut op, c);
+            }
+            use fmt::Write as _;
+            for (on, centre) in [(st.underline, y - 0.12 * size), (st.strike, y + 0.28 * size)] {
+                if on {
+                    let _ = write!(op, "{x:.2} {:.2} {drawn:.2} {t:.2} re f ", centre - t / 2.0);
+                }
+            }
+            op.push_str("Q\n");
+            if self.mc != Mc::Off {
+                op.push_str("EMC\n");
+            }
+            self.append(op.as_bytes())?;
+        }
+        if (self.active.is_some() || !self.active_annots.is_empty()) && w > 0.0 {
+            self.quad(page, x, self.y, x + drawn, top);
+        }
         Ok(())
     }
 
@@ -2978,6 +3382,7 @@ impl<'a> Layout<'a> {
             self.append(pre.as_bytes())?;
         }
         self.append(open.as_bytes())?;
+        self.std_faces |= svg.text_faces();
         let mut buf = String::new();
         // `emit` calls for an opacity state, a pattern and each element's bytes in turn, never together.
         let this = std::cell::RefCell::new(&mut *self);
@@ -3123,7 +3528,8 @@ impl<'a> Layout<'a> {
     fn finish(mut self, crypt: Option<Crypt<'_>>) -> Result<Vec<u8>, Error> {
         // Object ids: 1 catalog, 2 pages, 3..=6 fonts, 7..=10 font descriptors (PDF/A mode writes none of
         // these four faces and starts the images at 3), then images, then five objects per added font that text
-        // used (Type0, CIDFont, descriptor, FontFile2, ToUnicode), then (content, page) pairs.
+        // used (Type0, CIDFont, descriptor, FontFile2, ToUnicode), then two (font, descriptor) per further built-in
+        // face that text used, then (content, page) pairs.
         let nobuiltin = self.pdfa || self.ua;
         let first_image = if nobuiltin { 3usize } else { 11 };
         // An image with an alpha plane takes a second object, its soft mask, right after it.
@@ -3137,7 +3543,12 @@ impl<'a> Layout<'a> {
             })
             .collect();
         let first_font = first_image + self.images.iter().map(|i| 1 + i.alpha.is_some() as usize).sum::<usize>();
-        let first_page = first_font + 5 * self.fonts.iter().filter(|f| f.referenced).count();
+        let used_custom = self.fonts.iter().filter(|f| f.referenced).count();
+        let face_first = first_font + 5 * used_custom;
+        // The eight faces beyond the first four are written only when used (never in PDF/A or PDF/UA mode, which
+        // refuse the text that would use them), so a document that uses none has the ids it always had.
+        let more_faces: Vec<Font> = if nobuiltin { Vec::new() } else { Font::ALL[4..].iter().copied().filter(|f| self.std_faces >> f.index() & 1 == 1).collect() };
+        let first_page = face_first + 2 * more_faces.len();
         let mut w = Writer::new(crypt);
 
         let next_id = first_page + 2 * self.pages.len();
@@ -3200,7 +3611,7 @@ impl<'a> Layout<'a> {
             catalog.push_str(&format!(" /OutputIntents [{id} 0 R]"));
         }
         let link_flags = if self.pdfa || self.ua { " /F 4" } else { "" };
-        let builtin: &[Font] = if nobuiltin { &[] } else { &Font::ALL };
+        let builtin: &[Font] = if nobuiltin { &[] } else { &Font::ALL[..4] };
         // PDF/UA mode: the structure tree objects are the last ones, after the output intent (two objects in
         // PDF/A mode), so no id of a document without PDF/UA moves.
         let ua_first = first_pat + self.pats.len() + if self.pdfa { 2 } else { 0 };
@@ -3253,7 +3664,12 @@ impl<'a> Layout<'a> {
                 w.stream(id + 1, dict, data);
             }
         }
-        let mut fonts: String = builtin.iter().map(|f| format!("/F{} {} 0 R ", f.index() + 1, 3 + f.index())).collect();
+        let mut fonts: String = builtin.iter().map(|f| format!("/{} {} 0 R ", f.res(), 3 + f.index())).collect();
+        for (k, &f) in more_faces.iter().enumerate() {
+            let id = face_first + 2 * k;
+            write_builtin_font(&mut w, f, id, id + 1);
+            fonts.push_str(&format!("/{} {} 0 R ", f.res(), id));
+        }
         // Subsets are charged against the cap too: hinting tables and glyph data are copied from the file, and a
         // font may be built so that several directory entries claim the same bytes.
         let mut subset_bytes = 0usize;
@@ -3574,7 +3990,10 @@ fn write_builtin_font(w: &mut Writer, f: Font, id: usize, desc: usize) {
         )
         .into_bytes(),
     );
-    let flags = if matches!(f, Font::Courier | Font::CourierBold) { 33 } else { 32 }; // FixedPitch? + Nonsymbolic
+    // Nonsymbolic (32), plus FixedPitch (1) for Courier, Serif (2) for Times and Italic (64) for a slanted face.
+    let fixed = matches!(f, Font::Courier | Font::CourierBold | Font::CourierOblique | Font::CourierBoldOblique);
+    let serif = matches!(f, Font::TimesRoman | Font::TimesBold | Font::TimesItalic | Font::TimesBoldItalic);
+    let flags = 32 + u32::from(fixed) + 2 * u32::from(serif) + 64 * u32::from(m.italic_angle != 0.0);
     w.obj(
         desc,
         format!(
@@ -3591,48 +4010,73 @@ fn write_builtin_font(w: &mut Writer, f: Font, id: usize, desc: usize) {
 /// allocation is bounded by the caller's limit and not by the input size.
 ///
 /// Widths are tracked as running sums of per-character advances, so the cost is linear in `text`.
-fn wrap(text: &str, size: f32, max_w: f32, max_lines: usize, mut width_of: impl FnMut(char) -> u32) -> Vec<String> {
-    let fits = |units: u64| units as f32 * size / 1000.0 <= max_w;
+fn wrap(text: &str, size: f32, max_w: f32, max_lines: usize, width_of: impl FnMut(char) -> u32) -> Vec<String> {
+    wrap_ex(text, size, 0.0, max_w, max_lines, width_of, None)
+}
+
+/// [`wrap`] for text with letter spacing: `extra` points follow every character (and count against `max_w`). When
+/// `ends` is given, it gets one flag per returned line: `true` for the last line of a paragraph (the text between two
+/// `\n`), which justified text leaves unstretched. With `extra == 0.0` the lines are those of `wrap`.
+fn wrap_ex(
+    text: &str,
+    size: f32,
+    extra: f32,
+    max_w: f32,
+    max_lines: usize,
+    mut width_of: impl FnMut(char) -> u32,
+    mut ends: Option<&mut Vec<bool>>,
+) -> Vec<String> {
+    let fits = |units: u64, chars: u64| units as f32 * size / 1000.0 + chars as f32 * extra <= max_w;
+    let flag = |ends: &mut Option<&mut Vec<bool>>, last: bool| {
+        if let Some(e) = ends.as_deref_mut() {
+            e.push(last);
+        }
+    };
     let space = width_of(' ') as u64;
     let mut out = Vec::new();
     for para in text.split('\n') {
         let mut line = String::new();
-        let mut line_units = 0u64;
+        let (mut line_units, mut line_chars) = (0u64, 0u64);
         for word in para.split(|c: char| c.is_whitespace() && c != '\u{a0}').filter(|w| !w.is_empty()) {
-            let word_units: u64 = word.chars().map(|c| width_of(c) as u64).sum();
-            let cand_units = if line.is_empty() { word_units } else { line_units + space + word_units };
-            if fits(cand_units) {
+            let (word_units, word_chars) = word.chars().fold((0u64, 0u64), |(u, n), c| (u + width_of(c) as u64, n + 1));
+            let (cand_units, cand_chars) =
+                if line.is_empty() { (word_units, word_chars) } else { (line_units + space + word_units, line_chars + 1 + word_chars) };
+            if fits(cand_units, cand_chars) {
                 if !line.is_empty() {
                     line.push(' ');
                 }
                 line.push_str(word);
-                line_units = cand_units;
+                (line_units, line_chars) = (cand_units, cand_chars);
                 continue;
             }
             if !line.is_empty() {
                 out.push(std::mem::take(&mut line));
+                flag(&mut ends, false);
                 if out.len() >= max_lines {
                     return out;
                 }
             }
             let mut cur = String::new();
-            let mut cur_units = 0u64;
+            let (mut cur_units, mut cur_chars) = (0u64, 0u64);
             for ch in word.chars() {
                 let cw = width_of(ch) as u64;
-                if !cur.is_empty() && !fits(cur_units + cw) {
+                if !cur.is_empty() && !fits(cur_units + cw, cur_chars + 1) {
                     out.push(std::mem::take(&mut cur));
+                    flag(&mut ends, false);
                     if out.len() >= max_lines {
                         return out;
                     }
-                    cur_units = 0;
+                    (cur_units, cur_chars) = (0, 0);
                 }
                 cur.push(ch);
                 cur_units += cw;
+                cur_chars += 1;
             }
             line = cur;
-            line_units = cur_units;
+            (line_units, line_chars) = (cur_units, cur_chars);
         }
         out.push(line);
+        flag(&mut ends, true);
         if out.len() >= max_lines {
             return out;
         }

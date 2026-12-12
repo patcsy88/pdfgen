@@ -13,7 +13,7 @@ use super::value::{self, Matrix, Paint};
 use super::xml::{Child, Element};
 use super::emit;
 use super::{MAX_SVG_DEPTH, MAX_SVG_ELEMENTS, MAX_SVG_SEGMENTS, MAX_SVG_TEXT_BYTES};
-use crate::{Font, MAX_COORD};
+use crate::{Family, Font, MAX_COORD};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -142,8 +142,9 @@ struct Style {
     even_odd: bool,
     fill_opacity: f64,
     stroke_opacity: f64,
-    mono: bool,
+    family: Family,
     bold: bool,
+    italic: bool,
     font_size: f64,
     /// 0 start, 1 middle, 2 end.
     anchor: u8,
@@ -164,8 +165,9 @@ impl Default for Style {
             even_odd: false,
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
-            mono: false,
+            family: Family::Sans,
             bold: false,
+            italic: false,
             font_size: 16.0,
             anchor: 0,
         }
@@ -187,8 +189,9 @@ struct Props {
     even_odd: Option<bool>,
     fill_opacity: Option<f64>,
     stroke_opacity: Option<f64>,
-    mono: Option<bool>,
+    family: Option<Family>,
     bold: Option<bool>,
+    italic: Option<bool>,
     font_size: Option<f64>,
     anchor: Option<u8>,
     opacity: Option<f64>,
@@ -240,11 +243,14 @@ impl Props {
         if let Some(v) = self.stroke_opacity {
             s.stroke_opacity = v;
         }
-        if let Some(v) = self.mono {
-            s.mono = v;
+        if let Some(v) = self.family {
+            s.family = v;
         }
         if let Some(v) = self.bold {
             s.bold = v;
+        }
+        if let Some(v) = self.italic {
+            s.italic = v;
         }
         if let Some(v) = self.font_size {
             s.font_size = v;
@@ -256,8 +262,8 @@ impl Props {
     }
 }
 
-/// Properties accepted and ignored: hints, or features the four built-in faces do not have.
-const IGNORED_PROPS: [&str; 3] = ["shape-rendering", "text-rendering", "font-style"];
+/// Properties accepted and ignored: rendering hints.
+const IGNORED_PROPS: [&str; 2] = ["shape-rendering", "text-rendering"];
 
 /// Properties accepted only with their default value, which changes nothing.
 const DEFAULT_ONLY_PROPS: [(&str, &str); 13] = [
@@ -281,16 +287,28 @@ enum Set {
     Unknown,
 }
 
-fn parse_family(v: &str) -> bool {
+/// The built-in family of the first name of a `font-family` list that has one (sans-serif if none).
+fn parse_family(v: &str) -> Family {
     for fam in v.split(',') {
         let f = fam.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase();
         match f.as_str() {
-            "monospace" | "courier" | "courier new" => return true,
-            "helvetica" | "arial" | "sans-serif" => return false,
+            "monospace" | "courier" | "courier new" => return Family::Mono,
+            "helvetica" | "arial" | "sans-serif" => return Family::Sans,
+            "serif" | "times" | "times new roman" | "georgia" => return Family::Serif,
             _ => {}
         }
     }
-    false
+    Family::Sans
+}
+
+/// `font-style`: `italic` and `oblique` (with or without an angle) slant the face, `normal` does not; any other
+/// value is ignored, as the property always was.
+fn parse_italic(v: &str) -> Option<bool> {
+    match v.split_ascii_whitespace().next()?.to_ascii_lowercase().as_str() {
+        "italic" | "oblique" => Some(true),
+        "normal" => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_weight(v: &str) -> Result<bool, String> {
@@ -369,7 +387,8 @@ fn set_prop(p: &mut Props, name: &str, value: &str) -> Result<Set, String> {
         "fill-rule" => p.even_odd = Some(pick(v, &[("nonzero", false), ("evenodd", true)], "fill-rule")?),
         "fill-opacity" => p.fill_opacity = Some(value::parse_opacity(v)?),
         "stroke-opacity" => p.stroke_opacity = Some(value::parse_opacity(v)?),
-        "font-family" => p.mono = Some(parse_family(v)),
+        "font-family" => p.family = Some(parse_family(v)),
+        "font-style" => p.italic = parse_italic(v),
         "font-size" => p.font_size = Some(nonneg(value::parse_length(v)?, "font-size")?),
         "font-weight" => p.bold = Some(parse_weight(v)?),
         "text-anchor" => p.anchor = Some(pick(v, &[("start", 0u8), ("middle", 1), ("end", 2)], "text-anchor")?),
@@ -1344,12 +1363,7 @@ impl<'a> Expand<'a> {
                 if self.text_bytes > MAX_SVG_TEXT_BYTES {
                     return Err(here(format!("brings the text after use expansion past {MAX_SVG_TEXT_BYTES} bytes")));
                 }
-                let font = match (style.mono, style.bold) {
-                    (false, false) => Font::Helvetica,
-                    (false, true) => Font::HelveticaBold,
-                    (true, false) => Font::Courier,
-                    (true, true) => Font::CourierBold,
-                };
+                let font = Font::of_family(style.family, style.bold, style.italic);
                 let width = f64::from(font.text_width(text, style.font_size as f32));
                 let x = x - width * [0.0, 0.5, 1.0][usize::from(style.anchor).min(2)];
                 let shape = Shape::Text { font, size: style.font_size, x, y: *y, text: Arc::clone(text) };
@@ -2114,10 +2128,17 @@ mod tests {
         assert_eq!(face(r#"font-weight="600""#), Font::HelveticaBold);
         assert_eq!(face(r#"font-weight="500""#), Font::Helvetica);
         assert_eq!(face(r#"font-weight="700" style="font-weight:normal""#), Font::Helvetica);
-        assert_eq!(face(r#"font-family="Georgia, serif""#), Font::Helvetica);
+        assert_eq!(face(r#"font-family="Georgia, serif""#), Font::TimesRoman);
+        assert_eq!(face(r#"font-family="'Times New Roman'" font-weight="bold""#), Font::TimesBold);
+        assert_eq!(face(r#"font-family="Papyrus""#), Font::Helvetica);
         assert_eq!(face(r#"font-family="Arial, monospace""#), Font::Helvetica);
         assert_eq!(face(r#"font-family="Papyrus, monospace""#), Font::Courier);
-        assert_eq!(face(r#"font-style="italic""#), Font::Helvetica);
+        assert_eq!(face(r#"font-style="italic""#), Font::HelveticaOblique);
+        assert_eq!(face(r#"font-style="oblique 10deg" font-weight="bold""#), Font::HelveticaBoldOblique);
+        assert_eq!(face(r#"font-family="serif" font-style="italic""#), Font::TimesItalic);
+        assert_eq!(face(r#"font-family="monospace" font-weight="700" font-style="oblique""#), Font::CourierBoldOblique);
+        // A value the property does not know leaves the (inherited) slant alone, as it always did.
+        assert_eq!(face(r#"font-style="slanty""#), Font::Helvetica);
         bad(&svg(r#"<text font-weight="heavy">a</text>"#), &["font-weight"]);
         bad(&svg(r#"<text font-size="large">a</text>"#), &["font-size"]);
         bad(&svg(r#"<text text-anchor="center">a</text>"#), &["text-anchor"]);
