@@ -22,6 +22,7 @@ from unittest import mock
 import pdfgen
 from pdfgen import (
     AnnotKind,
+    ButtonAction,
     Band,
     CustomFont,
     Font,
@@ -157,7 +158,7 @@ class FontTests(unittest.TestCase):
     def test_rejects_unknown_font_code_and_bad_sizes_with_the_native_message(self):
         with PdfDocument() as doc:
             with self.assertRaisesRegex(PdfError, "font") as cm:
-                doc.add_text("x", 9)
+                doc.add_text("x", 12)
             self.assertEqual(cm.exception.code, -3)
             for size in (0, -1, float("nan"), float("inf")):
                 with self.subTest(size=size), self.assertRaises(PdfError) as cm:
@@ -195,7 +196,7 @@ class CustomFontTests(unittest.TestCase):
         with PdfDocument() as doc:
             font = doc.add_font(font_bytes())
             self.assertIsInstance(font, CustomFont)
-            self.assertGreaterEqual(font.code, 4)
+            self.assertGreaterEqual(font.code, 12)
             doc.add_text("ABCD W i \u00c4 \u0416 \u4e2d \U0001f600", font, 14)
             text = check_outside_test_output(doc.render())
         self.assertIn("/Type0", text)
@@ -1690,6 +1691,70 @@ class AnnotationFormTests(unittest.TestCase):
         self.assertIn("/TU (Your name)", text)
         self.assertEqual(text.count("/Subtype /Widget"), 6)
         self.assertIn("/V /large", text)
+
+    def test_listbox_button_and_signature_render_and_pass_qpdf(self):
+        with PdfDocument() as doc:
+            doc.add_listbox("langs", ["en", "fr", "de"], selected=[0, 2], multi_select=True, tooltip="Languages")
+            doc.add_listbox("one", ["a", "b"], selected=[1], width=150, height=60)
+            doc.add_listbox("none", ["a", "b"])
+            doc.add_push_button("go", "Send", ButtonAction.SUBMIT, "https://example.com/submit")
+            doc.add_push_button("clear", "Clear", ButtonAction.RESET)
+            doc.add_push_button("site", "Open", ButtonAction.URI, "https://example.com")
+            doc.add_push_button("plain", "Nothing", tooltip="Does nothing")
+            self.assertIs(doc.add_signature_field("sig", width=220, height=60, tooltip="Sign here"), doc)
+            doc.add_signature_field("sig2")
+            text = qdf(checked("listbox_button_sig.pdf", doc.render()))
+        for name in ("langs", "one", "none", "go", "clear", "site", "plain", "sig", "sig2"):
+            self.assertIn(f"/T ({name})", text)
+        self.assertEqual(text.count("/Subtype /Widget"), 9)
+        self.assertIn("/TU (Languages)", text)
+        self.assertIn("/FT /Sig", text)
+
+    def test_new_field_argument_errors(self):
+        with PdfDocument() as doc:
+            for call in (
+                lambda: doc.add_push_button("b", "x", ButtonAction.NONE, "https://example.com"),
+                lambda: doc.add_push_button("b", "x", ButtonAction.RESET, "https://example.com"),
+                lambda: doc.add_push_button("b", "x", 9),
+                lambda: doc.add_push_button("b", "x", width=0),
+                lambda: doc.add_listbox("l", ["a"], selected=[-1]),
+                lambda: doc.add_listbox("l", ["a"], height=float("nan")),
+                lambda: doc.add_signature_field("s", width=-1),
+            ):
+                with self.assertRaises(PdfError) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, -3)
+            for action in (ButtonAction.SUBMIT, ButtonAction.URI):  # a missing target is a null argument
+                with self.assertRaises(PdfError) as cm:
+                    doc.add_push_button("b", "x", action)
+                self.assertEqual(cm.exception.code, -1)
+            for call in (
+                lambda: doc.add_listbox("l", "abc"),
+                lambda: doc.add_listbox("l", [1]),
+                lambda: doc.add_push_button("b", None),
+                lambda: doc.add_signature_field(None),
+            ):
+                with self.assertRaises(TypeError):
+                    call()
+            for call in (
+                lambda: doc.add_listbox("l", ["a"], selected=[True]),
+                lambda: doc.add_listbox("l", ["a"], selected=[2**31]),
+                lambda: doc.add_push_button("b", "x", ButtonAction.NONE, "a\0b"),
+            ):
+                with self.assertRaises(ValueError):
+                    call()
+            # the multi-select flag belongs to list boxes only
+            with doc._use() as h:
+                rc = _native.doc_add_text_field(h, b"t", None, 200.0, 20.0, _native.FIELD_FLAG_MULTISELECT, None)
+            self.assertEqual(rc, -3)
+            self.assertNotIn(b"/AcroForm", doc.render())
+
+    def test_listbox_rules_are_checked_by_render(self):
+        with PdfDocument() as doc:
+            doc.add_listbox("l", ["a", "b"], selected=[0, 1])  # several without multi_select
+            with self.assertRaises(PdfError) as cm:
+                doc.render()
+            self.assertEqual(cm.exception.code, -4)
 
     def test_a_document_without_them_is_unchanged_by_a_refused_call(self):
         with PdfDocument() as doc:

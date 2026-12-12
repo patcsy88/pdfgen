@@ -3,13 +3,21 @@ using System.Runtime.InteropServices;
 
 namespace PdfGen;
 
-/// <summary>The four built-in faces. Values match the C ABI font codes.</summary>
+/// <summary>The twelve built-in faces. Values match the C ABI font codes.</summary>
 public enum PdfFont
 {
     Helvetica = 0,
     HelveticaBold = 1,
     Courier = 2,
     CourierBold = 3,
+    HelveticaOblique = 4,
+    HelveticaBoldOblique = 5,
+    CourierOblique = 6,
+    CourierBoldOblique = 7,
+    TimesRoman = 8,
+    TimesBold = 9,
+    TimesItalic = 10,
+    TimesBoldItalic = 11,
 }
 
 /// <summary>
@@ -118,9 +126,23 @@ public enum PdfAnnotKind
     Note = 3,
 }
 
+/// <summary>What a push button does when pressed. Values match the C ABI <c>PDFGEN_BUTTON_*</c> ids.</summary>
+public enum PdfButtonAction
+{
+    /// <summary>Nothing; the target must be null.</summary>
+    None = 0,
+    /// <summary>Submits the form to the URL in the target (required).</summary>
+    Submit = 1,
+    /// <summary>Resets the form fields; the target must be null.</summary>
+    Reset = 2,
+    /// <summary>Opens the URI in the target (required).</summary>
+    Uri = 3,
+}
+
 /// <summary>
 /// What the form field methods of <see cref="PdfDocument"/> share. <see cref="Multiline"/> applies to text fields
-/// only: another field with it set throws <see cref="PdfException"/> (code -3).
+/// only and <see cref="MultiSelect"/> to list boxes only: another field with either set throws
+/// <see cref="PdfException"/> (code -3).
 /// </summary>
 public sealed record PdfFieldOptions
 {
@@ -130,10 +152,12 @@ public sealed record PdfFieldOptions
     public bool ReadOnly { get; init; }
     /// <summary>A text field takes several lines.</summary>
     public bool Multiline { get; init; }
+    /// <summary>A list box lets the user select several choices.</summary>
+    public bool MultiSelect { get; init; }
     /// <summary>A description for assistive technology, 1 to 256 bytes; null for none. PDF/UA mode needs one.</summary>
     public string? Tooltip { get; init; }
 
-    internal int Flags => (Required ? 1 : 0) | (ReadOnly ? 2 : 0) | (Multiline ? 4 : 0);
+    internal int Flags => (Required ? 1 : 0) | (ReadOnly ? 2 : 0) | (Multiline ? 4 : 0) | (MultiSelect ? 8 : 0);
 }
 
 /// <summary>
@@ -893,6 +917,66 @@ public sealed class PdfDocument : IDisposable
             Interop.Check(Interop.WithOptionalUtf8(new[] { name, options.Tooltip },
                 np => Interop.WithUtf8(choices,
                     cp => Native.pdfgen_doc_add_dropdown(h, np[0], cp, (UIntPtr)cp.Length, selected ?? -1, width, height, options.Flags, np[1]))));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a list box of <paramref name="choices"/> (1 to 256 strings of 1 to 256 bytes) as a block.
+    /// <paramref name="selected"/> lists the indexes of the chosen choices (null or empty for none); a negative
+    /// index throws <see cref="PdfException"/> (code -3), one past the choices is reported by <see cref="Render"/>
+    /// (code -4). Several indexes need <see cref="PdfFieldOptions.MultiSelect"/>. Errors as for <see cref="AddTextField"/>.
+    /// </summary>
+    public PdfDocument AddListbox(string name, IReadOnlyList<string> choices, IReadOnlyList<int>? selected = null, float width = 200f, float height = 80f, PdfFieldOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        options ??= new PdfFieldOptions();
+        var sel = selected is null ? Array.Empty<int>() : selected.ToArray();
+        lock (_gate)
+        {
+            var h = Handle;
+            Interop.Check(Interop.WithOptionalUtf8(new[] { name, options.Tooltip },
+                np => Interop.WithUtf8(choices,
+                    cp => Native.pdfgen_doc_add_listbox(h, np[0], cp, (UIntPtr)cp.Length, sel, (UIntPtr)sel.Length, width, height, options.Flags, np[1]))));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds a push button with the caption <paramref name="caption"/> as a block. <paramref name="target"/> is the
+    /// URL of <see cref="PdfButtonAction.Submit"/> or the URI of <see cref="PdfButtonAction.Uri"/> (required for
+    /// those) and null for <see cref="PdfButtonAction.None"/> and <see cref="PdfButtonAction.Reset"/>. Errors as
+    /// for <see cref="AddTextField"/>.
+    /// </summary>
+    public PdfDocument AddPushButton(string name, string caption, PdfButtonAction action = PdfButtonAction.None, string? target = null, float width = 120f, float height = 24f, PdfFieldOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(caption);
+        options ??= new PdfFieldOptions();
+        lock (_gate)
+        {
+            var h = Handle;
+            Interop.Check(Interop.WithOptionalUtf8(new[] { name, caption, target, options.Tooltip },
+                p => Native.pdfgen_doc_add_push_button(h, p[0], p[1], (int)action, p[2], width, height, options.Flags, p[3])));
+            GC.KeepAlive(this);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Adds an unsigned signature field as a block. Errors as for <see cref="AddTextField"/>.
+    /// </summary>
+    public PdfDocument AddSignatureField(string name, float width = 200f, float height = 50f, PdfFieldOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        options ??= new PdfFieldOptions();
+        lock (_gate)
+        {
+            var h = Handle;
+            Interop.Check(Interop.WithOptionalUtf8(new[] { name, options.Tooltip },
+                p => Native.pdfgen_doc_add_signature_field(h, p[0], width, height, options.Flags, p[1])));
             GC.KeepAlive(this);
         }
         return this;

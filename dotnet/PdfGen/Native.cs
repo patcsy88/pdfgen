@@ -141,6 +141,20 @@ internal static partial class Native
         IntPtr utf8Tooltip);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_listbox(
+        IntPtr doc, IntPtr utf8Name, IntPtr[] options, UIntPtr n, int[] selected, UIntPtr nSelected, float widthPt,
+        float heightPt, int flags, IntPtr utf8Tooltip);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_push_button(
+        IntPtr doc, IntPtr utf8Name, IntPtr utf8Caption, int action, IntPtr utf8Target, float widthPt, float heightPt,
+        int flags, IntPtr utf8Tooltip);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int pdfgen_doc_add_signature_field(
+        IntPtr doc, IntPtr utf8Name, float widthPt, float heightPt, int flags, IntPtr utf8Tooltip);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int pdfgen_doc_render(IntPtr doc, out IntPtr data, out UIntPtr len);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] internal static extern void pdfgen_buffer_free(IntPtr data, UIntPtr len);

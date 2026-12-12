@@ -76,6 +76,12 @@ int32_t pdfgen_doc_add_radio(PdfgenDoc* doc, char* group, char* export_value, in
 	int32_t flags, char* tooltip);
 int32_t pdfgen_doc_add_dropdown(PdfgenDoc* doc, char* name, char** options, size_t n, int32_t selected,
 	float width_pt, float height_pt, int32_t flags, char* tooltip);
+int32_t pdfgen_doc_add_listbox(PdfgenDoc* doc, char* name, char** options, size_t n, int32_t* selected,
+	size_t n_selected, float width_pt, float height_pt, int32_t flags, char* tooltip);
+int32_t pdfgen_doc_add_push_button(PdfgenDoc* doc, char* name, char* caption, int32_t action, char* target,
+	float width_pt, float height_pt, int32_t flags, char* tooltip);
+int32_t pdfgen_doc_add_signature_field(PdfgenDoc* doc, char* name, float width_pt, float height_pt, int32_t flags,
+	char* tooltip);
 int32_t pdfgen_doc_add_anchor(PdfgenDoc* doc, char* name);
 int32_t pdfgen_doc_add_bookmark(PdfgenDoc* doc, char* title, int32_t level);
 int32_t pdfgen_doc_link_last(PdfgenDoc* doc, int32_t kind, char* target);
@@ -107,7 +113,7 @@ import (
 	"unsafe"
 )
 
-// Font selects one of the four built-in faces. The values match the C ABI font codes.
+// Font selects one of the twelve built-in faces. The values match the C ABI font codes.
 type Font int32
 
 const (
@@ -115,6 +121,14 @@ const (
 	HelveticaBold
 	Courier
 	CourierBold
+	HelveticaOblique
+	HelveticaBoldOblique
+	CourierOblique
+	CourierBoldOblique
+	TimesRoman
+	TimesBold
+	TimesItalic
+	TimesBoldItalic
 )
 
 // Limit selects one per-document limit for Document.SetLimit and Document.GetLimit. The values match the C
@@ -261,8 +275,24 @@ const (
 	AnnotNote
 )
 
+// ButtonAction selects what a push button does, for Document.AddPushButton. The values match the C ABI
+// PDFGEN_BUTTON_* ids.
+type ButtonAction int32
+
+const (
+	// ButtonNone does nothing; the target must be nil.
+	ButtonNone ButtonAction = iota
+	// ButtonSubmit submits the form to the target URL, which is required.
+	ButtonSubmit
+	// ButtonReset resets the form; the target must be nil.
+	ButtonReset
+	// ButtonURI opens the target URI, which is required.
+	ButtonURI
+)
+
 // FieldOptions is what the form field methods of Document share. The zero value is no flags and no tooltip.
-// Multiline applies to text fields only: any other field with it set is a *Error with code -3.
+// Multiline applies to text fields only and MultiSelect to list boxes only: any other field with either set
+// is a *Error with code -3.
 type FieldOptions struct {
 	// Required: the viewer must have the field filled in.
 	Required bool
@@ -270,15 +300,18 @@ type FieldOptions struct {
 	ReadOnly bool
 	// Multiline: a text field takes several lines.
 	Multiline bool
+	// MultiSelect: a list box lets the user select several choices.
+	MultiSelect bool
 	// Tooltip is a description for assistive technology, 1 to 256 bytes (checked by Render); empty for none.
 	// PDF/UA mode needs one.
 	Tooltip string
 }
 
 const (
-	fieldFlagRequired  = 1
-	fieldFlagReadOnly  = 2
-	fieldFlagMultiline = 4
+	fieldFlagRequired    = 1
+	fieldFlagReadOnly    = 2
+	fieldFlagMultiline   = 4
+	fieldFlagMultiSelect = 8
 )
 
 func (o FieldOptions) flags() C.int32_t {
@@ -291,6 +324,9 @@ func (o FieldOptions) flags() C.int32_t {
 	}
 	if o.Multiline {
 		f |= fieldFlagMultiline
+	}
+	if o.MultiSelect {
+		f |= fieldFlagMultiSelect
 	}
 	return f
 }
@@ -950,7 +986,7 @@ func (d *Document) GetPageBandStyle(band Band) (BandStyle, error) {
 	if err != nil {
 		return BandStyle{}, err
 	}
-	if int32(font) > int32(CourierBold) {
+	if int32(font) > int32(TimesBoldItalic) {
 		return BandStyle{CustomFont: &CustomFont{s: d.s, code: int32(font)}, Size: float32(size)}, nil
 	}
 	return BandStyle{Font: Font(font), Size: float32(size)}, nil
@@ -1041,8 +1077,8 @@ func (d *Document) fontName(font int32) (string, error) {
 	return name, err
 }
 
-// FontName returns the PostScript name of a built-in face: Helvetica, Helvetica-Bold, Courier or
-// Courier-Bold. A value that is not one of the four is a *Error with code -3.
+// FontName returns the PostScript name of a built-in face (Helvetica, Helvetica-Bold, Courier, Times-Roman
+// and so on). A value that is not one of the twelve is a *Error with code -3.
 func (d *Document) FontName(font Font) (string, error) {
 	return d.fontName(int32(font))
 }
@@ -1063,7 +1099,7 @@ func (d *Document) FontNameWithFont(font *CustomFont) (string, error) {
 // are WinAnsi: printable ASCII and U+00A0 to U+00FF are themselves, and every other character (controls,
 // the euro sign, curly quotes, Cyrillic, CJK, emoji) is measured as the "?" that AddText draws in its place.
 // The empty string is 0. A size that is not finite and above 0, or so large that the width is not finite, or
-// a font that is not one of the four, is a *Error with code -3; invalid UTF-8 is a *Error with code -2; a
+// a font that is not one of the twelve, is a *Error with code -3; invalid UTF-8 is a *Error with code -2; a
 // text with a NUL character is rejected before any native call with a plain error (not a *Error).
 func (d *Document) TextWidth(text string, font Font, size float32) (float32, error) {
 	return d.textWidth(text, int32(font), size)
@@ -1448,6 +1484,98 @@ func (d *Document) AddDropdown(name string, choices []string, selected int, widt
 		defer C.free(unsafe.Pointer(t))
 		return call(func() C.int32_t {
 			return C.pdfgen_doc_add_dropdown(h, n, arr, C.size_t(len(choices)), C.int32_t(selected), C.float(width), C.float(height), opts.flags(), t)
+		})
+	})
+}
+
+// AddListbox adds a list box of choices (1 to 256 strings of 1 to 256 bytes) as a block. selected holds the
+// indexes of the chosen choices (none if empty); a negative index is a *Error with code -3, and an index past
+// the choices, or several indexes without MultiSelect, is reported by Render (code -4). Errors as for
+// AddTextField.
+func (d *Document) AddListbox(name string, choices []string, selected []int, width, height float32, opts FieldOptions) error {
+	sel := make([]int32, len(selected))
+	for i, s := range selected {
+		if s < 0 || s > math.MaxInt32 {
+			return &Error{Code: errArg, Message: "selected must be option indexes"}
+		}
+		sel[i] = int32(s)
+	}
+	return d.use(func(h *C.PdfgenDoc) error {
+		n, err := cString(name, "field name")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(n))
+		arr, free, err := cStrings(choices)
+		if err != nil {
+			return err
+		}
+		defer free()
+		t, err := optCString(opts.Tooltip, "tooltip")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(t))
+		var selp *C.int32_t
+		if len(sel) > 0 {
+			selp = (*C.int32_t)(unsafe.Pointer(&sel[0]))
+		}
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_listbox(h, n, arr, C.size_t(len(choices)), selp, C.size_t(len(sel)), C.float(width), C.float(height), opts.flags(), t)
+		})
+	})
+}
+
+// AddPushButton adds a push button labelled caption as a block, width by height points. action is what a click
+// does; target is the URL (ButtonSubmit) or URI (ButtonURI) it uses, and must be nil for ButtonNone and
+// ButtonReset. A missing or unexpected target is a *Error with code -3. Errors as for AddTextField.
+func (d *Document) AddPushButton(name, caption string, action ButtonAction, target *string, width, height float32, opts FieldOptions) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		n, err := cString(name, "field name")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(n))
+		c, err := cString(caption, "caption")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(c))
+		var tg *C.char
+		if target != nil {
+			tg, err = cString(*target, "target")
+			if err != nil {
+				return err
+			}
+			defer C.free(unsafe.Pointer(tg))
+		}
+		t, err := optCString(opts.Tooltip, "tooltip")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(t))
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_push_button(h, n, c, C.int32_t(action), tg, C.float(width), C.float(height), opts.flags(), t)
+		})
+	})
+}
+
+// AddSignatureField adds an unsigned signature field as a block, width by height points. Errors as for
+// AddTextField.
+func (d *Document) AddSignatureField(name string, width, height float32, opts FieldOptions) error {
+	return d.use(func(h *C.PdfgenDoc) error {
+		n, err := cString(name, "field name")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(n))
+		t, err := optCString(opts.Tooltip, "tooltip")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(t))
+		return call(func() C.int32_t {
+			return C.pdfgen_doc_add_signature_field(h, n, C.float(width), C.float(height), opts.flags(), t)
 		})
 	})
 }

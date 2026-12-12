@@ -174,3 +174,59 @@ func TestAnnotationsAndFieldsClosedDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestListboxButtonSignatureRender(t *testing.T) {
+	d := newDoc(t)
+	must(t, d.AddText("x", pdfgen.Helvetica, 12))
+	must(t, d.AddListbox("langs", []string{"go", "rust", "c"}, []int{0, 2}, 200, 80, pdfgen.FieldOptions{MultiSelect: true, Tooltip: "Languages"}))
+	must(t, d.AddListbox("single", []string{"a", "b"}, nil, 200, 80, pdfgen.FieldOptions{}))
+	url := "https://example.com/submit"
+	must(t, d.AddPushButton("send", "Send", pdfgen.ButtonSubmit, &url, 120, 24, pdfgen.FieldOptions{}))
+	must(t, d.AddPushButton("clear", "Clear", pdfgen.ButtonReset, nil, 120, 24, pdfgen.FieldOptions{}))
+	must(t, d.AddPushButton("noop", "Nothing", pdfgen.ButtonNone, nil, 120, 24, pdfgen.FieldOptions{}))
+	must(t, d.AddPushButton("web", "Open", pdfgen.ButtonURI, &url, 120, 24, pdfgen.FieldOptions{}))
+	must(t, d.AddSignatureField("sig", 200, 50, pdfgen.FieldOptions{Required: true}))
+	pdf, err := d.Render()
+	must(t, err)
+	out := qdf(t, checked(t, "listbox-button-signature.pdf", pdf))
+	for _, name := range []string{"langs", "single", "send", "clear", "noop", "web", "sig"} {
+		contains(t, out, "/T ("+name+")")
+	}
+	contains(t, out, "/FT /Sig")
+	if n := strings.Count(out, "/Subtype /Widget"); n != 7 {
+		t.Errorf("%d widgets, want 7", n)
+	}
+}
+
+func TestListboxButtonSignatureArgumentsRejected(t *testing.T) {
+	d := newDoc(t)
+	none := pdfgen.FieldOptions{}
+	url := "https://example.com/x"
+	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonSubmit, nil, 120, 24, none), -3, "")
+	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonURI, nil, 120, 24, none), -3, "")
+	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonNone, &url, 120, 24, none), -3, "")
+	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonReset, &url, 120, 24, none), -3, "")
+	wantError(t, d.AddListbox("l", []string{"a", "b"}, []int{0, -1}, 200, 80, none), -3, "")
+	multi := pdfgen.FieldOptions{MultiSelect: true}
+	wantError(t, d.AddTextField("t", "", 100, 20, multi), -3, "")
+	wantError(t, d.AddCheckbox("c", false, 14, multi), -3, "")
+	wantError(t, d.AddRadio("g", "a", false, 14, multi), -3, "")
+	wantError(t, d.AddDropdown("d", []string{"a"}, -1, 200, 20, multi), -3, "")
+	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonReset, nil, 120, 24, multi), -3, "")
+	wantError(t, d.AddSignatureField("s", 200, 50, multi), -3, "")
+	for _, bad := range []float32{0, -1, float32(math.NaN())} {
+		wantError(t, d.AddListbox("l", []string{"a"}, nil, bad, 80, none), -3, "")
+		wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonNone, nil, 120, bad, none), -3, "")
+		wantError(t, d.AddSignatureField("s", bad, 50, none), -3, "")
+	}
+	if _, ok := d.AddListbox("l", []string{"a\x00"}, nil, 200, 80, none).(*pdfgen.Error); ok {
+		t.Error("NUL choice error is a *pdfgen.Error")
+	}
+	d.Close()
+	if err := d.AddListbox("l", []string{"a"}, nil, 200, 80, none); err != pdfgen.ErrClosed {
+		t.Errorf("AddListbox after Close = %v, want ErrClosed", err)
+	}
+	if err := d.AddSignatureField("s", 200, 50, none); err != pdfgen.ErrClosed {
+		t.Errorf("AddSignatureField after Close = %v, want ErrClosed", err)
+	}
+}

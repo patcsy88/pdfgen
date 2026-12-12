@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { AnnotKind, Band, Font, Limit, MetadataField, PageSlot, PdfaLevel, PdfDocument, PdfError, PdfTable, PdfUaLevel, Permission } from '../src/index.js';
+import { AnnotKind, Band, ButtonAction, Font, Limit, MetadataField, PageSlot, PdfaLevel, PdfDocument, PdfError, PdfTable, PdfUaLevel, Permission } from '../src/index.js';
 import { n } from '../src/native.js';
 import { ITERATIONS, WORKERS, buildDocument } from './stress-worker.js';
 
@@ -1883,6 +1883,42 @@ describe('annotations and forms', () => {
       assert.ok(text.includes('/TU (Your name)'));
       assert.equal(text.split('/Subtype /Widget').length - 1, 6);
       assert.ok(text.includes('/V /large'));
+    });
+  });
+
+  it('adds list boxes, push buttons and signature fields', () => {
+    withDoc((doc) => {
+      doc.addListBox('lb', ['a', 'b', 'c'], { selected: [0, 2], multiSelect: true, height: 60, tooltip: 'Pick' });
+      doc.addListBox('lb_none', ['a', 'b']);
+      doc.addPushButton('go', 'Send', ButtonAction.Submit, 'https://example.com/form');
+      doc.addPushButton('reset', 'Clear', ButtonAction.Reset, null, { width: 80 });
+      doc.addPushButton('plain', 'Nothing', ButtonAction.None);
+      doc.addPushButton('link', 'Open', ButtonAction.Uri, 'https://example.com');
+      assert.equal(doc.addSignatureField('sig', { width: 180, height: 40, required: true }), doc);
+      const text = qdf(checked('new_fields.pdf', doc.render()));
+      for (const name of ['lb', 'lb_none', 'go', 'reset', 'plain', 'link', 'sig']) assert.ok(text.includes(`/T (${name})`), name);
+      assert.ok(text.includes('/TU (Pick)'));
+      assert.equal(text.split('/Subtype /Widget').length - 1, 7);
+    });
+  });
+
+  it('refuses bad list box, push button and signature field arguments', () => {
+    withDoc((doc) => {
+      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.Submit), argError);
+      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.Uri), argError);
+      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.None, 'https://example.com'), argError);
+      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.Reset, 'https://example.com'), argError);
+      assert.throws(() => doc.addListBox('l', ['a'], { selected: [-1] }), argError);
+      assert.throws(() => doc.addDropdown('d', ['a'], { multiSelect: true }), argError);
+      assert.throws(() => doc.addTextField('t', { multiSelect: true }), argError);
+      assert.throws(() => doc.addSignatureField('s', { multiSelect: true }), argError);
+      assert.throws(() => doc.addSignatureField('s', { multiline: true }), argError);
+      assert.throws(() => doc.addListBox('l', ['a'], { selected: 0 }), TypeError);
+      assert.throws(() => doc.addListBox('l', ['a'], { selected: [0.5] }), RangeError);
+      assert.throws(() => doc.addListBox('l', ['a'], { multiSelect: 1 }), TypeError);
+      assert.throws(() => doc.addPushButton('b', 5, ButtonAction.None), TypeError);
+      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.None, 5), TypeError);
+      assert.ok(!doc.render().includes('/AcroForm'));
     });
   });
 

@@ -4,7 +4,8 @@ package io.github.patcsy88.pdfgen;
  * What the form field methods of {@link PdfDocument} share: whether the field is required or read-only, whether a
  * text field is multi-line, and its tooltip. Immutable; start from {@link #none()} and chain, for example
  * {@code FieldOptions.none().required().tooltip("Your name")}. {@link #multiline()} applies to text fields only: any
- * other field with it set throws {@link PdfException} with code -3.
+ * other field with it set throws {@link PdfException} with code -3, and so does {@link #multiSelect()} on any field
+ * but a list box.
  */
 public final class FieldOptions {
     private static final FieldOptions NONE = new FieldOptions(0, null);
@@ -35,6 +36,11 @@ public final class FieldOptions {
     /** A text field takes several lines. */
     public FieldOptions multiline() {
         return new FieldOptions(flags | 4, tooltip);
+    }
+
+    /** A list box allows several selected entries. */
+    public FieldOptions multiSelect() {
+        return new FieldOptions(flags | 8, tooltip);
     }
 
     /**

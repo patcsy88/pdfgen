@@ -18,6 +18,7 @@ __all__ = [
     "AnnotKind",
     "Band",
     "BandStyle",
+    "ButtonAction",
     "CustomFont",
     "EncryptionInfo",
     "Font",
@@ -48,12 +49,20 @@ _bytes_from_buffer.argtypes = (C.c_void_p, C.c_ssize_t)
 
 
 class Font(enum.IntEnum):
-    """The four built-in faces. Values match the C ABI font codes."""
+    """The twelve built-in faces. Values match the C ABI font codes."""
 
     HELVETICA = 0
     HELVETICA_BOLD = 1
     COURIER = 2
     COURIER_BOLD = 3
+    HELVETICA_OBLIQUE = 4
+    HELVETICA_BOLD_OBLIQUE = 5
+    COURIER_OBLIQUE = 6
+    COURIER_BOLD_OBLIQUE = 7
+    TIMES_ROMAN = 8
+    TIMES_BOLD = 9
+    TIMES_ITALIC = 10
+    TIMES_BOLD_ITALIC = 11
 
 
 class Limit(enum.IntEnum):
@@ -112,6 +121,15 @@ class AnnotKind(enum.IntEnum):
     UNDERLINE = 1  # a red line under each line of a text block
     STRIKEOUT = 2  # a red line through each line of a text block
     NOTE = 3  # a sticky note in the left margin, on a text, image or SVG block
+
+
+class ButtonAction(enum.IntEnum):
+    """Push button actions for `PdfDocument.add_push_button`. Values match the C ABI `PDFGEN_BUTTON_*` ids."""
+
+    NONE = 0  # no action; takes no target
+    SUBMIT = 1  # submits the form to the target URL
+    RESET = 2  # resets the form; takes no target
+    URI = 3  # opens the target URI
 
 
 class PageSetup(NamedTuple):
@@ -196,11 +214,12 @@ def _uint32(value: int, name: str) -> int:
     return value
 
 
-def _field_flags(required: bool, read_only: bool, multiline: bool) -> int:
+def _field_flags(required: bool, read_only: bool, multiline: bool, multi_select: bool = False) -> int:
     return (
         (_n.FIELD_FLAG_REQUIRED if required else 0)
         | (_n.FIELD_FLAG_READONLY if read_only else 0)
         | (_n.FIELD_FLAG_MULTILINE if multiline else 0)
+        | (_n.FIELD_FLAG_MULTISELECT if multi_select else 0)
     )
 
 
@@ -1020,6 +1039,86 @@ class PdfDocument(_Handle):
         tip_b = None if tooltip is None else _utf8(tooltip, "tooltip")
         with self._use() as h:
             _check(_n.doc_add_dropdown(h, name_b, arr, n, sel, width, height, flags, tip_b))
+        return self
+
+    def add_listbox(
+        self,
+        name: str,
+        options: Iterable[str],
+        *,
+        selected: Iterable[int] = (),
+        width: float = 200.0,
+        height: float = 80.0,
+        required: bool = False,
+        read_only: bool = False,
+        multi_select: bool = False,
+        tooltip: str | None = None,
+    ) -> PdfDocument:
+        """Adds a list box of `options` (1 to 256 strings of 1 to 256 bytes) as a block. `selected` holds the
+        indexes of the chosen options (empty: none); a negative index raises PdfError (code -3), one past the
+        options, or several without `multi_select`, is checked by `render` (code -4). Errors as for
+        `add_text_field`; an `options` that is a single str raises TypeError.
+        """
+        if isinstance(options, str):
+            raise TypeError("options must be an iterable of str, not str")
+        flags = _field_flags(required, read_only, False, multi_select)
+        name_b = _utf8(name, "name")
+        arr, n = _cells(options)
+        indexes = list(selected)
+        for i in indexes:
+            if not isinstance(i, int) or isinstance(i, bool) or not -(2**31) <= i < 2**31:
+                raise ValueError("selected must hold integer indexes that fit a C int")
+        sel = (C.c_int32 * len(indexes))(*indexes)  # a negative index is refused by the library
+        tip_b = None if tooltip is None else _utf8(tooltip, "tooltip")
+        with self._use() as h:
+            _check(_n.doc_add_listbox(h, name_b, arr, n, sel, len(indexes), width, height, flags, tip_b))
+        return self
+
+    def add_push_button(
+        self,
+        name: str,
+        caption: str,
+        action: ButtonAction | int = ButtonAction.NONE,
+        target: str | None = None,
+        *,
+        width: float = 120.0,
+        height: float = 24.0,
+        required: bool = False,
+        read_only: bool = False,
+        tooltip: str | None = None,
+    ) -> PdfDocument:
+        """Adds a push button labelled `caption` as a block. `target` (None: none) is the URL of a SUBMIT or
+        the URI of a URI action; it is required for those (a missing one raises PdfError, code -1) and must be
+        None for NONE and RESET (else PdfError, code -3). An unknown `action` raises PdfError (code -3). Errors
+        as for `add_text_field`.
+        """
+        flags = _field_flags(required, read_only, False)
+        name_b = _utf8(name, "name")
+        caption_b = _utf8(caption, "caption")
+        action_id = _enum_id(action, "ButtonAction", "action")
+        target_b = None if target is None else _utf8(target, "target")
+        tip_b = None if tooltip is None else _utf8(tooltip, "tooltip")
+        with self._use() as h:
+            _check(_n.doc_add_push_button(h, name_b, caption_b, action_id, target_b, width, height, flags, tip_b))
+        return self
+
+    def add_signature_field(
+        self,
+        name: str,
+        *,
+        width: float = 200.0,
+        height: float = 50.0,
+        required: bool = False,
+        read_only: bool = False,
+        tooltip: str | None = None,
+    ) -> PdfDocument:
+        """Adds an empty signature field as a block, `width` by `height` points. Errors as for
+        `add_text_field`."""
+        flags = _field_flags(required, read_only, False)
+        name_b = _utf8(name, "name")
+        tip_b = None if tooltip is None else _utf8(tooltip, "tooltip")
+        with self._use() as h:
+            _check(_n.doc_add_signature_field(h, name_b, width, height, flags, tip_b))
         return self
 
     def add_raw_image(

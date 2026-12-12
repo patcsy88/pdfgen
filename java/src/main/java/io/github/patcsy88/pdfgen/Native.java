@@ -93,6 +93,9 @@ final class Native {
     private final MethodHandle docAddCheckbox;
     private final MethodHandle docAddRadio;
     private final MethodHandle docAddDropdown;
+    private final MethodHandle docAddListbox;
+    private final MethodHandle docAddPushButton;
+    private final MethodHandle docAddSignatureField;
     private final MethodHandle docRender;
     private final MethodHandle bufferFree;
     private final MethodHandle docGetPage;
@@ -178,6 +181,13 @@ final class Native {
                 JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, JAVA_FLOAT, JAVA_INT, ADDRESS));
         docAddDropdown = handle("pdfgen_doc_add_dropdown", FunctionDescriptor.of(
                 JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG, JAVA_INT, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT, ADDRESS));
+        docAddListbox = handle("pdfgen_doc_add_listbox", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT,
+                ADDRESS));
+        docAddPushButton = handle("pdfgen_doc_add_push_button", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT, ADDRESS));
+        docAddSignatureField = handle("pdfgen_doc_add_signature_field", FunctionDescriptor.of(
+                JAVA_INT, ADDRESS, ADDRESS, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT, ADDRESS));
         docRender = handle("pdfgen_doc_render", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
         bufferFree = handle("pdfgen_buffer_free", FunctionDescriptor.ofVoid(ADDRESS, JAVA_LONG));
         docGetPage = handle("pdfgen_doc_get_page", FunctionDescriptor.of(
@@ -544,6 +554,35 @@ final class Native {
         try {
             return (int) docAddDropdown.invokeExact(doc, name, options, count, selected, widthPt, heightPt, flags,
                     tooltip);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddListbox(MemorySegment doc, MemorySegment name, MemorySegment options, long count, MemorySegment selected,
+            long selectedCount, float widthPt, float heightPt, int flags, MemorySegment tooltip) {
+        try {
+            return (int) docAddListbox.invokeExact(doc, name, options, count, selected, selectedCount, widthPt,
+                    heightPt, flags, tooltip);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddPushButton(MemorySegment doc, MemorySegment name, MemorySegment caption, int action,
+            MemorySegment target, float widthPt, float heightPt, int flags, MemorySegment tooltip) {
+        try {
+            return (int) docAddPushButton.invokeExact(doc, name, caption, action, target, widthPt, heightPt, flags,
+                    tooltip);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    int docAddSignatureField(MemorySegment doc, MemorySegment name, float widthPt, float heightPt, int flags,
+            MemorySegment tooltip) {
+        try {
+            return (int) docAddSignatureField.invokeExact(doc, name, widthPt, heightPt, flags, tooltip);
         } catch (Throwable t) {
             throw rethrow(t);
         }

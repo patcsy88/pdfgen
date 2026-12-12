@@ -1401,6 +1401,48 @@ public partial class PdfTests
     }
 
     [Fact]
+    public void ListBoxPushButtonsAndSignatureFieldRenderAndPassQpdf()
+    {
+        using var doc = new PdfDocument();
+        doc.AddListbox("fruit", new[] { "apple", "pear", "plum" }, new[] { 0, 2 }, 200f, 80f, new PdfFieldOptions { MultiSelect = true, Tooltip = "Fruit" });
+        doc.AddListbox("single", new[] { "a", "b" });
+        Assert.Same(doc, doc.AddPushButton("go", "Send", PdfButtonAction.Submit, "https://example.com/submit"));
+        doc.AddPushButton("clear", "Clear", PdfButtonAction.Reset);
+        doc.AddPushButton("web", "Open", PdfButtonAction.Uri, "https://example.com/");
+        doc.AddPushButton("nothing", "Nothing");
+        Assert.Same(doc, doc.AddSignatureField("sig", 200f, 50f, new PdfFieldOptions { Required = true, Tooltip = "Sign here" }));
+        var path = CheckValid("dotnet_listbox_button_signature.pdf", doc.Render());
+        var text = QdfText(path);
+        foreach (var name in new[] { "fruit", "single", "go", "clear", "web", "nothing", "sig" })
+            Assert.Contains($"/T ({name})", text);
+        Assert.Contains("/FT /Sig", text);
+        Assert.Equal(7, text.Split("/Subtype /Widget").Length - 1);
+    }
+
+    [Fact]
+    public void ListBoxPushButtonAndSignatureArgumentErrorsThrowCodeMinus3()
+    {
+        using var doc = new PdfDocument().AddText("x");
+        foreach (var sel in new[] { -1, -2, int.MinValue })
+            Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddListbox("l", new[] { "a" }, new[] { sel })).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.Submit)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.Uri)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.None, "https://example.com/")).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.Reset, "https://example.com/")).Code);
+        var multi = new PdfFieldOptions { MultiSelect = true };
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddTextField("t", null, 100f, 20f, multi)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddCheckbox("c", false, 14f, multi)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddDropdown("d", new[] { "a" }, null, 200f, 20f, multi)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.None, null, 120f, 24f, multi)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddSignatureField("s", 200f, 50f, multi)).Code);
+        foreach (var bad in new[] { 0f, -1f, float.NaN })
+            Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddSignatureField("s", bad)).Code);
+        Assert.Throws<ArgumentNullException>(() => doc.AddListbox("l", null!));
+        Assert.Throws<ArgumentNullException>(() => doc.AddPushButton("b", null!));
+        Assert.DoesNotContain("/AcroForm", PdfText(doc.Render()));
+    }
+
+    [Fact]
     public void RefusedAnnotationsAndFieldArgumentsThrowCodeMinus3AndChangeNothing()
     {
         using var doc = new PdfDocument();

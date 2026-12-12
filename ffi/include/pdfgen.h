@@ -36,12 +36,21 @@ extern "C" {
 #define PDFGEN_ERR_CORE (-4)  /* the PDF engine rejected the input; see pdfgen_last_error() */
 #define PDFGEN_ERR_PANIC (-5) /* internal panic, caught at the boundary */
 
-/* Font codes for pdfgen_doc_add_text(): the four built-in PDF base fonts (WinAnsi encoding). Codes 4 and
- * above come from pdfgen_doc_add_font() and are valid for that document only. */
+/* Font codes for pdfgen_doc_add_text(): the twelve built-in PDF base fonts (WinAnsi encoding), in the order of
+ * `Font::ALL` in the core. Codes 12 and above come from pdfgen_doc_add_font() and are valid for that document
+ * only. */
 #define PDFGEN_FONT_HELVETICA 0
 #define PDFGEN_FONT_HELVETICA_BOLD 1
 #define PDFGEN_FONT_COURIER 2
 #define PDFGEN_FONT_COURIER_BOLD 3
+#define PDFGEN_FONT_HELVETICA_OBLIQUE 4
+#define PDFGEN_FONT_HELVETICA_BOLD_OBLIQUE 5
+#define PDFGEN_FONT_COURIER_OBLIQUE 6
+#define PDFGEN_FONT_COURIER_BOLD_OBLIQUE 7
+#define PDFGEN_FONT_TIMES_ROMAN 8
+#define PDFGEN_FONT_TIMES_BOLD 9
+#define PDFGEN_FONT_TIMES_ITALIC 10
+#define PDFGEN_FONT_TIMES_BOLD_ITALIC 11
 
 /* Limit ids for pdfgen_doc_set_limit() and pdfgen_doc_get_limit(). Each document has its own limits. The
  * value of a limit may be anything from its lowest value up to its default, which is also its highest: the default and the

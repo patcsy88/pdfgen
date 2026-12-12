@@ -168,6 +168,61 @@ public class AnnotationsFormsTest {
     }
 
     @Test
+    public void listBoxPushButtonAndSignatureFieldRenderAndPassQpdf() {
+        try (PdfDocument doc = new PdfDocument()) {
+            assertSame(doc.addListbox("pets", List.of("cat", "dog", "fish"), List.of(1)), doc);
+            doc.addListbox("multi", List.of("a", "b", "c"), List.of(0, 2), 150f, 60f,
+                    FieldOptions.none().multiSelect().tooltip("Pick some"));
+            doc.addListbox("empty", List.of("a"), List.of());
+            doc.addPushButton("ok", "OK", ButtonAction.NONE, null);
+            doc.addPushButton("send", "Send", ButtonAction.SUBMIT, "https://example.com/form");
+            doc.addPushButton("reset", "Reset", ButtonAction.RESET, null, 100f, 30f, FieldOptions.none());
+            doc.addPushButton("home", "Home", ButtonAction.URI, "https://example.com");
+            assertSame(doc.addSignatureField("sig"), doc);
+            doc.addSignatureField("sig2", 150f, 40f, FieldOptions.none().tooltip("Sign here"));
+            String text = qdf(checked("listbox-button-signature.pdf", doc.render()));
+            assertTrue(text.contains("/AcroForm"));
+            assertTrue(text.contains("/FT /Sig"));
+            for (String name : new String[] {"pets", "multi", "empty", "ok", "send", "reset", "home", "sig", "sig2"}) {
+                assertTrue(text.contains("/T (" + name + ")"), name);
+            }
+            assertEquals(text.split("/Subtype /Widget", -1).length - 1, 9);
+        }
+    }
+
+    @Test
+    public void refusedListBoxButtonAndSignatureArgumentsRaiseAndLeaveTheDocumentUnchanged() {
+        try (PdfDocument doc = new PdfDocument()) {
+            doc.addText("x");
+            byte[] before = doc.render();
+            code(Native.ERR_ARG, () -> doc.addListbox("l", List.of("a"), List.of(-1)));
+            code(Native.ERR_ARG, () -> doc.addListbox("l", List.of("a", "b"), List.of(0, -2)));
+            code(Native.ERR_ARG, () -> doc.addListbox("l", List.of("a"), List.of(), 200f, 80f,
+                    FieldOptions.none().multiline()));
+            code(Native.ERR_ARG, () -> doc.addPushButton("b", "B", ButtonAction.NONE, "https://example.com"));
+            code(Native.ERR_ARG, () -> doc.addPushButton("b", "B", ButtonAction.RESET, "https://example.com"));
+            code(-1, () -> doc.addPushButton("b", "B", ButtonAction.SUBMIT, null));
+            code(-1, () -> doc.addPushButton("b", "B", ButtonAction.URI, null));
+            // multiSelect belongs to list boxes only.
+            FieldOptions multi = FieldOptions.none().multiSelect();
+            code(Native.ERR_ARG, () -> doc.addTextField("t", null, 200f, 20f, multi));
+            code(Native.ERR_ARG, () -> doc.addCheckbox("c", false, 14f, multi));
+            code(Native.ERR_ARG, () -> doc.addRadio("g", "a", false, 14f, multi));
+            code(Native.ERR_ARG, () -> doc.addDropdown("d", List.of("a"), -1, 200f, 20f, multi));
+            code(Native.ERR_ARG, () -> doc.addPushButton("b", "B", ButtonAction.NONE, null, 120f, 24f, multi));
+            code(Native.ERR_ARG, () -> doc.addSignatureField("s", 200f, 50f, multi));
+            code(Native.ERR_ARG, () -> doc.addSignatureField("s", 0f, 50f, FieldOptions.none()));
+            assertTrue(Arrays.equals(before, doc.render()));
+            expectThrows(NullPointerException.class, () -> doc.addListbox("l", null, List.of()));
+            expectThrows(NullPointerException.class, () -> doc.addListbox("l", List.of("a"), null));
+            expectThrows(NullPointerException.class, () -> doc.addPushButton("b", "B", null, null));
+            expectThrows(IllegalArgumentException.class, () -> doc.addPushButton("b", "B\0", ButtonAction.NONE, null));
+        }
+        assertTrue(renderFails(d -> d.addListbox("l", List.of("a", "b"), List.of(0, 1))).contains("l"));
+        assertTrue(renderFails(d -> d.addListbox("l", List.of("a"), List.of(1))).contains("out of range"));
+    }
+
+    @Test
     public void aPdfAFileRefusesFields() {
         String msg = renderFails(d -> d.addCheckbox("c", false, 14f, FieldOptions.none().tooltip("box"))
                 .setPdfa(PdfaLevel.A4));

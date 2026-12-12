@@ -775,11 +775,14 @@ not a certificate: no screen reader or other validator was used.
 ### Annotations and forms
 
 Added in v0.7.1. A text block can carry a highlight, an underline or a strike-out, a text, image or SVG
-block can carry a sticky note, and a document can hold a fillable form: text fields, check boxes, radio buttons and
-drop-down lists, each a block in the flow. Every annotation and field has an appearance stream, so the file looks
-right in any viewer. No action of any kind is written (no JavaScript, submit or reset button, calculation or
-`/AA`): the viewer fills the form and the user saves the file. A document with neither annotations nor fields
-renders byte for byte as before (design: `docs/design/annotations-forms.md`).
+block can carry a sticky note, and a document can hold a fillable form: text fields, check boxes, radio buttons,
+drop-down lists, list boxes, push buttons and unsigned signature fields, each a block in the flow. Every annotation
+and field has an appearance stream, so the file looks right in any viewer. The only actions written are those of a
+push button (submit the form to an `http` or `https` address, reset it, or open a link); no JavaScript, calculation or
+`/AA` is ever written, and nothing here can make a script action. The viewer fills the form and the user saves the
+file. A document with neither annotations nor fields renders byte for byte as before (design:
+`docs/design/annotations-forms.md`). The list box, push button and signature field are not in a release yet (the last
+is v0.8.3).
 
 | Where | Annotate the last block | Text field | Check box | Radio button | Drop-down |
 |---|---|---|---|---|---|
@@ -791,14 +794,35 @@ renders byte for byte as before (design: `docs/design/annotations-forms.md`).
 | Java | `annotateLast(PdfAnnotKind, String)`; `PdfAnnotKind.HIGHLIGHT`, `UNDERLINE`, `STRIKEOUT`, `NOTE` | `addTextField(name, value)`, `addTextField(name, value, width, height, FieldOptions)` | `addCheckbox(name, checked)`, `addCheckbox(name, checked, size, FieldOptions)` | `addRadio(group, exportValue, selected)`, `addRadio(group, exportValue, selected, size, FieldOptions)` | `addDropdown(name, List<String> choices, int selected)`, `addDropdown(name, choices, selected, width, height, FieldOptions)` |
 | Go | `AnnotateLast(AnnotKind, string) error`; `AnnotHighlight`, `AnnotUnderline`, `AnnotStrikeOut`, `AnnotNote` | `AddTextField(name, value string, width, height float32, FieldOptions) error` | `AddCheckbox(name string, checked bool, size float32, FieldOptions) error` | `AddRadio(group, exportValue string, selected bool, size float32, FieldOptions) error` | `AddDropdown(name string, choices []string, selected int, width, height float32, FieldOptions) error` |
 
-The field options are the flags `required`, `read_only` and `multiline` and the tooltip: `PDFGEN_FIELD_FLAG_REQUIRED` (1),
-`PDFGEN_FIELD_FLAG_READONLY` (2) and `PDFGEN_FIELD_FLAG_MULTILINE` (4) in the C ABI, the `Field` struct in Rust, a
-`PdfFieldOptions` record (`Required`, `ReadOnly`, `Multiline`, `Tooltip`) in .NET, a `FieldOptions` object in Go (the
-same four names) and a chainable `FieldOptions.none().required().readOnly().multiline().tooltip(text)` in Java; Node.js
-and Python take them as options and keyword arguments. `multiline` is for text fields only (any other field with it set
-is error code `-3`). The defaults are 200 by 20 pt for a text field and a drop-down and a 14 pt square for a check box
-and a radio button, where a wrapper has defaults. A drop-down's `selected` is an index, or none (`-1` in C, Go and Java,
-`None` in Python and .NET, left out in Node.js); another negative value is `-3`.
+The list box, push button and signature field:
+
+| Where | List box | Push button | Signature field |
+|---|---|---|---|
+| Rust | `FieldKind::ListBox { options, selected: Vec<usize>, multi_select }` | `FieldKind::PushButton { caption, action }`; `ButtonAction::{None, Submit { url }, Reset, Uri { uri }}` | `FieldKind::Signature` |
+| C ABI | `pdfgen_doc_add_listbox(doc, name, options, n, selected, n_selected, width_pt, height_pt, flags, tooltip)` | `pdfgen_doc_add_push_button(doc, name, caption, action, target, width_pt, height_pt, flags, tooltip)`; `PDFGEN_BUTTON_NONE` (0), `_SUBMIT` (1), `_RESET` (2), `_URI` (3) | `pdfgen_doc_add_signature_field(doc, name, width_pt, height_pt, flags, tooltip)` |
+| .NET | `AddListbox(name, IReadOnlyList<string> choices, IReadOnlyList<int>? selected, width, height, PdfFieldOptions?)` | `AddPushButton(name, caption, PdfButtonAction action, string? target, width, height, PdfFieldOptions?)`; `PdfButtonAction.None`, `Submit`, `Reset`, `Uri` | `AddSignatureField(name, width, height, PdfFieldOptions?)` |
+| Node.js | `addListBox(name, choices, { selected, multiSelect, width, height, required, readOnly, tooltip })` | `addPushButton(name, caption, action, target, { width, height, required, readOnly, tooltip })`; `ButtonAction.None`, `Submit`, `Reset`, `Uri` | `addSignatureField(name, { width, height, required, readOnly, tooltip })` |
+| Python | `add_listbox(name, options, *, selected=(), width, height, required, read_only, multi_select, tooltip)` | `add_push_button(name, caption, action=ButtonAction.NONE, target=None, *, width, height, required, read_only, tooltip)`; `ButtonAction.NONE`, `SUBMIT`, `RESET`, `URI` | `add_signature_field(name, *, width, height, required, read_only, tooltip)` |
+| Java | `addListbox(name, List<String> choices, List<Integer> selected)`, `addListbox(name, choices, selected, width, height, FieldOptions)` | `addPushButton(name, caption, ButtonAction action, String target)`, `addPushButton(name, caption, action, target, width, height, FieldOptions)`; `ButtonAction.NONE`, `SUBMIT`, `RESET`, `URI` | `addSignatureField(name)`, `addSignatureField(name, width, height, FieldOptions)` |
+| Go | `AddListbox(name string, choices []string, selected []int, width, height float32, FieldOptions) error` | `AddPushButton(name, caption string, action ButtonAction, target *string, width, height float32, FieldOptions) error`; `ButtonNone`, `ButtonSubmit`, `ButtonReset`, `ButtonURI` | `AddSignatureField(name string, width, height float32, FieldOptions) error` |
+
+The field options are the flags `required`, `read_only`, `multiline` and `multi_select` and the tooltip:
+`PDFGEN_FIELD_FLAG_REQUIRED` (1), `PDFGEN_FIELD_FLAG_READONLY` (2), `PDFGEN_FIELD_FLAG_MULTILINE` (4) and
+`PDFGEN_FIELD_FLAG_MULTISELECT` (8) in the C ABI, the `Field` struct in Rust, a `PdfFieldOptions` record (`Required`,
+`ReadOnly`, `Multiline`, `MultiSelect`, `Tooltip`) in .NET, a `FieldOptions` object in Go (the same five names) and a
+chainable `FieldOptions.none().required().readOnly().multiline().multiSelect().tooltip(text)` in Java; Node.js and
+Python take them as options and keyword arguments. `multiline` is for text fields only and `multi_select` for list
+boxes only (through the C ABI any other field with either set is error code `-3`, as is `multiline` on a list box). The
+defaults, where a wrapper has them, are 200 by
+20 pt for a text field and a drop-down, 200 by 80 pt for a list box, 120 by 24 pt for a push button, 200 by 50 pt for a
+signature field, and a 14 pt square for a check box and a radio button. A drop-down's `selected` is an index, or none
+(`-1` in C, Go and Java, `None` in Python and .NET, left out in Node.js); another negative value is `-3`. A list box's
+`selected` is a list of indexes (empty for none; in C, a pointer and a count, with NULL allowed only for a count of 0);
+a negative index is `-3`.
+
+A push button's `target` must be absent (NULL, `null`, `None`) for the actions `None` and `Reset`, which is `-3`
+otherwise, and present for `Submit` and `Uri`: through the C ABI a NULL target there is error code `-1`, not `-3`, and
+the wrappers pass that on.
 
 - **Annotations** attach to the most recently added block, like `link_last`, and may be combined with a link. `contents`
   is 1 to 4096 bytes (`MAX_ANNOT_CONTENTS_BYTES`), not blank, with no control character except TAB, LF and CR. A
@@ -830,29 +854,47 @@ and a radio button, where a wrapper has defaults. A drop-down's `selected` is an
     export value that is not 1 to 64 printable ASCII bytes (`MAX_FIELD_EXPORT_BYTES`), holds `/`, is `Off`, or repeats
     in the group; a group of more than 64 buttons (`MAX_RADIO_BUTTONS`), with two selected buttons, or whose buttons
     disagree on `required` or `read_only`.
-  Through the C ABI a size that is not finite and above 0, a flag other than the three, and `multiline` outside a
-  text field are found at once (`-3`), and the document is unchanged.
+  - a list box: the options follow the drop-down rules; `selected` holds an index past the last option, an index twice,
+    or, without `multi_select`, more than one index;
+  - a push button whose caption is not 1 to 128 bytes (`MAX_CAPTION_BYTES`), holds a control character or is blank, or
+    whose action address is not a valid link address (1 to 2048 printable ASCII bytes, with a scheme) or, for a
+    submit, whose scheme is not `http` or `https`; a URI action takes the schemes of a link (`http`, `https`, `mailto`).
+  The width and height rule above (8 to 495 pt by 8 to 700 pt) holds for every field but a check box and a radio
+  button. Through the C ABI a size that is not finite and above 0, a flag other than the four, `multiline` outside a
+  text field, `multi_select` outside a list box, and a push button's unknown action or misplaced target are found at
+  once (`-3`, or `-1` for a missing target), and the document is unchanged.
 - **What it writes.** The catalog gets an `/AcroForm` with `/Fields`, `/DA` and `/DR` (Helvetica as `/Helv`, no
   added font object; no `NeedAppearances`). A text field, check box and drop-down is one widget that is also the field;
   a radio group is a parent field (value the selected export value, or `/Off`) with a widget per button. Widgets are in
   the page's `/Annots` beside links, carry the Print flag, and have `/TU` and `/Contents` when there is a tooltip. A
   value is stored in full as a PDF text string (`/V`; an empty text value writes none).
+  A list box is a choice field (`/FT /Ch`, no combo flag; the multi-select flag when `multi_select`) with `/Opt`, the
+  chosen options as `/V` and their indexes as `/I`. A push button is a `/FT /Btn` push-button widget whose `/A` is a
+  `SubmitForm` (the address as a URL file specification, HTML form encoding), a `ResetForm` or a `URI` action, or no
+  action. A signature field is `/FT /Sig` with an appearance and no value; the document has no `/SigFlags`, so a
+  viewer or an external signing tool (Acrobat, pyHanko, LibreOffice) can sign it. The library never signs.
 - **Appearance streams are Helvetica only, at a fixed style:** a 1 pt black border and a white background; text of at
   most 12 pt (the height less 4 pt, if smaller); a multi-line value is wrapped like text and clipped to the box; a
   check mark, radio dot and drop-down arrow are drawn as paths. A character outside WinAnsi, in a text value or a
   drop-down option, is drawn as `?` in the appearance; the stored value is unchanged and shows correctly once a viewer
-  regenerates the field. There is no choice of colour or font.
+  regenerates the field. A list box shows as many options from the first as its height fits (12 pt type, 14 pt rows),
+  the chosen ones highlighted; a push button shows its caption (Helvetica, a character outside WinAnsi is drawn as
+  `?`) centred in a grey bevelled box; a signature field is an empty box with a dashed grey outline and no text. There
+  is no choice of colour or font.
 - **PDF/A:** every field is refused (`Error::BadPdfa`, naming the block): the Helvetica of the appearance cannot be
   embedded. Markup and note annotations are allowed and validate as PDF/A-4.
-- **PDF/UA:** a text field and a drop-down are refused (`Error::BadPdfUa`) for the same reason, a check box or radio
-  button is allowed and needs a tooltip, and a field with a bad rule reports `BadField` first. Each widget (each radio
+- **PDF/UA:** a text field, a drop-down, a list box and a push button are refused (`Error::BadPdfUa`) for the same
+  reason (their text is drawn in the unembedded Helvetica); a check box, a radio button and a signature field are
+  allowed and need a tooltip, and a field with a bad rule reports `BadField` first. Each widget (each radio
   button) is a `Form` structure element and each annotation an `Annot` element, in reading order after its block,
   holding an object reference; the annotation `/Contents` and the tooltip give the text. With both modes set, PDF/A
   names the field first.
 - **The content cap.** Annotations and fields count against `max_content_bytes` (and fail with `TooLarge`): an
   annotation 640 bytes and its `/Contents` as written for each page it appears on, and 192 for each quad; a field 256
-  bytes, its strings as written, and 192 bytes plus the content for each appearance stream. In PDF/UA mode each one
-  adds 128 bytes and an object reference.
+  bytes, its strings as written, and 192 bytes plus the content for each appearance stream; a list box adds 64 bytes,
+  three times each option as written and 12 bytes per selected index, and a push button 192 bytes, twice its caption as
+  written and, with an address, 64 bytes and twice the address as written. In PDF/UA mode each one adds 128 bytes and
+  an object reference.
 
 ```rust
 use pdfgen_core::{AnnotKind, Document, Field, FieldKind, Font};
@@ -872,9 +914,11 @@ doc.add_field(Field {
 });
 ```
 
-Not supported, on purpose: actions and scripts, signatures, push buttons, list boxes, password, comb and rich-text
-fields, free-text, ink, shape, stamp and attachment annotations, replies, annotations on tables or SVG, fields side by side
-or beside text (a label is a text block above the field), and a choice of field or annotation colours and fonts.
+Not supported, on purpose: scripts and every action but a push button's submit, reset and URI, signing (a signature
+field is an empty placeholder: the library writes no signature, no `/SigFlags` and no certificate), password, comb and
+rich-text fields, file-select fields, free-text, ink, shape, stamp and attachment annotations, replies, annotations on
+tables or SVG, fields side by side or beside text (a label is a text block above the field), and a choice of field or
+annotation colours and fonts.
 
 ### HTML and CSS
 
@@ -1623,7 +1667,7 @@ pointee types are not compared.
 | `pdfgen_doc_add_anchor(doc, name)` / `pdfgen_doc_add_bookmark(doc, title, level)` | name a place; add an outline entry for the place of the next content |
 | `pdfgen_doc_link_last(doc, kind, target)` | make the last text, image or SVG block a link (`PDFGEN_LINK_URI`, `PDFGEN_LINK_ANCHOR`) |
 | `pdfgen_doc_annotate_last(doc, kind, contents)` | annotate the last block (`PDFGEN_ANNOT_HIGHLIGHT`, `_UNDERLINE`, `_STRIKEOUT`, `_NOTE`) |
-| `pdfgen_doc_add_text_field(...)` / `pdfgen_doc_add_checkbox(...)` / `pdfgen_doc_add_radio(...)` / `pdfgen_doc_add_dropdown(...)` | add a form field as a block (`PDFGEN_FIELD_FLAG_*`) |
+| `pdfgen_doc_add_text_field(...)` / `pdfgen_doc_add_checkbox(...)` / `pdfgen_doc_add_radio(...)` / `pdfgen_doc_add_dropdown(...)` / `pdfgen_doc_add_listbox(...)` / `pdfgen_doc_add_push_button(...)` / `pdfgen_doc_add_signature_field(...)` | add a form field as a block (`PDFGEN_FIELD_FLAG_*`; a push button takes a `PDFGEN_BUTTON_*` action) |
 | `pdfgen_doc_name_font(doc, name, font)` / `pdfgen_doc_add_html(doc, html, len, flags)` | name an added font for CSS `font-family`; add an HTML page (UTF-8, `len` bytes, at most 16 MiB; `PDFGEN_HTML_BOOKMARKS`) |
 | `pdfgen_doc_get_page(doc, &w, &h, &mt, &mr, &mb, &ml)` / `pdfgen_doc_get_pdfa(doc, &level)` / `pdfgen_doc_get_pdfua(doc, &level)` / `pdfgen_doc_get_encryption(doc, &level, &permissions)` | read back the page, the PDF/A and PDF/UA levels, the encryption level and permissions (the passwords are never readable) |
 | `pdfgen_doc_get_metadata(doc, field, &data, &len)` / `pdfgen_doc_get_page_text(doc, slot, &data, &len)` | read a metadata field or a header/footer slot as UTF-8 text; unset is `*data == NULL`, `*len == 0`; otherwise `*len` counts the NUL and the buffer is freed with `pdfgen_buffer_free(data, len)` |

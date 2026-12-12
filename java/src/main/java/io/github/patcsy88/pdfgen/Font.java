@@ -1,11 +1,19 @@
 package io.github.patcsy88.pdfgen;
 
-/** The four built-in faces. {@code code} matches the C ABI font codes. */
+/** The twelve built-in faces. {@code code} matches the C ABI font codes. */
 public enum Font {
     HELVETICA(0),
     HELVETICA_BOLD(1),
     COURIER(2),
-    COURIER_BOLD(3);
+    COURIER_BOLD(3),
+    HELVETICA_OBLIQUE(4),
+    HELVETICA_BOLD_OBLIQUE(5),
+    COURIER_OBLIQUE(6),
+    COURIER_BOLD_OBLIQUE(7),
+    TIMES_ROMAN(8),
+    TIMES_BOLD(9),
+    TIMES_ITALIC(10),
+    TIMES_BOLD_ITALIC(11);
 
     final int code;
 

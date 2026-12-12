@@ -151,6 +151,37 @@ doc_add_dropdown = _declare(
     C.c_char_p,
 )
 
+doc_add_listbox = _declare(
+    "pdfgen_doc_add_listbox",
+    C.c_int32,
+    _p,
+    C.c_char_p,
+    _p,
+    C.c_size_t,
+    _p,
+    C.c_size_t,
+    C.c_float,
+    C.c_float,
+    C.c_int32,
+    C.c_char_p,
+)
+doc_add_push_button = _declare(
+    "pdfgen_doc_add_push_button",
+    C.c_int32,
+    _p,
+    C.c_char_p,
+    C.c_char_p,
+    C.c_int32,
+    C.c_char_p,
+    C.c_float,
+    C.c_float,
+    C.c_int32,
+    C.c_char_p,
+)
+doc_add_signature_field = _declare(
+    "pdfgen_doc_add_signature_field", C.c_int32, _p, C.c_char_p, C.c_float, C.c_float, C.c_int32, C.c_char_p
+)
+
 ANNOT_HIGHLIGHT = 0
 ANNOT_UNDERLINE = 1
 ANNOT_STRIKEOUT = 2
@@ -158,6 +189,11 @@ ANNOT_NOTE = 3
 FIELD_FLAG_REQUIRED = 1
 FIELD_FLAG_READONLY = 2
 FIELD_FLAG_MULTILINE = 4
+FIELD_FLAG_MULTISELECT = 8
+BUTTON_NONE = 0
+BUTTON_SUBMIT = 1
+BUTTON_RESET = 2
+BUTTON_URI = 3
 HTML_BOOKMARKS = 1
 ENCRYPT_OFF = 0
 ENCRYPT_AES256 = 1

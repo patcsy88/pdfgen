@@ -130,7 +130,7 @@ public final class PdfDocument extends NativeHandle {
      * Sets the PDF/A level {@link #render()} conforms to: {@link PdfaLevel#OFF} (the default, an ordinary PDF 2.0 file)
      * or {@link PdfaLevel#A4}. A PDF/A file has an XMP stream with the PDF/A identification (even with no metadata),
      * no Info dictionary (the dates are in the XMP), an sRGB output intent and the Print flag on link annotations, and
-     * it embeds every font. The four built-in faces are not embedded, so every piece of text needs a font from
+     * it embeds every font. The built-in faces are not embedded, so every piece of text needs a font from
      * {@link #addFont(byte[])} and a table needs {@link #addTable(PdfTable, CustomFont)}.
      *
      * <p>{@link #render()} throws {@link PdfException} with code -4, and a message that names the block (its zero-based
@@ -531,6 +531,115 @@ public final class PdfDocument extends NativeHandle {
         }
         return addDropdown(name, choices, selected.isPresent() ? unsigned(selected.getAsInt(), "selected") : -1, width,
                 height, options);
+    }
+
+    /** A 200 by 80 pt list box, as {@link #addListbox(String, List, List, float, float, FieldOptions)} with no options. */
+    public PdfDocument addListbox(String name, List<String> choices, List<Integer> selected) {
+        return addListbox(name, choices, selected, 200f, 80f, FieldOptions.none());
+    }
+
+    /**
+     * Adds a list box of {@code choices} (1 to 256 strings of 1 to 256 bytes) as a block. {@code selected} holds the
+     * indexes of the chosen choices (empty for none); a negative index throws {@link PdfException} with code -3,
+     * while an index past the choices, a repeated one, or several without {@link FieldOptions#multiSelect()} are
+     * reported by {@link #render()} (code -4). Errors as for
+     * {@link #addTextField(String, String, float, float, FieldOptions)}.
+     *
+     * @throws NullPointerException if {@code choices}, {@code selected} (or one of its items) or {@code options} is
+     *     null
+     */
+    public PdfDocument addListbox(String name, List<String> choices, List<Integer> selected, float width,
+            float height, FieldOptions options) {
+        if (choices == null) {
+            throw new NullPointerException("choices must not be null");
+        }
+        if (selected == null) {
+            throw new NullPointerException("selected must not be null");
+        }
+        if (options == null) {
+            throw new NullPointerException("options must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment n = utf8(arena, name, "name");
+            String[] items = choices.toArray(new String[0]);
+            MemorySegment array = cellArray(arena, items);
+            MemorySegment chosen = MemorySegment.NULL;
+            if (!selected.isEmpty()) {
+                chosen = arena.allocate(MemoryLayout.sequenceLayout(selected.size(), ValueLayout.JAVA_INT));
+                int i = 0;
+                for (Integer index : selected) {
+                    if (index == null) {
+                        throw new NullPointerException("selected must not contain null");
+                    }
+                    chosen.setAtIndex(ValueLayout.JAVA_INT, i++, index);
+                }
+            }
+            MemorySegment t = utf8OrNull(arena, options.tooltip(), "tooltip");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddListbox(h.handle, n, array, items.length, chosen,
+                        selected.size(), width, height, options.flags(), t));
+            }
+        }
+        return this;
+    }
+
+    /** A 120 by 24 pt push button, as {@link #addPushButton(String, String, ButtonAction, String, float, float, FieldOptions)} with no options. */
+    public PdfDocument addPushButton(String name, String caption, ButtonAction action, String target) {
+        return addPushButton(name, caption, action, target, 120f, 24f, FieldOptions.none());
+    }
+
+    /**
+     * Adds a push button with {@code caption} (1 to 128 bytes, drawn in Helvetica) as a block. {@code target} is the
+     * address of {@link ButtonAction#SUBMIT} (http or https) or {@link ButtonAction#URI} (http, https or mailto), and
+     * must be null for {@link ButtonAction#NONE} and {@link ButtonAction#RESET}. A target given to NONE or RESET
+     * throws {@link PdfException} with code -3; none given to SUBMIT or URI throws it with code -1. A bad address or
+     * caption is reported by {@link #render()} (code -4). Errors as for
+     * {@link #addTextField(String, String, float, float, FieldOptions)}.
+     *
+     * @throws NullPointerException if {@code action} or {@code options} is null
+     */
+    public PdfDocument addPushButton(String name, String caption, ButtonAction action, String target, float width,
+            float height, FieldOptions options) {
+        if (action == null) {
+            throw new NullPointerException("action must not be null");
+        }
+        if (options == null) {
+            throw new NullPointerException("options must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment n = utf8(arena, name, "name");
+            MemorySegment c = utf8(arena, caption, "caption");
+            MemorySegment g = utf8OrNull(arena, target, "target");
+            MemorySegment t = utf8OrNull(arena, options.tooltip(), "tooltip");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddPushButton(h.handle, n, c, action.id, g, width, height,
+                        options.flags(), t));
+            }
+        }
+        return this;
+    }
+
+    /** A 200 by 50 pt signature field, as {@link #addSignatureField(String, float, float, FieldOptions)} with no options. */
+    public PdfDocument addSignatureField(String name) {
+        return addSignatureField(name, 200f, 50f, FieldOptions.none());
+    }
+
+    /**
+     * Adds an empty signature field, {@code width} by {@code height} points, as a block. Errors as for
+     * {@link #addTextField(String, String, float, float, FieldOptions)}.
+     */
+    public PdfDocument addSignatureField(String name, float width, float height, FieldOptions options) {
+        if (options == null) {
+            throw new NullPointerException("options must not be null");
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment n = utf8(arena, name, "name");
+            MemorySegment t = utf8OrNull(arena, options.tooltip(), "tooltip");
+            try (Hold h = hold()) {
+                PdfException.check(Native.get().docAddSignatureField(h.handle, n, width, height, options.flags(), t));
+            }
+        }
+        return this;
     }
 
     /**

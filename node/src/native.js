@@ -104,6 +104,16 @@ export const n = {
     'int pdfgen_doc_add_dropdown(void *doc, const char *name, const char **options, size_t n, int selected, float width_pt, float height_pt, int flags, const char *tooltip)',
   ),
 
+  pdfgen_doc_add_listbox: lib.func(
+    'int pdfgen_doc_add_listbox(void *doc, const char *name, const char **options, size_t n, const int *selected, size_t n_selected, float width_pt, float height_pt, int flags, const char *tooltip)',
+  ),
+  pdfgen_doc_add_push_button: lib.func(
+    'int pdfgen_doc_add_push_button(void *doc, const char *name, const char *caption, int action, const char *target, float width_pt, float height_pt, int flags, const char *tooltip)',
+  ),
+  pdfgen_doc_add_signature_field: lib.func(
+    'int pdfgen_doc_add_signature_field(void *doc, const char *name, float width_pt, float height_pt, int flags, const char *tooltip)',
+  ),
+
   pdfgen_doc_render: lib.func('int pdfgen_doc_render(const void *doc, _Out_ void **out_data, _Out_ size_t *out_len)'),
   pdfgen_buffer_free: lib.func('void pdfgen_buffer_free(void *data, size_t len)'),
 

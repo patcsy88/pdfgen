@@ -3,6 +3,8 @@
 Status: implemented, unreleased (after v0.7.0) (written against v0.7.0; it assumes the SVG, PDF/A and PDF/UA work of the other notes has landed). The owner approved the proposals in "Decisions" in advance ("I accept your recommendations along the way").
 Roadmap item: P2, "Annotations and interactive forms" (see `ROADMAP.md`). It reuses the link annotation of `docs/design/links-bookmarks.md`.
 
+Addendum, implemented, unreleased (after v0.8.3): the list box, the push button and the unsigned signature field, which the first version left out. They are described in "Addendum: list box, push button and signature field" below; where the sections above say "no actions", "no push buttons", "no list boxes" or "no signature fields", the addendum supersedes them.
+
 ## Problem
 
 pdfgen writes one annotation kind, the invisible link. A reviewer cannot be given a highlighted passage or a margin note, and a document cannot hold a fillable form. Facts about the code (`core/src/lib.rs`):
@@ -25,8 +27,8 @@ pdfgen writes one annotation kind, the invisible link. A reviewer cannot be give
 
 ## Non-goals
 
-- Actions of every kind: no JavaScript, no submit, reset or import buttons, no field calculation or format scripts, no `/AA`. A form is filled and saved by the viewer. (The security review is simple because there is no code.)
-- Digital signatures and signature fields, XFA, FDF/XFDF import and export, push buttons, list boxes (multi-select), file-select fields, rich text, comb fields, password fields.
+- Actions of every kind: no JavaScript, no submit, reset or import buttons, no field calculation or format scripts, no `/AA`. A form is filled and saved by the viewer. (The security review is simple because there is no code.) *Superseded in part by the addendum: a push button may submit, reset or open a link; scripts, import and calculation stay out.*
+- Digital signatures and signature fields, XFA, FDF/XFDF import and export, push buttons, list boxes (multi-select), file-select fields, rich text, comb fields, password fields. *The addendum adds list boxes, push buttons and unsigned signature fields; signing itself, XFA, FDF/XFDF, file-select, rich text, comb and password fields stay out.*
 - Field appearance beyond one fixed style (1 pt black border, white background, 12 pt Helvetica at most); no caller colour or font choice, no `/MK` options. The same for annotation colours (fixed: yellow highlight, red underline and strike-out, yellow note).
 - Free-text, ink, shape (square, circle, line), stamp, file-attachment and popup annotations; replies; annotations on tables or SVG.
 - A text field with non-WinAnsi values: the value is stored in full (`/V` as a PDF text string), but the appearance stream draws it with Helvetica, so characters outside WinAnsi appear as `?` there and are correct once the viewer regenerates the field. The README says so.
@@ -106,6 +108,61 @@ int32_t pdfgen_doc_add_dropdown(PdfgenDoc *doc, const char *name, const char *co
 ### 6. Wrappers
 
 `AnnotateLast(AnnotKind, string)`, `AddTextField(...)`, `AddCheckbox(...)`, `AddRadio(...)`, `AddDropdown(...)` in .NET, with an options record for `required`, `readOnly`, `multiline` and `tooltip`; the same names in each wrapper's casing, taking the wrapper's idiomatic options object (a keyword-argument set in Python, an options object in Node.js, a small builder or overloads in Java, a struct in Go).
+
+## Addendum: list box, push button and signature field
+
+### What is added
+
+```rust
+pub enum FieldKind {
+    /* ... the four kinds above ... */
+    ListBox { options: Vec<String>, selected: Vec<usize>, multi_select: bool },
+    PushButton { caption: String, action: ButtonAction },
+    Signature,
+}
+#[non_exhaustive]
+pub enum ButtonAction { None, Submit { url: String }, Reset, Uri { uri: String } }
+```
+
+- **List box.** A scrolling choice list. The options follow the drop-down rules (1 to 256 options of 1 to 256 bytes, none repeated). `selected` holds indexes in range and without repeats; without `multi_select` it holds at most one. It writes `/FT /Ch` without the combo flag, the multi-select flag (bit 22) when `multi_select`, `/Opt`, the chosen options as `/V` (an array when multi-select) and their indexes, ascending, as `/I`. The appearance shows as many options from the first as the height fits (12 pt type, 14 pt rows), the chosen ones highlighted.
+- **Push button.** A caption (1 to 128 bytes, `MAX_CAPTION_BYTES`, no control character, not blank) drawn in Helvetica on a grey bevelled box, and an action: `None`; `Submit { url }`, a `SubmitForm` action with the address as a URL file specification and HTML form encoding, `http` or `https` only; `Reset`, a `ResetForm` action; `Uri { uri }`, a `URI` action checked exactly like `Link::Uri` (1 to 2048 printable ASCII bytes with a scheme; `http`, `https`, `mailto`). A bad caption or address is `Error::BadField` at `render`.
+- **Signature field.** An unsigned placeholder: `/FT /Sig`, a dashed grey outline as its appearance, no value and no `/SigFlags`. The library never signs; a viewer or an external tool (Acrobat, pyHanko, LibreOffice) fills it in.
+- Size rule: any field but a check box or radio button is 8 to 495 pt wide and 8 to 700 pt high. Tooltip, name, flags and layout are those of the other fields. Content cap: a list box 64 bytes plus three times each option and 12 per selected index, a push button 192 bytes plus twice its caption and, with an address, 64 plus twice the address, on top of the 256 bytes and appearance stream of every field.
+
+### Actions
+
+The first version wrote no action at all, which made the security review a matter of "there is no code". The push button is the one place an action is written, and the rule that keeps the review small is that the set of actions is closed and typed: `ButtonAction` is a Rust enum, the C ABI takes an id from four, and no API takes a `/S` name or a dictionary, so `/S /JavaScript`, `/Launch`, `/ImportData` and the others cannot be produced. `/AA` stays unwritten. A submit address is limited to `http` and `https`, a URI action to the link schemes; both go through `check_uri`.
+
+### PDF/UA and PDF/A
+
+- PDF/A: every field, as before, is refused.
+- PDF/UA: a text field, a drop-down, a list box and a push button are refused, because their text is drawn in the unembedded Helvetica; a check box, a radio button and a signature field (no text) are allowed and need a tooltip.
+
+### C ABI and wrappers
+
+```c
+#define PDFGEN_FIELD_FLAG_MULTISELECT 8   /* list boxes only */
+#define PDFGEN_BUTTON_NONE 0   /* SUBMIT 1, RESET 2, URI 3 */
+int32_t pdfgen_doc_add_listbox(PdfgenDoc *doc, const char *name, const char *const *options, size_t n, const int32_t *selected, size_t n_selected, float width_pt, float height_pt, int32_t flags, const char *tooltip);
+int32_t pdfgen_doc_add_push_button(PdfgenDoc *doc, const char *name, const char *caption, int32_t action, const char *target, float width_pt, float height_pt, int32_t flags, const char *tooltip);
+int32_t pdfgen_doc_add_signature_field(PdfgenDoc *doc, const char *name, float width_pt, float height_pt, int32_t flags, const char *tooltip);
+```
+
+- `selected` is NULL only when `n_selected` is 0; a negative index is `PDFGEN_ERR_ARG`; an index past the options, a repeated index and several indexes without `MULTISELECT` are found by `pdfgen_doc_render`.
+- `target` must be NULL for `NONE` and `RESET` (`PDFGEN_ERR_ARG` otherwise) and not NULL for `SUBMIT` and `URI` (`PDFGEN_ERR_NULL`, not `ERR_ARG`: a missing required pointer). An unknown action id is `PDFGEN_ERR_ARG`. `MULTISELECT` on any other field and `MULTILINE` on a list box are `PDFGEN_ERR_ARG`.
+- `abi-check.py` gained the `BUTTON` constant family and the `ButtonAction` / `PdfButtonAction` enum blocks. All seven ABI sites changed for the three functions.
+- Each wrapper has `AddListbox` / `addListBox` / `add_listbox`, `AddPushButton` and `AddSignatureField` in its casing, a `ButtonAction` enum (`PdfButtonAction` in .NET) and a multi-select option; the defaults are 200 by 80 pt, 120 by 24 pt and 200 by 50 pt. They pass a missing target through as the `-1` of the C ABI.
+- The same change grew the built-in faces from four to twelve (`Font::ALL`), so `pdfgen.h` and every wrapper's font enum list codes 0 to 11 and `pdfgen_doc_add_font` codes start at 12.
+
+### Testing
+
+Structure of each field from the file (`lopdf`: `/Ff`, `/Opt`, `/V`, `/I`, the action dictionaries, `/FT /Sig` and no `/SigFlags`), every rule above including the bounds and the scheme check, the PDF/UA and PDF/A outcomes, and per wrapper a render that `qpdf` accepts plus the argument errors.
+
+### Decisions
+
+9. **The push button's actions are a closed typed set** (submit, reset, URI); no script, import or launch action can be made.
+10. **A signature field is a placeholder only;** signing is left to external tools, and no `/SigFlags` is written.
+11. **A missing push-button target is `PDFGEN_ERR_NULL`,** like any other missing required pointer, rather than `PDFGEN_ERR_ARG`.
 
 ## Testing
 

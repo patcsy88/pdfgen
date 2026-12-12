@@ -2,12 +2,20 @@
 import { writeFileSync } from 'node:fs';
 import { OK, copyBytes, copyText, n } from './native.js';
 
-/** The four built-in faces. Values match the C ABI font codes. */
+/** The twelve built-in faces. Values match the C ABI font codes. */
 export const Font = Object.freeze({
   Helvetica: 0,
   HelveticaBold: 1,
   Courier: 2,
   CourierBold: 3,
+  HelveticaOblique: 4,
+  HelveticaBoldOblique: 5,
+  CourierOblique: 6,
+  CourierBoldOblique: 7,
+  TimesRoman: 8,
+  TimesBold: 9,
+  TimesItalic: 10,
+  TimesBoldItalic: 11,
 });
 
 /** Per-document limits for `PdfDocument.setLimit` / `getLimit`. Values match the C ABI limit ids. */
@@ -105,6 +113,18 @@ export const Permission = Object.freeze({
   All: 255,
 });
 
+/** The actions of a push button for `PdfDocument.addPushButton`. Values match the C ABI `PDFGEN_BUTTON_*` ids. */
+export const ButtonAction = Object.freeze({
+  /** No action. */
+  None: 0,
+  /** Submit the form to the button's target URL. */
+  Submit: 1,
+  /** Reset the form fields. */
+  Reset: 2,
+  /** Open the button's target URI. */
+  Uri: 3,
+});
+
 /** The annotation kinds for `PdfDocument.annotateLast`. Values match the C ABI `PDFGEN_ANNOT_*` ids. */
 export const AnnotKind = Object.freeze({
   /** A yellow highlight over each line of a text block. */
@@ -120,6 +140,7 @@ export const AnnotKind = Object.freeze({
 const FIELD_REQUIRED = 1;
 const FIELD_READONLY = 2;
 const FIELD_MULTILINE = 4;
+const FIELD_MULTISELECT = 8;
 
 const pad = (v, width) => String(v).padStart(width, '0');
 
@@ -193,11 +214,14 @@ function optionalPassword(value, name) {
   return text;
 }
 
-/** The flags and tooltip of a field options object. `multiline` is passed on: the library refuses it outside a text field. */
+/**
+ * The flags and tooltip of a field options object. `multiline` and `multiSelect` are passed on: the library refuses
+ * them outside a text field and a list box.
+ */
 function fieldOptions(options) {
   if (options === null || typeof options !== 'object') throw new TypeError('options must be an object');
   let flags = 0;
-  for (const [k, bit] of [['required', FIELD_REQUIRED], ['readOnly', FIELD_READONLY], ['multiline', FIELD_MULTILINE]]) {
+  for (const [k, bit] of [['required', FIELD_REQUIRED], ['readOnly', FIELD_READONLY], ['multiline', FIELD_MULTILINE], ['multiSelect', FIELD_MULTISELECT]]) {
     const v = options[k]; // read once: a getter could answer differently a second time
     if (v !== undefined && typeof v !== 'boolean') throw new TypeError(`${k} must be a boolean`);
     if (v) flags |= bit;
@@ -328,7 +352,7 @@ export class CustomFont {
     return this.#document;
   }
 
-  /** The font code of the C ABI (4 or more). */
+  /** The font code of the C ABI (12 or more). */
   get code() {
     return this.#code;
   }
@@ -346,7 +370,7 @@ function fontCode(font, doc) {
 }
 
 // The first code of a font added with `addFont`; the codes below it are the `Font` values.
-const FIRST_CUSTOM_FONT = 4;
+const FIRST_CUSTOM_FONT = 12;
 
 /**
  * A font argument that is not a `CustomFont` must be an integer: a `Font` value, or a code the library checks. A
@@ -962,6 +986,74 @@ export class PdfDocument {
     const width = options.width ?? 200;
     const height = options.height ?? 20;
     check(n.pdfgen_doc_add_dropdown(this.#h, nm, opts, opts.length, selected, width, height, flags, tooltip));
+    return this;
+  }
+
+  /**
+   * Adds a list box of `choices` (an array of 1 to 256 strings of 1 to 256 bytes) as a block. `options.selected` is
+   * an array of the indexes of the chosen choices (default none); a negative index throws a `PdfError` with code -3,
+   * one past the choices is reported by `render` (code -4). `options.multiSelect` allows more than one. `width` and
+   * `height` default to 200 and 80. Other options and errors as for `addTextField`; `multiline` throws a `PdfError`
+   * with code -3.
+   * @param {string} name
+   * @param {string[]} choices
+   * @param {{selected?: number[], multiSelect?: boolean, width?: number, height?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
+   */
+  addListBox(name, choices, options = {}) {
+    this.#open();
+    const nm = requireString(name, 'name');
+    const opts = requireCells(choices);
+    const { flags, tooltip } = fieldOptions(options);
+    const picked = options.selected;
+    const selected = [];
+    if (picked !== undefined && picked !== null) {
+      if (!Array.isArray(picked)) throw new TypeError('selected must be an array of integers');
+      const length = picked.length; // one read of each element, as for `requireCells`
+      for (let i = 0; i < length; i++) selected.push(requireInt32(picked[i], `selected[${i}]`));
+    }
+    const width = options.width ?? 200;
+    const height = options.height ?? 80;
+    check(n.pdfgen_doc_add_listbox(this.#h, nm, opts, opts.length, selected, selected.length, width, height, flags, tooltip));
+    return this;
+  }
+
+  /**
+   * Adds a push button labelled `caption` as a block. `action` is a `ButtonAction` value; `target` is the URL of
+   * `Submit` or the URI of `Uri` (required), and must be `null` for `None` and `Reset`. A violation throws a
+   * `PdfError` with code -3. `width` and `height` default to 120 and 24. Other options and errors as for
+   * `addTextField`; `multiline` throws a `PdfError` with code -3.
+   * @param {string} name
+   * @param {string} caption
+   * @param {number} action
+   * @param {string | null} [target]
+   * @param {{width?: number, height?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
+   */
+  addPushButton(name, caption, action, target = null, options = {}) {
+    this.#open();
+    const nm = requireString(name, 'name');
+    const cap = requireString(caption, 'caption');
+    const act = requireInt32(action, 'action');
+    const tgt = optionalString(target, 'target');
+    const { flags, tooltip } = fieldOptions(options);
+    const width = options.width ?? 120;
+    const height = options.height ?? 24;
+    check(n.pdfgen_doc_add_push_button(this.#h, nm, cap, act, tgt, width, height, flags, tooltip));
+    return this;
+  }
+
+  /**
+   * Adds an unsigned signature field as a block. `width` and `height` default to 200 and 50. Options and errors as
+   * for `addTextField`; `multiline` throws a `PdfError` with code -3.
+   * @param {string} name
+   * @param {{width?: number, height?: number, required?: boolean, readOnly?: boolean, tooltip?: string}} [options]
+   */
+  addSignatureField(name, options = {}) {
+    this.#open();
+    const nm = requireString(name, 'name');
+    const { flags, tooltip } = fieldOptions(options);
+    const width = options.width ?? 200;
+    const height = options.height ?? 50;
+    check(n.pdfgen_doc_add_signature_field(this.#h, nm, width, height, flags, tooltip));
     return this;
   }
 
