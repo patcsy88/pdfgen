@@ -26,7 +26,8 @@ Adobe font metrics in `core/afm/` have their own terms; see [Licenses](#licenses
 - **Layout:** wrapped text, tables whose header row repeats across pages, RGB, gray, JPEG and PNG images, SVG vector
   graphics, and explicit page breaks, on A4 pages with 50 pt margins unless the page is set. The output is PDF 2.0 and byte-identical for
   identical input (an [encrypted](#encryption) file differs on every render).
-- **Fonts:** Helvetica, Helvetica-Bold, Courier and Courier-Bold in WinAnsi (ASCII and Latin-1; any other
+- **Fonts:** the twelve Latin faces of the PDF core 14 (Helvetica, Courier and Times, each regular, bold, and slanted
+  or bold slanted) in WinAnsi (ASCII and Latin-1; any other
   character is written as `?`; nothing is embedded; widths come from Adobe's AFM files), or a TrueType font
   you add: subset to the glyphs used, embedded, any Unicode character the font has is written and copyable.
   No text shaping (no kerning, ligatures, bidirectional text or complex scripts).
@@ -273,8 +274,10 @@ none); gamma, colour profile and animation chunks are ignored and an unknown cri
 
 ### Text and fonts
 
-The four standard faces `Helvetica`, `Helvetica-Bold`, `Courier` and `Courier-Bold` are not embedded; the
-viewer supplies them. Their text is encoded as WinAnsi, so ASCII and Latin-1 work and every other character is
+The twelve standard faces are not embedded; the viewer supplies them. They are `Helvetica`, `Helvetica-Bold`,
+`Helvetica-Oblique`, `Helvetica-BoldOblique`, `Courier`, `Courier-Bold`, `Courier-Oblique`, `Courier-BoldOblique`,
+`Times-Roman`, `Times-Bold`, `Times-Italic` and `Times-BoldItalic` (Symbol and ZapfDingbats are not offered). Their
+text is encoded as WinAnsi, so ASCII and Latin-1 work and every other character is
 written as `?`. Widths come from Adobe's AFM files and are also written into each font's `/Widths` array, so
 layout and the PDF agree.
 
@@ -592,8 +595,8 @@ anchor or bookmark can point at it. A document without an SVG renders byte for b
 
 **Strict by design.** The accepted subset is below. Anything outside it is not ignored: parsing fails with
 `Error::BadSvg` and a message that names the feature and the line (`line 7: <pattern> unsupported element`),
-so a picture is never silently wrong. The one feature that is dropped without an error is `font-style: italic`
-(the four built-in faces have no oblique).
+so a picture is never silently wrong. The one value that is ignored without an error is a `font-style` other than
+`normal`, `italic` or `oblique`.
 
 | Area | Accepted |
 |---|---|
@@ -605,11 +608,11 @@ so a picture is never silently wrong. The one feature that is dropped without an
 | Colour | `#rgb`, `#rrggbb`, `rgb(r, g, b)` with integers or percentages, the 147 SVG colour keywords, `none`, `currentColor`. All colour is `DeviceRGB`. `fill` and `stroke` may be `url(#id)` naming a gradient (see Gradients); any other `url(...)` and `transparent` are errors |
 | `transform` | `matrix`, `translate`, `scale`, `rotate(a [cx cy])`, `skewX`, `skewY`, in a list. An element whose transform is singular is not drawn, as in SVG |
 | Path data | Every command `M m L l H h V v C c S s Q q T t A a Z z`, implicit repeats, separators left out (`a1 1 0 00.5.5`). Arcs become Bézier curves of at most 90 degrees. An error in the data is an error, not "draw up to it" |
-| Text | One `text` element with character data (white space as in a browser, or kept with `xml:space="preserve"`), `x`, `y`, `font-size`, `font-family`, `font-weight`, `text-anchor`, `fill`. `font-family` is mapped by its first known name: `monospace`, `courier` and `courier new` to Courier, `helvetica`, `arial` and `sans-serif` to Helvetica, otherwise Helvetica; a `font-weight` of `bold` or 600 and up selects the bold face. A character outside WinAnsi is written as `?`, as in body text. A stroked text is an error (put `stroke="none"` on it) |
+| Text | One `text` element with character data (white space as in a browser, or kept with `xml:space="preserve"`), `x`, `y`, `font-size`, `font-family`, `font-weight`, `font-style`, `text-anchor`, `fill`. `font-family` is mapped by its first known name: `monospace`, `courier` and `courier new` to Courier, `helvetica`, `arial` and `sans-serif` to Helvetica, `serif`, `times`, `times new roman` and `georgia` to Times, otherwise Helvetica; a `font-weight` of `bold` or 600 and up selects the bold face, and a `font-style` of `italic` or `oblique` the slanted face (Oblique for Helvetica and Courier, Italic for Times). A character outside WinAnsi is written as `?`, as in body text. A stroked text is an error (put `stroke="none"` on it) |
 | Opacity | `fill-opacity` and `stroke-opacity` on anything; `opacity` below 1 on a shape that paints only a fill or only a stroke (it multiplies the matching one) |
 | Clipping | `clipPath` (with or without `clipPathUnits="userSpaceOnUse"`) holding one `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon` or `path` (its own `transform` and `clip-rule`, `nonzero` by default, apply), and `clip-path="none"` or `clip-path="url(#id)"` on any shape, `g`, `use` or `text`. A clip is read in the user space of the clipped element, its `transform` included (and a `use`'s `x` and `y`), and clips on nested elements intersect. A `clipPath` with no area (no shape, a zero size, `display="none"`, a singular transform) hides what it clips. A `clipPath` with two shapes (a union), with `text` or `use`, with `objectBoundingBox` units, or with a `clip-path` of its own is an error; so is `clip-rule` anywhere else |
 | Gradients | `linearGradient` and `radialGradient`, with `stop` children, as `fill` or `stroke` (`url(#id)`), drawn as PDF shading patterns. Linear: `x1`, `y1`, `x2`, `y2` (default `0%`, `0%`, `100%`, `0%`); radial: `cx`, `cy`, `r` (default `50%`) and `fx`, `fy` (default the centre, and inside the circle); both: `gradientUnits` (`objectBoundingBox`, the default, where a coordinate is a fraction or a percentage of the shape's box, or `userSpaceOnUse`, where a percentage is an error), `gradientTransform`, `spreadMethod="pad"`. A `stop` has `offset` (a number or a percentage, clamped and kept in order), `stop-color` (a colour, black by default) and `stop-opacity` of 1; equal offsets make a hard edge. As SVG says: no stops paints nothing; one stop, coinciding end points or `r="0"` paint the last stop's colour; a bounding-box gradient on a shape with no width or height, or a `gradientTransform` that cannot be inverted, paints nothing. An error: `spreadMethod` other than `pad`, `href` on a gradient, `fr`, a focal point outside the circle, `stop-opacity` below 1, `currentColor` as a `stop-color`, more than 256 stops, a gradient on `text`, a fallback colour after `url(#id)` |
-| Ignored | `class`, `data-*`, `aria-*`, `role`, `focusable`, `version`, `baseProfile`, `shape-rendering`, `text-rendering`, `font-style`; the properties `mask`, `filter`, `marker*`, `vector-effect`, `visibility`, `overflow`, `paint-order`, `text-decoration`, `letter-spacing` and `word-spacing` when set to their default (`none`, `visible`, `hidden`, `normal`); comments, processing instructions, `title`, `desc`, `metadata` and any element or attribute of another namespace (`inkscape:`, `sodipodi:`) |
+| Ignored | `class`, `data-*`, `aria-*`, `role`, `focusable`, `version`, `baseProfile`, `shape-rendering`, `text-rendering`; the properties `mask`, `filter`, `marker*`, `vector-effect`, `visibility`, `overflow`, `paint-order`, `text-decoration`, `letter-spacing` and `word-spacing` when set to their default (`none`, `visible`, `hidden`, `normal`); comments, processing instructions, `title`, `desc`, `metadata` and any element or attribute of another namespace (`inkscape:`, `sodipodi:`) |
 
 **Rejected, by name:** `style`, `image`, `filter`, `mask`, `pattern`, `marker`,
 `symbol`, `switch`, `foreignObject`, `script`, `a`, `tspan`, `textPath`, `animate*`, `set`, a nested `svg`, any other
@@ -700,7 +703,7 @@ doc.add_svg(svg, 300.0);
 ```
 
 Not supported, on purpose: patterns, masks, filters, markers, `image`, `symbol`, nested `svg`, `style`
-sheets and CSS selectors, `tspan` and `textPath`, text in an added font, italic, bidirectional or shaped text, group
+sheets and CSS selectors, `tspan` and `textPath`, text in an added font, bidirectional or shaped text, group
 opacity, CMYK or ICC colour, gradients that inherit from another gradient (`href`), `reflect` and `repeat` spreads, and an SVG with text in PDF/A or PDF/UA mode (both refuse it; in PDF/UA mode an SVG
 without text is a figure, see [PDF/UA](#pdfua)). The design notes are `docs/design/svg.md` and `docs/design/svg-gradients.md`.
 
@@ -952,11 +955,11 @@ all five wrappers; their usage is below the Rust example.
 |---|---|
 | `h1` to `h6` | a bold text block of 24, 20, 16, 14, 12 or 11 pt (CSS can change the size), with the `heading_last(n)` role. With `HtmlOptions::bookmarks` also a bookmark of level n: a skipped level is raised to the level of the bookmark before it plus 1, and a second page continues the first. No image, SVG or control inside a heading. |
 | `p`, `div`, `blockquote`, `body`, `li` | text blocks. White space is collapsed as in a browser and `<br>` is a line break. `div`, `blockquote`, `body` and `li` may hold other blocks (they are transparent containers); `p` holds text, `br`, the inline wrappers, images, SVG and form controls. An image, SVG or control ends the text block at its place, so the text before and after it are two blocks. An empty paragraph produces no block. |
-| `b`, `strong`, `i`, `em`, `span` | no block of their own: they style the paragraph they wrap entirely. `b` and `strong` are bold; `i` and `em` are accepted but change nothing (there is no italic face). `display: block` makes one a container. |
+| `b`, `strong`, `i`, `em`, `span` | no block of their own: they style the paragraph they wrap entirely. `b` and `strong` are bold; `i`, `em`, `cite`, `var` and `dfn` are italic (the slanted face of the block's family; a table ignores the slant, and a face added with `name_font` has no italic). `display: block` makes one a container. |
 | `pre` | a text block that keeps line breaks and spaces, in Courier unless `font-family` says otherwise. Tabs go to 8-column stops. No image or control inside. |
 | `ul`, `ol`, `li` | one text block per `li`, prefixed `- ` or `1. `, `2. `, and so on. A nested list is indented by four no-break spaces (U+00A0) per level. Only `li` may be a child of a list. |
 | `hr` | a 0.5 pt grey (`#808080`) rule 495 pt wide, drawn as SVG and marked decorative. |
-| `table`, `thead`, `tbody`, `tr`, `th`, `td` | one table. The header is exactly one `thead` row, or else a first row made only of `th`; `tbody` and bare `tr` are the body. A cell holds text and `<br>` only (no markup, no nested table). Column widths come from `width` on a cell (a CSS length, or a plain number of pixels), a column that has none shares what the others leave of the table width (`width` on the `table`, else 495 pt), and a column given two widths, or widths that cannot add up to the table, are refused. The table is drawn in Helvetica (header bold) or in one added font chosen on the `table`; `td`, `th` and `tr` cannot set their own font, a table cannot be bold as a whole and Courier is not available for tables. No `colspan`, `rowspan`, `caption`, `tfoot` or `colgroup`. |
+| `table`, `thead`, `tbody`, `tr`, `th`, `td` | one table. The header is exactly one `thead` row, or else a first row made only of `th`; `tbody` and bare `tr` are the body. A cell holds text and `<br>` only (no markup, no nested table). Column widths come from `width` on a cell (a CSS length, or a plain number of pixels), a column that has none shares what the others leave of the table width (`width` on the `table`, else 495 pt), and a column given two widths, or widths that cannot add up to the table, are refused. The table is drawn in Helvetica (header bold) or in one added font chosen on the `table`; `td`, `th` and `tr` cannot set their own font, a table cannot be bold as a whole and Courier and Times are not available for tables. No `colspan`, `rowspan`, `caption`, `tfoot` or `colgroup`. |
 | `img` | an image block from the `data:` URI in `src`, see Images below. `alt` becomes alt text (`alt_last`); `alt=""` makes it decorative (`artifact_last`); a blank `alt` is an error. |
 | `svg` | inline SVG, parsed by `Svg::parse` (the SVG subset, see [SVG](#svg)), sized by `width` or CSS. An SVG error carries the line of the page. |
 | `a href` | a link on the block whose whole content is the link: `http`, `https`, `mailto` or `#id` of an anchor of the document. A link covers one block, `<a>` inside `<a>` is an error, and an `<a>` inside running text is rejected like `<b>`. An `<a>` without `href` is a plain wrapper whose `id` is an anchor. |
@@ -1004,7 +1007,9 @@ The tests check it with a named pipe that must not be opened and a listener that
 
 **Fonts: `font-family` and `name_font`.** Text is Helvetica unless `font-family` says otherwise. The first name in the
 list that the document knows wins, and a list with no known name is an error. `Helvetica`, `Arial` and `sans-serif` are
-the built-in Helvetica faces and `Courier` and `monospace` the Courier faces. `Document::name_font(name, font)` gives
+the built-in Helvetica faces, `Courier`, `Courier New` and `monospace` the Courier faces, and `Times`, `Times New Roman`,
+`Georgia` and `serif` the Times faces; `font-style: italic` or `oblique` (and `<i>`, `<em>`) picks the slanted face of
+the family. `Document::name_font(name, font)` gives
 an added font (`add_font`) a name, and CSS can then use it. Names compare without regard to ASCII case or runs of
 white space, and a registered name beats a built-in alias (so on a PDF/A page `name_font("Arial", font)` makes `Arial`
 mean an embedded font). A regular and a bold face are two registrations, `Name` and `Name Bold`: bold text in a
@@ -1105,7 +1110,7 @@ messages for common mistakes, after `bad html: `:
 | `<div>` that is never closed | `line 1: unclosed element <div>: no </div> before the end of the input` |
 | `<p>caf&eacute;</p>` | `` line 1: unknown entity `&eacute;` `` |
 | `<table><tr><td colspan="2">x</td></tr></table>` | `` line 1: attribute `colspan` of <td> is not supported (pdfgen tables have no spanning cells) `` |
-| `<p style="font-family: Georgia, serif">x</p>` | `` line 1: font-family `Georgia, serif` has no name this document knows; register a font with name_font, or use Helvetica, Arial, sans-serif, Courier or monospace `` |
+| `<p style="font-family: Georgia, serif">x</p>` | `` line 1: font-family `Georgia, serif` has no name this document knows; register a font with name_font, or use Helvetica, Arial, sans-serif, Courier, Courier New, monospace, Times, Times New Roman, Georgia or serif `` |
 
 **Limits.** The page is at most 16 MiB, 200 000 elements and 64 levels deep, with at most 64 names in a `class`
 attribute and 128 attributes on an element. A style sheet has at most 1000 selectors, a declaration block or `style`
@@ -1641,7 +1646,9 @@ pointee types are not compared.
 - `pdfgen_last_error()` returns the message for the calling thread, valid until the
   next call on that thread. Do not free it.
 - Strings are NUL-terminated UTF-8. Font codes: `0` Helvetica, `1` Helvetica-Bold,
-  `2` Courier, `3` Courier-Bold.
+  `2` Courier, `3` Courier-Bold, `4` Helvetica-Oblique, `5` Helvetica-BoldOblique, `6` Courier-Oblique,
+  `7` Courier-BoldOblique, `8` Times-Roman, `9` Times-Bold, `10` Times-Italic, `11` Times-BoldItalic; a code from
+  `pdfgen_doc_add_font` is 12 or more.
 - `pdfgen_doc_render` hands back a buffer; release it with
   `pdfgen_buffer_free(data, len)` using the same length.
 
