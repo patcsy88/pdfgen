@@ -1,0 +1,3 @@
+advisors:
+  - name: default
+    model: litellm/qwen4:latest
