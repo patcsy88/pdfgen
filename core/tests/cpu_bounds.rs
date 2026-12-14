@@ -295,16 +295,16 @@ fn page(css: &str, body: &str) -> String {
     format!("<!DOCTYPE html><html><head><style>{css}</style></head><body>{body}</body></html>")
 }
 
-/// The most selectors a page may add: the 1000 of `MAX_SELECTORS` less the 9 of the adapter's own sheets.
-const AUTHOR_SELECTORS: usize = 990;
+/// The most selectors a page may add: the 1000 of `MAX_SELECTORS` less the 20 of the adapter's own sheets.
+const AUTHOR_SELECTORS: usize = 980;
 
 /// `elements` copies of `paragraph` under `css`; only `add_html` is timed.
 fn css_sample(case: &'static str, css: &str, paragraph: &str, elements: usize) -> Sample {
     html_sample(case, &page(css, &paragraph.repeat(elements)), elements, false)
 }
 
-/// Every element carries three class names and the sheet holds 990 rules on its type and those classes, so each
-/// of 200 000 elements matches all 990. Matching is a hash lookup by type, class and id, with no combinators, so
+/// Every element carries three class names and the sheet holds 980 rules on its type and those classes, so each
+/// of 200 000 elements matches all 980. Matching is a hash lookup by type, class and id, with no combinators, so
 /// the cost per element is the rules it matches (15 ns each) and it is linear in elements.
 #[test]
 fn a_page_of_elements_that_each_match_every_rule_is_linear_in_elements() {
@@ -324,7 +324,7 @@ fn a_page_of_elements_that_each_match_every_rule_is_linear_in_elements() {
     assert_ratio("css a b c", small.total(), big.total(), RATIO);
 }
 
-/// 64 class names on an element (the most `MAX_CLASSES` allows), 990 rules spread over them: each element looks up
+/// 64 class names on an element (the most `MAX_CLASSES` allows), 980 rules spread over them: each element looks up
 /// 64 lists and merges about 15 rules from each.
 #[test]
 fn a_page_of_elements_with_sixty_four_classes_is_linear_in_elements() {
