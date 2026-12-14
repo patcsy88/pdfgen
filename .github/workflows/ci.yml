@@ -256,11 +256,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-arm64, os: ubuntu-24.04-arm, lib: libpdfgen_ffi.so }
-          - { name: macos-arm64, os: macos-latest, lib: libpdfgen_ffi.dylib }
-          - { name: macos-x64, os: macos-15-intel, lib: libpdfgen_ffi.dylib }
-          - { name: windows-x64, os: windows-latest, lib: pdfgen_ffi.dll }
-          - { name: windows-arm64, os: windows-11-arm, lib: pdfgen_ffi.dll }
+          # Temurin publishes no JDK 25 for Windows on arm64, so that entry takes Azul Zulu.
+          - { name: linux-arm64, os: ubuntu-24.04-arm, lib: libpdfgen_ffi.so, jdk: temurin }
+          - { name: macos-arm64, os: macos-latest, lib: libpdfgen_ffi.dylib, jdk: temurin }
+          - { name: macos-x64, os: macos-15-intel, lib: libpdfgen_ffi.dylib, jdk: temurin }
+          - { name: windows-x64, os: windows-latest, lib: pdfgen_ffi.dll, jdk: temurin }
+          - { name: windows-arm64, os: windows-11-arm, lib: pdfgen_ffi.dll, jdk: zulu }
     defaults:
       run:
         shell: bash
@@ -300,7 +301,7 @@ jobs:
         run: dotnet test dotnet/ -p:RestoreLockedMode=true
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: ${{ matrix.jdk }}
           java-version: "25"
       - name: Java wrapper
         run: mvn -B -Dpdfgen.lib="${{ github.workspace }}/target/release/${{ matrix.lib }}" test
