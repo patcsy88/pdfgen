@@ -72,7 +72,7 @@ int smoke_main(int argc, char **argv) {
     /* Errors are codes plus a message. */
     CHECK(pdfgen_doc_add_text(NULL, "x", 0, 12.0f) == PDFGEN_ERR_NULL);
     CHECK(strcmp(pdfgen_last_error(), "null doc") == 0);
-    CHECK(pdfgen_doc_add_text(doc, "x", 9, 12.0f) == PDFGEN_ERR_ARG);
+    CHECK(pdfgen_doc_add_text(doc, "x", 99, 12.0f) == PDFGEN_ERR_ARG);
     CHECK(pdfgen_doc_add_text(doc, "\xff", 0, 12.0f) == PDFGEN_ERR_UTF8);
     CHECK(pdfgen_doc_add_image_raw(doc, 2, 2, 3, px, 5, 40.0f) == PDFGEN_ERR_CORE);
     CHECK(pdfgen_doc_add_svg(NULL, (const uint8_t *)svg, sizeof svg - 1, 80.0f) == PDFGEN_ERR_NULL);
@@ -184,7 +184,7 @@ int smoke_main(int argc, char **argv) {
     /* HTML: argument errors, a rejected page (with its line), then a page with a heading and a link. */
     {
         const char *page = "<h1>Report</h1>\n<p><a href=\"https://example.com/x\">Read more</a></p>";
-        const char *bad = "<p>ok</p>\n<p style=\"color: red\">x</p>";
+        const char *bad = "<p>ok</p>\n<p style=\"float: left\">x</p>";
         PdfgenDoc *html = pdfgen_doc_new();
         CHECK(PDFGEN_HTML_BOOKMARKS == 1);
         CHECK(html != NULL);

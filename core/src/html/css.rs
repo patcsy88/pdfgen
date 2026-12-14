@@ -1176,20 +1176,18 @@ mod tests {
 
     #[test]
     fn rejected_properties_by_name() {
-        bad_inline("color: red", 1, &["property `color`", "not supported"]);
+        bad_inline("float: right", 1, &["property `float`", "not supported"]);
         bad_inline("margin: 0", 1, &["property `margin`", "paragraph gap"]);
         bad_inline("margin-top: 1px", 1, &["`margin-top`", "paragraph gap"]);
         bad_inline("margin-bottom: 1px", 1, &["`margin-bottom`"]);
         bad_inline("margin-left: 1px", 1, &["`margin-left`"]);
         bad_inline("float: left", 1, &["property `float`"]);
-        bad_inline("text-align: left", 1, &["`text-align`"]);
-        bad_inline("line-height: 1pt", 1, &["`line-height`"]);
         bad_inline("padding: 1pt", 1, &["`padding`"]);
         bad_inline("background: red", 1, &["`background`"]);
         bad_inline("--x: 1", 1, &["`--x`"]);
-        bad_inline("font-size: 10pt; Color: red", 1, &["property `color`"]);
+        bad_inline("font-size: 10pt; Float: left", 1, &["property `float`"]);
         // an unknown property is rejected before its value is looked at
-        bad_inline("color: 50%", 1, &["property `color`"]);
+        bad_inline("float: 50%", 1, &["property `float`"]);
         bad_inline("x:", 1, &["property `x`"]);
         bad_inline("font-size", 1, &["declaration `font-size` has no `:`"]);
         bad_inline("font-size:", 1, &["property `font-size` has no value"]);
@@ -1247,7 +1245,7 @@ mod tests {
         bad_inline("font-family: 'a", 1, &["unterminated string"]);
         bad_inline("font-size: 1pt; }", 1, &["unexpected `}`"]);
         bad_inline("a { }", 1, &["nested"]);
-        bad_inline("font-size: 10pt\n;\n\ncolor: red", 4, &["`color`"]);
+        bad_inline("font-size: 10pt\n;\n\nfloat: left", 4, &["`float`"]);
     }
 
     #[test]
@@ -1298,7 +1296,7 @@ mod tests {
         bad_sheet("p { content: \"a\n\" }", 1, &["unterminated string"]);
         bad_sheet("p { font-family: 'a }", 1, &["unterminated string"]);
         bad_sheet("p { /* never closed", 1, &["unterminated comment"]);
-        bad_sheet("p { color: red }", 1, &["property `color`"]);
+        bad_sheet("p { float: left }", 1, &["property `float`"]);
         bad_sheet("p { font-size: 50% }", 1, &["unit `%`"]);
         bad_sheet("p { font-size: 10pt !important }", 1, &["`!important`"]);
         bad_sheet("h1 { margin: 0 }", 1, &["`margin`"]);
@@ -1309,7 +1307,7 @@ mod tests {
         let mut s = Sheet::default();
         let e = s.add("\np { font-size: 10pt }\n\n@import url(x.css);\n", 10).expect_err("import");
         assert_eq!(e, "line 13: at-rule `@import` is not supported");
-        let e = s.add("p {\n font-size: 10pt;\n color: red }", 5).expect_err("color");
+        let e = s.add("p {\n font-size: 10pt;\n float: left }", 5).expect_err("float");
         assert!(e.starts_with("line 7: "), "{e}");
         let e = parse_inline("\nfont-size: 10pt;\nfloat: left", 20).expect_err("float");
         assert!(e.starts_with("line 22: ") && e.contains("`float`"), "{e}");

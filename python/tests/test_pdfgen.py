@@ -1898,7 +1898,7 @@ class HtmlTests(unittest.TestCase):
 
     def test_an_error_names_the_line_and_the_feature_and_changes_nothing(self):
         cases = [
-            ('<html lang="fr"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style="color: red">x</p></body></html>', "line 3", "color"),
+            ('<html lang="fr"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style="float: left">x</p></body></html>', "line 3", "float"),
             ("<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>", "line 3", "script"),
             ("<h1>T</h1>\n<p>x <b>y</b> z</p>", "line 2", "split"),
             ("<p>ok</p>\n<p>unclosed", "line 2", "p"),
@@ -2486,7 +2486,14 @@ class ReaderTests(unittest.TestCase):
     def test_font_names(self):
         with PdfDocument() as doc:
             font = doc.add_font(font_bytes())
-            self.assertEqual([doc.font_name(f) for f in Font], ["Helvetica", "Helvetica-Bold", "Courier", "Courier-Bold"])
+            self.assertEqual(
+                [doc.font_name(f) for f in Font],
+                [
+                    "Helvetica", "Helvetica-Bold", "Courier", "Courier-Bold",
+                    "Helvetica-Oblique", "Helvetica-BoldOblique", "Courier-Oblique", "Courier-BoldOblique",
+                    "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+                ],
+            )
             self.assertEqual(doc.font_name(2), "Courier")
             name = doc.font_name(font)
             self.assertRegex(name, r"^[A-Za-z0-9_-]{1,40}$")
@@ -2514,8 +2521,8 @@ class ReaderTests(unittest.TestCase):
                 lambda: doc.get_metadata(99),
                 lambda: doc.get_page_text(6),
                 lambda: doc.get_page_band_style(2),
-                lambda: doc.font_name(4),  # no font added to this document
-                lambda: doc.text_width("A", 9),
+                lambda: doc.font_name(12),  # the first added-font code; none was added to this document
+                lambda: doc.text_width("A", 99),
                 lambda: doc.text_width("A", Font.HELVETICA, 0),
                 lambda: doc.text_width("A", Font.HELVETICA, float("nan")),
             ):

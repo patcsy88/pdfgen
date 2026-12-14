@@ -141,7 +141,7 @@ describe('fonts', () => {
   it('rejects an unknown font code and a bad size with the native message', () => {
     const doc = new PdfDocument();
     try {
-      assert.throws(() => doc.addText('x', 9, 12), (e) => e instanceof PdfError && e.code === -3 && /font/.test(e.message));
+      assert.throws(() => doc.addText('x', 99, 12), (e) => e instanceof PdfError && e.code === -3 && /font/.test(e.message));
       assert.throws(() => doc.addText('x', 1.5, 12), RangeError); // not cut to 1, the bold face
       assert.throws(() => doc.setPageBandStyle(Band.Header, 1.5, 9), RangeError);
       assert.throws(() => doc.addText('x', Font.Helvetica, 0), (e) => e instanceof PdfError && e.code === -3);
@@ -183,7 +183,7 @@ describe('custom fonts', () => {
     const ttf = loadFixtureFont();
     const pdf = render((d) => {
       const f = d.addFont(ttf);
-      assert.ok(f.code >= 4);
+      assert.ok(f.code >= 12);
       d.addText('ABCD W i \u00c4 \u0416 \u4e2d \u{1f600}', f, 14).addText('built-in still works', Font.Helvetica, 12);
     });
     const text = checkedTemp('custom', pdf);
@@ -1904,8 +1904,10 @@ describe('annotations and forms', () => {
 
   it('refuses bad list box, push button and signature field arguments', () => {
     withDoc((doc) => {
-      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.Submit), argError);
-      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.Uri), argError);
+      // A missing target is a null argument of the C ABI: code -1, not -3.
+      const nullArg = (e) => e instanceof PdfError && e.code === -1;
+      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.Submit), nullArg);
+      assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.Uri), nullArg);
       assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.None, 'https://example.com'), argError);
       assert.throws(() => doc.addPushButton('b', 'x', ButtonAction.Reset, 'https://example.com'), argError);
       assert.throws(() => doc.addListBox('l', ['a'], { selected: [-1] }), argError);
@@ -2345,7 +2347,7 @@ describe('reading back', () => {
       // Its bare code is not a font of b: the library says so.
       assert.throws(() => b.fontName(font.code), argError);
       assert.throws(() => b.textWidth('A', font.code, 10), argError);
-      for (const bad of [9, -1, 2 ** 31 - 1]) {
+      for (const bad of [99, -1, 2 ** 31 - 1]) {
         assert.throws(() => a.fontName(bad), argError, `fontName ${bad}`);
         assert.throws(() => a.textWidth('A', bad, 10), argError, `textWidth ${bad}`);
       }
@@ -2587,7 +2589,7 @@ describe('html', () => {
       doc.addText('Existing', Font.Helvetica, 12).addHtml('<p>kept</p>');
       const before = doc.render();
       const cases = [
-        ['<html lang="fr"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style="color: red">x</p></body></html>', /line 3/, /color/],
+        ['<html lang="fr"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style="float: left">x</p></body></html>', /line 3/, /float/],
         ['<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>', /line 3/, /script/],
         ['<h1>T</h1>\n<p>x <b>y</b> z</p>', /line 2/, /split/],
         ['<p>ok</p>\n<p>unclosed', /line 2/, /p/],

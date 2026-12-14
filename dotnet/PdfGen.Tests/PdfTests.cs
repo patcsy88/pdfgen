@@ -123,7 +123,7 @@ public partial class PdfTests
         ex = Assert.Throws<PdfException>(() => doc.AddRawImage(2, 2, 4, new byte[16], 50f));
         Assert.Equal(-3, ex.Code);
 
-        ex = Assert.Throws<PdfException>(() => doc.AddText("x", (PdfFont)9));
+        ex = Assert.Throws<PdfException>(() => doc.AddText("x", (PdfFont)99));
         Assert.Equal(-3, ex.Code);
 
         ex = Assert.Throws<PdfException>(() => doc.AddJpeg(new byte[] { 1, 2, 3, 4 }, 50f));
@@ -1425,8 +1425,9 @@ public partial class PdfTests
         using var doc = new PdfDocument().AddText("x");
         foreach (var sel in new[] { -1, -2, int.MinValue })
             Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddListbox("l", new[] { "a" }, new[] { sel })).Code);
-        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.Submit)).Code);
-        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.Uri)).Code);
+        // A missing target is a null argument of the C ABI: code -1, not -3.
+        Assert.Equal(-1, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.Submit)).Code);
+        Assert.Equal(-1, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.Uri)).Code);
         Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.None, "https://example.com/")).Code);
         Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.AddPushButton("b", "B", PdfButtonAction.Reset, "https://example.com/")).Code);
         var multi = new PdfFieldOptions { MultiSelect = true };
@@ -1585,7 +1586,7 @@ public partial class PdfTests
         var before = doc.Render();
         foreach (var (page, line, what) in new[]
         {
-            ("<html lang=\"fr\"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style=\"color: red\">x</p></body></html>", "line 3", "color"),
+            ("<html lang=\"fr\"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style=\"float: left\">x</p></body></html>", "line 3", "float"),
             ("<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>", "line 3", "script"),
             ("<h1>T</h1>\n<p>x <b>y</b> z</p>", "line 2", "split"),
             ("<p>ok</p>\n<p>unclosed", "line 2", "p"),

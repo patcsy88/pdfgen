@@ -1528,7 +1528,8 @@ func (d *Document) AddListbox(name string, choices []string, selected []int, wid
 
 // AddPushButton adds a push button labelled caption as a block, width by height points. action is what a click
 // does; target is the URL (ButtonSubmit) or URI (ButtonURI) it uses, and must be nil for ButtonNone and
-// ButtonReset. A missing or unexpected target is a *Error with code -3. Errors as for AddTextField.
+// ButtonReset. An unexpected target is a *Error with code -3; a missing one is code -1, the C ABI's null argument.
+// Errors as for AddTextField.
 func (d *Document) AddPushButton(name, caption string, action ButtonAction, target *string, width, height float32, opts FieldOptions) error {
 	return d.use(func(h *C.PdfgenDoc) error {
 		n, err := cString(name, "field name")

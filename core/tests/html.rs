@@ -900,7 +900,7 @@ fn errors_name_the_line_and_the_feature() {
     assert_bad("<p>ok</p>\n<p>fine</p>\n<form></form>", &["line 3:", "<form>"]);
     assert_bad("<p>ok</p>\n\n\n<iframe></iframe>", &["line 4:", "<iframe>"]);
     assert_bad("<p>x</p>\n<p color=\"red\">y</p>", &["line 2:", "attribute `color` of <p>"]);
-    assert_bad("<p style=\"color: red\">x</p>", &["line 1:", "`color`"]);
+    assert_bad("<p style=\"color: notacolor\">x</p>", &["line 1:", "color `notacolor`"]);
     assert_bad("<p>a</p>\n<p style=\"margin: 4pt\">x</p>", &["line 2:", "margin"]);
     assert_bad("<p style=\"font-size: 50%\">x</p>", &["`%`"]);
     assert_bad("<p style=\"font-size: 1.2em\">x</p>", &["`em`"]);
@@ -1068,7 +1068,7 @@ fn a_bold_request_without_a_bold_face_is_refused_naming_the_registration() {
 
 #[test]
 fn an_unknown_family_list_is_an_error_and_a_registered_name_shadows_a_built_in_one() {
-    assert_bad("<p>x</p>\n<p style=\"font-family: Georgia, serif\">y</p>", &["line 2:", "Georgia, serif", "name_font"]);
+    assert_bad("<p>x</p>\n<p style=\"font-family: Palatino, Garamond\">y</p>", &["line 2:", "Palatino, Garamond", "name_font"]);
     let mut d = Document::new();
     let f = d.add_font(FONT.to_vec()).unwrap();
     d.name_font("Arial", f).unwrap();
@@ -1140,12 +1140,12 @@ fn bold_wrapping_a_whole_paragraph_is_accepted_and_composes() {
         text(&mut h2, "- Total", Font::HelveticaBold, 12.0);
         h2
     });
-    // A rule on the span sets the paragraph's size; italic has no effect (there is no italic face).
+    // A rule on the span sets the paragraph's size, and the <i> around it picks the oblique face.
     let mut h = Document::new();
-    text(&mut h, "x", Font::Helvetica, 20.0);
+    text(&mut h, "x", Font::HelveticaOblique, 20.0);
     same("<style>.big { font-size: 20pt }</style><p><i><span class=\"big\">x</span></i></p>", &h);
     let mut h = Document::new();
-    text(&mut h, "x", Font::Helvetica, 12.0);
+    text(&mut h, "x", Font::HelveticaOblique, 12.0);
     same("<p><em>x</em></p>", &h);
     // b around the text of a heading or a table-less paragraph with a <br> inside.
     let mut h = Document::new();
@@ -1492,7 +1492,7 @@ fn an_error_anywhere_in_the_page_leaves_the_document_unchanged_side_lists_includ
     for page in [
         // The error is in the last element, after blocks, links, roles, a title and a language were converted.
         "<html lang=\"fr\"><head><title>New</title></head><body><h1>Title</h1><p><a href=\"https://example.org\">link</a></p><img src=\"http://x/y.jpg\"></body></html>",
-        "<h1>Title</h1><table><tr><td>x</td></tr></table><p style=\"color: red\">x</p>",
+        "<h1>Title</h1><table><tr><td>x</td></tr></table><p style=\"float: left\">x</p>",
         "<h1 id=\"a\">Title</h1><p id=\"a\">dup</p>",
         &format!("<img src=\"{}\" alt=\"a\"><p>ok</p><input type=\"password\">", jpeg_uri(3)),
         "<ul><li>a</li></ul><p>x <b>y</b> z</p>",
@@ -1979,7 +1979,8 @@ fn a_huge_label_is_cut_to_one_byte_over_the_tooltip_limit() {
 
 #[test]
 fn a_repeated_class_name_matches_its_rules_once() {
-    let rules: String = (0..990).map(|_| ".a{font-size:10pt}").collect();
+    // The 20 selectors of the built-in sheets count against the 1000 too.
+    let rules: String = (0..970).map(|_| ".a{font-size:10pt}").collect();
     let dup = vec!["a"; 64].join(" ");
     let page = format!("<style>{rules}</style>{}", format!("<p class=\"{dup}\">x</p>").repeat(1500));
     let t0 = std::time::Instant::now();

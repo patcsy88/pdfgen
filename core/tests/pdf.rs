@@ -773,7 +773,8 @@ fn numbers_after(s: &str, key: &str) -> Vec<u32> {
 fn every_font_has_descriptor_and_widths_matching_layout_metrics() {
     let raw = reference_doc();
     let offs = xref_offsets(&raw);
-    for (i, f) in Font::ALL.iter().enumerate() {
+    // Only the first four faces are always written; the other eight are written when used.
+    for (i, f) in Font::ALL[..4].iter().enumerate() {
         let font = object_text(&raw, &offs, 3 + i);
         assert!(font.contains("/Subtype /Type1"));
         assert!(font.contains("/Encoding /WinAnsiEncoding"));

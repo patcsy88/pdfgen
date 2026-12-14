@@ -293,7 +293,7 @@ func TestReaderErrors(t *testing.T) {
 	wantError(t, err, -3, "")
 	_, err = d.GetPageBandStyle(pdfgen.Band(2))
 	wantError(t, err, -3, "")
-	_, err = d.FontName(pdfgen.Font(4))
+	_, err = d.FontName(pdfgen.Font(99))
 	wantError(t, err, -3, "")
 	_, err = d.TextWidth("x", pdfgen.Font(-1), 12)
 	wantError(t, err, -3, "")

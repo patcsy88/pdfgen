@@ -60,7 +60,7 @@ public class CustomFontTest {
             CustomFont a = doc.addFont(fontBytes());
             CustomFont b = doc.addFont(fontBytes());
             assertNotEquals(a.code(), b.code());
-            assertTrue(a.code() >= 4 && b.code() >= 4);
+            assertTrue(a.code() >= 12 && b.code() >= 12);
             doc.addText("ABC", a, 12f).addText("DE", b, 12f).addText("built-in still works");
             pdf = doc.render();
         }

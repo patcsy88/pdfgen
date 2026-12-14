@@ -1019,8 +1019,9 @@ export class PdfDocument {
 
   /**
    * Adds a push button labelled `caption` as a block. `action` is a `ButtonAction` value; `target` is the URL of
-   * `Submit` or the URI of `Uri` (required), and must be `null` for `None` and `Reset`. A violation throws a
-   * `PdfError` with code -3. `width` and `height` default to 120 and 24. Other options and errors as for
+   * `Submit` or the URI of `Uri` (required), and must be `null` for `None` and `Reset`. A target on `None` or
+   * `Reset` throws a `PdfError` with code -3; a missing one on `Submit` or `Uri` throws code -1, the C ABI's null
+   * argument. `width` and `height` default to 120 and 24. Other options and errors as for
    * `addTextField`; `multiline` throws a `PdfError` with code -3.
    * @param {string} name
    * @param {string} caption

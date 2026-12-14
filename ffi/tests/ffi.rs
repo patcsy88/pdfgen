@@ -76,7 +76,7 @@ fn errors_are_codes_with_messages_not_panics() {
         assert_eq!(pdfgen_doc_add_text(doc, ptr::null(), 0, 12.0), PDFGEN_ERR_NULL);
         let bad_utf8 = CString::new(vec![0xFFu8, 0xFE]).unwrap();
         assert_eq!(pdfgen_doc_add_text(doc, bad_utf8.as_ptr(), 0, 12.0), PDFGEN_ERR_UTF8);
-        assert_eq!(pdfgen_doc_add_text(doc, cs("x").as_ptr(), 9, 12.0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_add_text(doc, cs("x").as_ptr(), 99, 12.0), PDFGEN_ERR_ARG);
         assert_eq!(pdfgen_doc_add_text(doc, cs("x").as_ptr(), -1, 12.0), PDFGEN_ERR_ARG);
         assert_eq!(pdfgen_doc_add_text(doc, cs("x").as_ptr(), 0, f32::NAN), PDFGEN_ERR_ARG);
         assert_eq!(pdfgen_doc_add_text(doc, cs("x").as_ptr(), 0, 0.0), PDFGEN_ERR_ARG);
@@ -346,10 +346,10 @@ fn added_fonts_through_the_c_abi() {
         let other = pdfgen_doc_new();
         let mut code = 7;
         assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_OK, "{}", last_error());
-        assert!(code >= 4, "an added font's code is 4 or more, got {code}");
+        assert!(code >= 12, "an added font's code is 12 or more, got {code}");
         let mut second = 0;
         assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut second), PDFGEN_OK);
-        assert!(second >= 4 && second != code, "the second font gets its own code, got {second} and {code}");
+        assert!(second >= 12 && second != code, "the second font gets its own code, got {second} and {code}");
 
         // Text in the added font, including characters outside Latin-1.
         let text = cs("ABC \u{416}\u{4E2D}\u{1F600}");
@@ -389,7 +389,7 @@ fn add_font_errors_are_codes_and_leave_out_font_at_minus_one() {
 
         // A failed add does not use up a slot: the next good font works.
         assert_eq!(pdfgen_doc_add_font(doc, FIXTURE_FONT.as_ptr(), FIXTURE_FONT.len(), &mut code), PDFGEN_OK);
-        assert!(code >= 4);
+        assert!(code >= 12);
 
         // The 64-font limit comes back as a core error.
         for _ in 1..64 {
@@ -749,7 +749,7 @@ fn headers_and_footers_through_the_c_abi() {
         // Style: unknown band, unknown font code, size out of range.
         assert_eq!(pdfgen_doc_set_page_band_style(doc, 2, 0, 9.0), PDFGEN_ERR_ARG);
         assert_eq!(pdfgen_doc_set_page_band_style(doc, -1, 0, 9.0), PDFGEN_ERR_ARG);
-        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_HEADER, 4, 9.0), PDFGEN_ERR_ARG);
+        assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_HEADER, 99, 9.0), PDFGEN_ERR_ARG);
         assert!(last_error().contains("font code out of range"), "{}", last_error());
         assert_eq!(pdfgen_doc_set_page_band_style(doc, PDFGEN_BAND_HEADER, -1, 9.0), PDFGEN_ERR_ARG);
         for size in [0.9f32, 20.1, 0.0, -1.0, f32::NAN, f32::INFINITY] {
@@ -1246,7 +1246,7 @@ fn list_boxes_push_buttons_and_signature_fields_through_the_c_abi() {
         let text = qdf_text("ffi_new_fields", &bytes);
         let flat: String = text.split_whitespace().collect();
         for want in [
-            "/FT/Ch", "/Ff2097154", "/I[02]", "/I[2]", "/TI0", "/FT/Btn", "/Ff65536", "/Ff65539", "/MK<</BC[0]/BG[0.75]/CA(Send)", "/S/SubmitForm", "/FS/URL",
+            "/FT/Ch", "/Ff2097155", "/I[02]", "/I[2]", "/TI0", "/FT/Btn", "/Ff65536", "/Ff65539", "/MK<</BC[0]/BG[0.75]/CA(Send)", "/S/SubmitForm", "/FS/URL",
             "/F(https://example.com/post)", "/S/ResetForm", "/S/URI", "/URI(https://example.com/h)", "/FT/Sig", "/Ff2",
         ] {
             assert!(flat.contains(want), "{want} is not in\n{text}");
@@ -1290,7 +1290,7 @@ fn list_boxes_push_buttons_and_signature_fields_through_the_c_abi() {
         assert!(last_error().contains("used by another field"), "{}", last_error());
         // PDF/A refuses every field; PDF/UA a list box and a push button, but not a signature field with a tooltip.
         assert_eq!(broken(&|d| { pdfgen_doc_set_pdfa(d, PDFGEN_PDFA_4); pdfgen_doc_add_signature_field(d, n.as_ptr(), 100.0, 40.0, 0, tip.as_ptr()); }), PDFGEN_ERR_CORE, "pdfa");
-        assert_eq!(broken(&|d| { pdfgen_doc_set_pdfua(d, PDFGEN_PDFUA_2); pdfgen_doc_add_push_button(d, n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, 24.0, 0, tip.as_ptr()); }), PDFGEN_ERR_CORE, "ua button");
+        assert_eq!(broken(&|d| { pdfgen_doc_set_metadata(d, PDFGEN_META_TITLE, cs("Order form").as_ptr()); pdfgen_doc_set_metadata(d, PDFGEN_META_LANGUAGE, cs("en").as_ptr()); pdfgen_doc_set_pdfua(d, PDFGEN_PDFUA_2); pdfgen_doc_add_push_button(d, n.as_ptr(), caption.as_ptr(), PDFGEN_BUTTON_NONE, ptr::null(), 100.0, 24.0, 0, tip.as_ptr()); }), PDFGEN_ERR_CORE, "ua button");
         assert!(last_error().contains("Helvetica"), "{}", last_error());
     }
 }
@@ -1351,7 +1351,7 @@ fn html_errors_carry_the_line_and_leave_the_document_unchanged() {
 
         // The error is in the last element, after a heading, a link, a title and a language were converted.
         let pages = [
-            ("<html lang=\"fr\"><head><title>New</title></head><body>\n<h1>Title</h1>\n<p><a href=\"https://example.org\">l</a></p>\n<p style=\"color: red\">x</p></body></html>", "line 4", "color"),
+            ("<html lang=\"fr\"><head><title>New</title></head><body>\n<h1>Title</h1>\n<p><a href=\"https://example.org\">l</a></p>\n<p style=\"float: left\">x</p></body></html>", "line 4", "float"),
             ("<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>", "line 3", "script"),
             ("<h1>Title</h1>\n<p>x <b>y</b> z</p>", "line 2", "split"),
             ("<p>ok</p>\n<p>&bogus;</p>", "line 2", "bogus"),
@@ -1412,7 +1412,7 @@ fn name_font_through_the_c_abi() {
         assert_eq!(pdfgen_doc_name_font(doc, invalid.as_ptr().cast(), regular), PDFGEN_ERR_UTF8);
 
         // Arguments the core refuses: a built-in or unknown font code, another document's font, a bad name.
-        for code in [0, 3, -1, regular.max(bold) + 1_000_000, foreign] {
+        for code in [0, 3, 11, -1, regular.max(bold) + 1_000_000, foreign] {
             assert_eq!(pdfgen_doc_name_font(doc, cs("Test").as_ptr(), code), PDFGEN_ERR_ARG, "code {code}");
         }
         for name in ["", "a,b", "a\"b", "a\u{1}b", &"x".repeat(65)] {
@@ -1926,7 +1926,7 @@ fn readers_reject_null_and_bad_ids_and_leave_the_out_params_alone() {
         assert_eq!(pdfgen_doc_font_name(ptr::null(), 0, &mut d, &mut l), PDFGEN_ERR_NULL);
         assert_eq!(pdfgen_doc_font_name(doc, 0, ptr::null_mut(), &mut l), PDFGEN_ERR_NULL);
         assert_eq!(pdfgen_doc_font_name(doc, 0, &mut d, ptr::null_mut()), PDFGEN_ERR_NULL);
-        for code in [4, -1, 1_000_000] {
+        for code in [99, -1, 1_000_000] {
             assert_eq!(pdfgen_doc_font_name(doc, code, &mut d, &mut l), PDFGEN_ERR_ARG, "code {code}");
         }
         assert!(d == sentinel && l == 7);
@@ -2137,7 +2137,7 @@ fn text_width_rejects_bad_arguments_and_writes_nothing() {
         assert_eq!(pdfgen_doc_text_width(doc, ok.as_ptr(), 0, 12.0, ptr::null_mut()), PDFGEN_ERR_NULL);
         let bad_utf8 = CString::new(vec![0xFFu8, 0xFE]).unwrap();
         assert_eq!(pdfgen_doc_text_width(doc, bad_utf8.as_ptr(), 0, 12.0, &mut w), PDFGEN_ERR_UTF8);
-        for code in [4, -1, 1_000_000, i32::MIN] {
+        for code in [99, -1, 1_000_000, i32::MIN] {
             assert_eq!(pdfgen_doc_text_width(doc, ok.as_ptr(), code, 12.0, &mut w), PDFGEN_ERR_ARG, "code {code}");
         }
         for size in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

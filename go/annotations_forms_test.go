@@ -202,8 +202,8 @@ func TestListboxButtonSignatureArgumentsRejected(t *testing.T) {
 	d := newDoc(t)
 	none := pdfgen.FieldOptions{}
 	url := "https://example.com/x"
-	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonSubmit, nil, 120, 24, none), -3, "")
-	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonURI, nil, 120, 24, none), -3, "")
+	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonSubmit, nil, 120, 24, none), -1, "")
+	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonURI, nil, 120, 24, none), -1, "")
 	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonNone, &url, 120, 24, none), -3, "")
 	wantError(t, d.AddPushButton("b", "B", pdfgen.ButtonReset, &url, 120, 24, none), -3, "")
 	wantError(t, d.AddListbox("l", []string{"a", "b"}, []int{0, -1}, 200, 80, none), -3, "")

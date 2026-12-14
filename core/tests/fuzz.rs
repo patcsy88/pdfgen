@@ -71,7 +71,7 @@ fn float(r: &mut Rng, lo: f32, hi: f32) -> f32 {
     }
 }
 
-const FONTS: [Font; 4] = Font::ALL;
+const FONTS: [Font; 12] = Font::ALL;
 
 const CHAR_POOL: [char; 22] = [
     'a', 'b', 'Z', '0', ' ', ' ', '(', ')', '\\', '\n', '\r', '\t', '\0', '\u{7f}', '\u{85}', '\u{e9}', '\u{ff}', '\u{a0}', '\u{20ac}',

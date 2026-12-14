@@ -342,9 +342,9 @@ public partial class PdfTests
         Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.GetMetadata((PdfMetadataField)(-1))).Code);
         Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.GetPageText((PdfPageSlot)6)).Code);
         Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.GetPageBandStyle((PdfBand)2)).Code);
-        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.GetFontName((PdfFont)4)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.GetFontName((PdfFont)99)).Code);
         Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.GetFontName((PdfFont)(-1))).Code);
-        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.TextWidth("x", (PdfFont)4, 12f)).Code);
+        Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.TextWidth("x", (PdfFont)99, 12f)).Code);
         foreach (var size in new[] { 0f, -1f, float.NaN, float.PositiveInfinity, float.NegativeInfinity })
             Assert.Equal(-3, Assert.Throws<PdfException>(() => doc.TextWidth("x", PdfFont.Helvetica, size)).Code);
         // A finite size whose width is not finite is an error, not an infinity.

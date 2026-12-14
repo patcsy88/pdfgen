@@ -61,8 +61,8 @@ public class HtmlTest {
     @Test
     public void anErrorNamesTheLineAndTheFeatureAndChangesNothing() {
         String[][] cases = {
-            {"<html lang=\"fr\"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style=\"color: red\">x</p></body></html>",
-                "line 3", "color"},
+            {"<html lang=\"fr\"><head><title>New</title></head><body>\n<h1>T</h1>\n<p style=\"float: left\">x</p></body></html>",
+                "line 3", "float"},
             {"<p>ok</p>\n<p>fine</p>\n<script>alert(1)</script>", "line 3", "script"},
             {"<h1>T</h1>\n<p>x <b>y</b> z</p>", "line 2", "split"},
             {"<p>ok</p>\n<p>unclosed", "line 2", "p"},

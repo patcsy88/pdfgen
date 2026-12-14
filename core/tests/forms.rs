@@ -1272,7 +1272,7 @@ fn signature(name: &str) -> Field {
 /// One of every new kind, in this order: single list box, multi-select list box, four buttons, signature.
 fn new_kind_fields() -> Vec<Field> {
     vec![
-        Field { tooltip: Some("Pick a size".into()), ..listbox("size", &["S", "M", "L", "XL"], &[1], false) },
+        Field { tooltip: Some("Pick a size".into()), ..listbox("sizes", &["S", "M", "L", "XL"], &[1], false) },
         Field { required: true, ..listbox("extras", &["Gift wrap", "Card", "Rush", "Insure"], &[2, 0], true) },
         button("send", "Send (now)", ButtonAction::Submit { url: "https://example.com/form?a=1&b=2".into() }),
         button("clear", "Clear", ButtonAction::Reset),
@@ -1313,7 +1313,7 @@ fn the_new_kinds_are_valid_and_have_the_right_types_and_flags() {
     let t = |n: usize| &tops[n].1;
     // Single list box: a choice field, not a combo (bit 18), not multi-select (bit 22), top index 0, /V a string.
     assert_eq!((nm(t(0), "FT"), int(t(0), "Ff")), ("Ch".into(), 0));
-    assert_eq!(s(t(0).get(b"T").unwrap()), b"size");
+    assert_eq!(s(t(0).get(b"T").unwrap()), b"sizes");
     assert_eq!(t(0).get(b"Opt").unwrap().as_array().unwrap().iter().map(s).collect::<Vec<_>>(), [b"S".to_vec(), b"M".to_vec(), b"L".to_vec(), b"XL".to_vec()]);
     assert_eq!(int(t(0), "TI"), 0);
     assert_eq!(s(t(0).get(b"V").unwrap()), b"M");
@@ -1370,11 +1370,12 @@ fn a_selection_round_trips_through_qpdf() {
     let j = String::from_utf8_lossy(&out.stdout).into_owned();
     let compact: String = j.chars().filter(|c| !c.is_whitespace()).collect();
     for want in [
-        r#""fullname":"size""#,
+        r#""fullname":"sizes""#,
         r#""fullname":"extras""#,
         r#""fullname":"send""#,
         r#""fullname":"sig""#,
-        r#""ispushbutton":true"#,
+        // qpdf 12 reports no `ispushbutton`; the pushbutton bit (17) shows in the field flags.
+        r#""fieldflags":65536"#,
         r#""choices":["S","M","L","XL"]"#,
         r#""value":"u:M""#,
     ] {

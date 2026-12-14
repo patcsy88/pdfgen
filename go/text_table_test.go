@@ -86,7 +86,7 @@ func TestBadFontCodeAndSizesCarryTheNativeMessage(t *testing.T) {
 	d, err := pdfgen.NewDocument()
 	must(t, err)
 	defer d.Close()
-	wantError(t, d.AddText("x", pdfgen.Font(9), 12), -3, "font")
+	wantError(t, d.AddText("x", pdfgen.Font(99), 12), -3, "font")
 	for _, size := range []float32{0, -1, float32(math.NaN()), float32(math.Inf(1))} {
 		wantError(t, d.AddText("x", pdfgen.Helvetica, size), -3, "")
 	}
